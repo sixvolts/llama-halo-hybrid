@@ -1463,6 +1463,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         if (split->input_events) { memset(split->input_events, 0, split->inputs_capacity * sizeof(ggml_backend_event_t)); }
         ggml_backend_sched_split_reset_stages(split);
         int cur_backend_id = split->backend_id;
+        bool split_has_nodes = false;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -1475,8 +1476,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
 
             // check if we should start a new split based on the sources of the current node
+            // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
             bool need_new_split = false;
-
             // halo-hybrid: a split waits for ALL of its cross-backend inputs before any of it runs. When a node consumes
             // an activation that the immediately preceding split produced on another LOCAL device, and the current split
             // already holds at least GGML_SCHED_OVERLAP_CUT (default 4, 0 disables) non-view nodes of work that does
@@ -1519,7 +1520,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                 }
             }
-            if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
+            if (node_backend_id == cur_backend_id && split_has_nodes) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -1559,6 +1560,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 ggml_backend_sched_split_reset_stages(split);
                 cur_backend_id = node_backend_id;
             }
+            split_has_nodes = true;
 
             sched->hv_tensor_split_ids[hash_id(node)] = i_split;
 
