@@ -7098,9 +7098,70 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // halo-hybrid: match trailing weighted_sum immediately after down = MUL_MAT_ID([ne0, n_used, nt])
+    // Pattern: MUL(down, w[1, m, nt]) -> VIEW(0..m-1) -> ADD x (m-1) -> out[ne0, nt].
+    auto match_moe_weighted_sum = [&](int down_idx, const ggml_tensor * down,
+            const ggml_tensor ** weights_out, ggml_tensor ** out_out) -> int {
+        static const bool no_fuse_reduce = ggml_env_flag("GGML_CUDA_MMID_F16_NO_FUSE_REDUCE", false);
+        if (no_fuse_reduce || (down->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, down_idx) != 1) {
+            return -1;
+        }
+        const int n_nodes = cgraph->n_nodes;
+        const int im = ggml_cuda_fuse_next(cgraph, down_idx + 1);
+        if (im >= n_nodes || cgraph->nodes[im]->op != GGML_OP_MUL) {
+            return -1;
+        }
+        const ggml_tensor * mul = cgraph->nodes[im];
+        const ggml_tensor * e   = mul->src[0];
+        const ggml_tensor * w   = mul->src[1];
+        if (e != down || e->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(e) || !ggml_is_contiguous(w) ||
+                !ggml_are_same_shape(e, mul) || w->ne[0] != 1 || w->ne[1] != e->ne[1] || w->ne[2] != e->ne[2] ||
+                w->ne[3] != 1 || e->ne[3] != 1) {
+            return -1;
+        }
+        const int64_t ne0 = e->ne[0];
+        const int64_t m   = e->ne[1];
+        const int64_t nt  = e->ne[2];
+        if (m < 2 || m > 64 || ggml_node_get_use_count(cgraph, im) != (int32_t) m) {
+            return -1;
+        }
+        const size_t ts = sizeof(float);
+        auto view_ok = [&](const ggml_tensor * v, int64_t c) {
+            return v->op == GGML_OP_VIEW && ggml_cuda_fuse_root(v) == mul && v->type == GGML_TYPE_F32 &&
+                   v->ne[0] == ne0 && v->ne[1] == nt && v->ne[2] == 1 && v->ne[3] == 1 &&
+                   v->nb[0] == ts && v->nb[1] == (size_t) m * ne0 * ts && v->view_offs == (size_t) c * ne0 * ts;
+        };
+        const int k = ggml_cuda_fuse_next(cgraph, im + 1);
+        if (k >= n_nodes || cgraph->nodes[k]->op != GGML_OP_ADD || !view_ok(cgraph->nodes[k]->src[0], 0) || !view_ok(cgraph->nodes[k]->src[1], 1)) {
+            return -1;
+        }
+        int last_idx = k;
+        for (int64_t c = 2; c < m; ++c) {
+            if (!ggml_cuda_fuse_uses1(cgraph, last_idx)) {
+                return -1;
+            }
+            const int q = ggml_cuda_fuse_next(cgraph, last_idx + 1);
+            if (q >= n_nodes || cgraph->nodes[q]->op != GGML_OP_ADD || cgraph->nodes[q]->src[0] != cgraph->nodes[last_idx] ||
+                    !view_ok(cgraph->nodes[q]->src[1], c)) {
+                return -1;
+            }
+            last_idx = q;
+        }
+        ggml_tensor * out = cgraph->nodes[last_idx];
+        if (!ggml_is_contiguous(out) || out->type != GGML_TYPE_F32 || out->ne[0] != ne0 || out->ne[1] != nt ||
+                !ggml_cuda_fuse_views_belong(cgraph, down_idx, last_idx, { down, mul }) ||
+                !ggml_cuda_fuse_disjoint(out, w)) {
+            return -1;
+        }
+        *weights_out = w;
+        *out_out     = out;
+        return last_idx;
+    };
+
     // halo-hybrid (P6): CPY(f16 -> f32) [optional RESHAPE] -> MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU + MUL_MAT_ID(down)
-    // feeds the pre-existing F16 crossing buffer straight into ggml_cuda_mmid_f16_moe, skipping both the f16 -> f32 CPY
-    // and mmid-f16's f32 -> f16 convert_src1. GGML_CUDA_NO_MMID_F16_SKIP_CPY=1 disables.
+    // [+ optional weighted_sum across experts] feeds the pre-existing F16 crossing buffer straight into
+    // ggml_cuda_mmid_f16_moe, skipping both the f16 -> f32 CPY and mmid-f16's f32 -> f16 convert_src1.
+    // GGML_CUDA_NO_MMID_F16_SKIP_CPY=1 disables.
     if (node->op == GGML_OP_CPY && node->src[0]->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32 &&
             !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
             ggml_are_same_shape(node, node->src[0])) {
@@ -7139,10 +7200,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     ggml_node_get_use_count(cgraph, j + 1) == 1 &&
                     ggml_node_get_use_count(cgraph, j + 2) == 1 &&
                     !(glu->flags & GGML_TENSOR_FLAG_OUTPUT) && glu->view_src == nullptr &&
-                    (down->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-                    ggml_cuda_fuse_disjoint(down, node->src[0]) &&
-                    ggml_cuda_mmid_f16_moe(*cuda_ctx, gate, up, glu, down, (const half *) node->src[0]->data)) {
-                return (j + 3) - i;
+                    (down->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                const ggml_tensor * rw = nullptr;
+                ggml_tensor * rout = nullptr;
+                int red_end = match_moe_weighted_sum(j + 3, down, &rw, &rout);
+                if (red_end >= 0 && (!ggml_cuda_fuse_disjoint(rout, node->src[0]) || !ggml_cuda_fuse_disjoint(rout, gate->src[2]))) {
+                    red_end = -1; rw = nullptr; rout = nullptr;
+                }
+                const ggml_tensor * final_out = red_end >= 0 ? rout : down;
+                if (ggml_cuda_fuse_disjoint(final_out, node->src[0]) &&
+                        ggml_cuda_mmid_f16_moe(*cuda_ctx, gate, up, glu, down, (const half *) node->src[0]->data, rw, rout)) {
+                    return (red_end >= 0 ? red_end : (j + 3)) - i;
+                }
             }
         }
     }
@@ -7489,17 +7558,26 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            // halo-hybrid (P6): gate + up + swiglu + down of a routed MoE block as the paired F16 kernel and down on its
-            //     F16 output (mmid-f16.cu), when down follows the GLU and nothing else reads gate, up or the GLU
+            // halo-hybrid (P6): gate + up + swiglu + down [+ optional weighted_sum] of a routed MoE block as the paired
+            //     F16 kernel and down on its F16 output (mmid-f16.cu), when down follows the GLU and nothing else reads
+            //     gate, up or the GLU
             if (op == GGML_OP_MUL_MAT_ID && i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID &&
                     cgraph->nodes[i + 3]->src[1] == glu && ggml_node_get_use_count(cgraph, i) == 1 &&
                     ggml_node_get_use_count(cgraph, i + 1) == 1 && ggml_node_get_use_count(cgraph, i + 2) == 1 &&
                     !(glu->flags & GGML_TENSOR_FLAG_OUTPUT) && glu->view_src == nullptr &&
-                    (cgraph->nodes[i + 3]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-                    ggml_cuda_mmid_f16_moe(*cuda_ctx, gate, up, glu, cgraph->nodes[i + 3])) {
-                fused_mul_mat_vec = true;
-                fused_node_count  = 4;
-                break;
+                    (cgraph->nodes[i + 3]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                ggml_tensor * down = cgraph->nodes[i + 3];
+                const ggml_tensor * rw = nullptr;
+                ggml_tensor * rout = nullptr;
+                int red_end = match_moe_weighted_sum(i + 3, down, &rw, &rout);
+                if (red_end >= 0 && (!ggml_cuda_fuse_disjoint(rout, gate->src[1]) || !ggml_cuda_fuse_disjoint(rout, gate->src[2]))) {
+                    red_end = -1; rw = nullptr; rout = nullptr;
+                }
+                if (ggml_cuda_mmid_f16_moe(*cuda_ctx, gate, up, glu, down, nullptr, rw, rout)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = (red_end >= 0 ? red_end : (i + 3)) - i + 1;
+                    break;
+                }
             }
             // halo-hybrid: MoE gate/up at MMQ widths: one quantize + expert sort for both, and where supported one
             //     kernel for gate, up and the GLU (mmq-gateup.cu). Returns 2 when the GLU node is left to run.
@@ -8585,28 +8663,67 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    // halo-hybrid (P6): keep the F16 crossing tensor alive through mmid_f16_moe's down projection when CPY(f16 -> f32)
-    //     is skipped directly into ggml_cuda_mmid_f16_moe (so down's output never aliases the F16 input).
-    if (!disable_fusion && !ggml_env_flag("GGML_CUDA_NO_MMID_F16_SKIP_CPY", false)) {
+    // halo-hybrid (P6): keep the F16 crossing tensor (and ids/weights) alive through mmid_f16_moe's down projection
+    //     and optional fused trailing weighted_sum so the final output never aliases them.
+    if (!disable_fusion) {
+        static const bool no_skip_cpy    = ggml_env_flag("GGML_CUDA_NO_MMID_F16_SKIP_CPY", false);
+        static const bool no_fuse_reduce = ggml_env_flag("GGML_CUDA_MMID_F16_NO_FUSE_REDUCE", false);
+        auto find_red_end = [&](int down_idx) -> int {
+            if (no_fuse_reduce) { return -1; }
+            const ggml_tensor * down = cgraph->nodes[down_idx];
+            const int im = ggml_cuda_fuse_next(cgraph, down_idx + 1);
+            if (im >= cgraph->n_nodes || cgraph->nodes[im]->op != GGML_OP_MUL || cgraph->nodes[im]->src[0] != down) {
+                return -1;
+            }
+            const int64_t m = down->ne[1];
+            if (m < 2 || m > 64) { return -1; }
+            int cur = ggml_cuda_fuse_next(cgraph, im + 1);
+            if (cur >= cgraph->n_nodes || cgraph->nodes[cur]->op != GGML_OP_ADD) { return -1; }
+            for (int64_t c = 2; c < m; ++c) {
+                cur = ggml_cuda_fuse_next(cgraph, cur + 1);
+                if (cur >= cgraph->n_nodes || cgraph->nodes[cur]->op != GGML_OP_ADD) { return -1; }
+            }
+            return cur;
+        };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_tensor * node = cgraph->nodes[i];
-            if (node->op != GGML_OP_CPY || node->src[0]->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32) {
-                continue;
-            }
-            const int j = ggml_cuda_fuse_next(cgraph, i + 1);
-            if (j + 3 < cgraph->n_nodes &&
-                    cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID &&
-                    cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT_ID &&
-                    cgraph->nodes[j + 2]->op == GGML_OP_GLU &&
-                    cgraph->nodes[j + 3]->op == GGML_OP_MUL_MAT_ID) {
-                ggml_tensor * glu = cgraph->nodes[j + 2];
-                if ((glu->src[0] == cgraph->nodes[j] && glu->src[1] == cgraph->nodes[j + 1]) ||
-                        (glu->src[0] == cgraph->nodes[j + 1] && glu->src[1] == cgraph->nodes[j])) {
-                    if (ggml_cuda_fuse_root(glu->src[0]->src[1]) == node) {
-                        params->add_alloc_dep(params->user_data,
-                                const_cast<ggml_tensor *>(ggml_cuda_fuse_root(node->src[0])), cgraph->nodes[j + 3]);
-                        i = j + 3;
+            if (!no_skip_cpy && node->op == GGML_OP_CPY && node->src[0]->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32) {
+                const int j = ggml_cuda_fuse_next(cgraph, i + 1);
+                if (j + 3 < cgraph->n_nodes &&
+                        cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID &&
+                        cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT_ID &&
+                        cgraph->nodes[j + 2]->op == GGML_OP_GLU &&
+                        cgraph->nodes[j + 3]->op == GGML_OP_MUL_MAT_ID) {
+                    ggml_tensor * glu = cgraph->nodes[j + 2];
+                    if ((glu->src[0] == cgraph->nodes[j] && glu->src[1] == cgraph->nodes[j + 1]) ||
+                            (glu->src[0] == cgraph->nodes[j + 1] && glu->src[1] == cgraph->nodes[j])) {
+                        if (ggml_cuda_fuse_root(glu->src[0]->src[1]) == node) {
+                            const int red_end = find_red_end(j + 3);
+                            ggml_tensor * until = cgraph->nodes[red_end >= 0 ? red_end : (j + 3)];
+                            params->add_alloc_dep(params->user_data,
+                                    const_cast<ggml_tensor *>(ggml_cuda_fuse_root(node->src[0])), until);
+                            if (red_end >= 0) {
+                                params->add_alloc_dep(params->user_data,
+                                        const_cast<ggml_tensor *>(ggml_cuda_fuse_root(glu->src[0]->src[2])), until);
+                            }
+                            i = red_end >= 0 ? red_end : (j + 3);
+                            continue;
+                        }
                     }
+                }
+            }
+            if (!no_fuse_reduce && node->op == GGML_OP_MUL_MAT_ID && i + 3 < cgraph->n_nodes &&
+                    cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID &&
+                    cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                    cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID) {
+                const int red_end = find_red_end(i + 3);
+                if (red_end >= 0) {
+                    ggml_tensor * until = cgraph->nodes[red_end];
+                    params->add_alloc_dep(params->user_data,
+                            const_cast<ggml_tensor *>(ggml_cuda_fuse_root(node->src[1])), until);
+                    params->add_alloc_dep(params->user_data,
+                            const_cast<ggml_tensor *>(ggml_cuda_fuse_root(node->src[2])), until);
+                    i = red_end;
                 }
             }
         }

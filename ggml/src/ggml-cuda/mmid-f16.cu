@@ -164,7 +164,9 @@ __launch_bounds__(256) __global__
                              const float* __restrict__ swiglu_gate,
                              float* __restrict__ out,
                              __half* __restrict__ out_half, std::size_t m,
-                             std::size_t k, const void* __restrict__ w_up) {
+                             std::size_t k, const void* __restrict__ w_up,
+                             const std::int32_t* __restrict__ rows_tok = nullptr,
+                             const float* __restrict__ reduce_weights = nullptr) {
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128);
   static_assert(BN % 16 == 0 && BN / 16 <= 8);
@@ -514,15 +516,15 @@ __launch_bounds__(256) __global__
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
-        if constexpr (kPair || ((kQ5 || kQ8) && BN >= 48)) {
+        if constexpr (kPair || BN >= 48) {
           // Keep one token tile's LDS fragments live at a time. Hoisting
-          // all eight tiles spills registers and defeats the wider tile's
+          // all tiles spills registers and defeats the wider tile's
           // reuse of each weight decode. This is a compiler barrier only.
           asm volatile("" ::: "memory");
         }
         // A short expert bucket has no output in the remaining token
         // tiles, so omit their WMMA work.
-        if constexpr ((kPair || ((kQ5 || kQ8) && BN >= 48)) && kTokTiles > 1) {
+        if constexpr (BN >= 48 && kTokTiles > 1) {
           if (j >= live_tok_tiles)
             continue;
         }
@@ -569,6 +571,9 @@ __launch_bounds__(256) __global__
     float* scratch = base + wave_id * plane;
 #pragma unroll
     for (int j = 0; j < kTokTiles; ++j) {
+      if (j >= live_tok_tiles) {
+        break;
+      }
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
         scratch[sub_lane * stride + 2 * l + half_id] = acc[0][j][l];
@@ -612,24 +617,27 @@ __launch_bounds__(256) __global__
     return;
   }
 
-  // One wave writes a complete 128-byte line of F16 output. Padding the
-  // shared row by two floats also makes the accumulator scatter conflict-free.
+  // One wave writes a complete 128-byte line of output (F16 or F32, including fused weighted atomicAdd reduction).
+  // Padding the shared row by two floats also makes the accumulator scatter conflict-free.
   // Narrow buckets keep the lighter wave-local epilogue below.
   if constexpr (BN >= 48) {
     static_assert(kLdsBytes >= 16 * (BM + 2) * sizeof(float));
-    if (out_half != nullptr) {
-      constexpr unsigned stride = BM + 2;
-      float* scratch = reinterpret_cast<float*>(lds);
+    constexpr unsigned stride = BM + 2;
+    float* scratch = reinterpret_cast<float*>(lds);
 #pragma unroll
-      for (int j = 0; j < kTokTiles; ++j) {
+    for (int j = 0; j < kTokTiles; ++j) {
+      if (j >= live_tok_tiles) {
+        break;
+      }
 #pragma unroll
-        for (int u = 0; u < kWaveRowTiles; ++u) {
+      for (int u = 0; u < kWaveRowTiles; ++u) {
 #pragma unroll
-          for (int l = 0; l < 8; ++l)
-            scratch[sub_lane * stride + wave_id * 16 + u * 128 + 2 * l +
-                    half_id] = acc[u][j][l];
-        }
-        __syncthreads();
+        for (int l = 0; l < 8; ++l)
+          scratch[sub_lane * stride + wave_id * 16 + u * 128 + 2 * l +
+                  half_id] = acc[u][j][l];
+      }
+      __syncthreads();
+      if (out_half != nullptr) {
 #pragma unroll
         for (int round = 0; round < 16 * BM / (256 * 2); ++round) {
           const unsigned flat = (round * 256 + tid) * 2;
@@ -657,10 +665,50 @@ __launch_bounds__(256) __global__
             }
           }
         }
-        __syncthreads();
+      } else if (reduce_weights != nullptr) {
+        // Fused MoE weighted reduction: 32 consecutive lanes atomically accumulate a full 128-byte line of one token
+#pragma unroll
+        for (int round = 0; round < 16 * BM / 256; ++round) {
+          const unsigned flat = round * 256 + tid;
+          const unsigned tr = flat / BM, row = flat % BM;
+          const unsigned t = t_local + j * 16 + tr, r = r_block + row;
+          if (t < unsigned(bucket_rows) && r < m) {
+            const int tok = rows_tok[bucket_begin + t];
+            const int dst = rows_out[bucket_begin + t];
+            if (tok >= 0 && dst >= 0) {
+              const float v = scratch[tr * stride + row] * reduce_weights[dst];
+              atomicAdd(out + size_t(tok) * m + r, v);
+            }
+          }
+        }
+      } else {
+        // Coalesced 128-byte F32 scatter (float2 per thread = 256 bytes/warp)
+#pragma unroll
+        for (int round = 0; round < 16 * BM / (256 * 2); ++round) {
+          const unsigned flat = (round * 256 + tid) * 2;
+          const unsigned tr = flat / BM, row = flat % BM;
+          const unsigned t = t_local + j * 16 + tr, r = r_block + row;
+          if (t < unsigned(bucket_rows) && r < m) {
+            const int dst = rows_out ? rows_out[bucket_begin + t] : int(bucket_begin + t);
+            if (dst >= 0) {
+              const float2 v =
+                  *reinterpret_cast<const float2*>(scratch + tr * stride + row);
+              const size_t o = size_t(dst) * m + r;
+              if (m % 2 == 0 && r + 1 < m) {
+                *reinterpret_cast<float2*>(out + o) = v;
+              } else {
+                out[o] = v.x;
+                if (r + 1 < m) {
+                  out[o + 1] = v.y;
+                }
+              }
+            }
+          }
+        }
       }
-      return;
+      __syncthreads();
     }
+    return;
   }
   // Transpose each 16x16 tile through LDS, then scatter the 16 rows of each
   // token to its output row.
@@ -670,6 +718,9 @@ __launch_bounds__(256) __global__
     const int r0 = r_block + (wave_id * 16) + (u * 128);
 #pragma unroll
     for (int j = 0; j < kTokTiles; ++j) {
+      if (j >= live_tok_tiles) {
+        break;
+      }
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
         tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[u][j][l];
@@ -684,13 +735,21 @@ __launch_bounds__(256) __global__
         if (t < bucket_rows && r < m_i) {
           const std::int32_t dst = rows_out ? rows_out[bucket_begin + t] : (bucket_begin + t);
           if (dst >= 0) {
-            const std::size_t o = (static_cast<std::size_t>(dst) * m) +
-                                  static_cast<std::size_t>(r);
             float v = tile_scratch[flat];
             if (out_half != nullptr) {
+              const std::size_t o = (static_cast<std::size_t>(dst) * m) +
+                                    static_cast<std::size_t>(r);
               out_half[o] = __float2half(f16_sat(
                   swiglu_gate != nullptr ? v * SiluF(swiglu_gate[o]) : v));
+            } else if (reduce_weights != nullptr) {
+              const std::int32_t tok = rows_tok[bucket_begin + t];
+              if (tok >= 0) {
+                atomicAdd(out + (static_cast<std::size_t>(tok) * m) + static_cast<std::size_t>(r),
+                          v * reduce_weights[dst]);
+              }
             } else {
+              const std::size_t o = (static_cast<std::size_t>(dst) * m) +
+                                    static_cast<std::size_t>(r);
               out[o] = v;
             }
           }
@@ -706,7 +765,8 @@ __launch_bounds__(256) __global__
     void RoutedF16GEMMKernel(const void* __restrict__, const __half* __restrict__, const std::int32_t* __restrict__,
                              const std::int32_t* __restrict__, const std::int32_t* __restrict__, const std::int32_t* __restrict__,
                              const float* __restrict__, float* __restrict__, __half* __restrict__, std::size_t, std::size_t,
-                             const void* __restrict__) { NO_DEVICE_CODE; }
+                             const void* __restrict__, const std::int32_t* __restrict__ = nullptr,
+                             const float* __restrict__ = nullptr) { NO_DEVICE_CODE; }
 #endif
 
 
@@ -764,12 +824,24 @@ static void mmid_f16_launch_pair(const void * w_gate, const void * w_up, const _
 template <WeightType kType, int BN>
 static void mmid_f16_launch(const void * w, const __half * x, const int32_t * tiles, int n_tiles, const int32_t * bounds,
                             const int32_t * rows_in, const int32_t * rows_out, float * out, size_t m, size_t k,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, const int32_t * rows_tok = nullptr, const float * reduce_weights = nullptr) {
   constexpr int kBM = 128;
   constexpr int kBK = 2;
   const dim3 grid((unsigned) ((m + kBM - 1) / kBM), (unsigned) n_tiles);
   RoutedF16GEMMKernel<kType, kBM, BN, kBK><<<grid, kThreads, 0, stream>>>(
-      w, x, tiles, bounds, rows_in, rows_out, nullptr, out, nullptr, m, k, nullptr);
+      w, x, tiles, bounds, rows_in, rows_out, nullptr, out, nullptr, m, k, nullptr, rows_tok, reduce_weights);
+}
+
+static int mmid_f16_choose_bn(const int64_t mean) {
+  // GGML_CUDA_MMID_F16_BN: override token tile width (16, 48, 80, 112) for tuning/A/B
+  static const int bn_env = (int) ggml_env_int("GGML_CUDA_MMID_F16_BN", 0);
+  if (bn_env == 16 || bn_env == 48 || bn_env == 80 || bn_env == 112) {
+    return bn_env;
+  }
+  if (mean >= 72) { return 112; }
+  if (mean >= 52) { return  80; }
+  if (mean >= 40) { return  48; }
+  return 16;
 }
 
 } // namespace
@@ -894,7 +966,8 @@ bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 // F32 outputs nor the GLU output are written and down skips its conversion. The three skipped nodes must have no other
 // reader (the caller checks). GGML_CUDA_MMID_F16_PAIR=0 disables.
 bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-                            const ggml_tensor * glu, ggml_tensor * down, const half * x16_override) {
+                            const ggml_tensor * glu, ggml_tensor * down, const half * x16_override,
+                            const ggml_tensor * reduce_weights, ggml_tensor * reduce_out) {
   static const bool disabled = !ggml_env_flag("GGML_CUDA_MMID_F16_PAIR", true);
   if (disabled) {
     return false;
@@ -910,6 +983,7 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
       down->src[0]->ne[0] != wg->ne[1] || !ggml_is_contiguous(glu)) {
     return false;
   }
+  const bool fuse_reduce = reduce_weights != nullptr && reduce_out != nullptr;
   cudaStream_t stream = ctx.stream();
   const int64_t k = wg->ne[0], m = wg->ne[1], n_experts = wg->ne[2];
   const int64_t n_used = ids->ne[0], n_tokens = ids->ne[1];
@@ -941,27 +1015,41 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
       (int) n_experts, (int) n_tokens, (int) n_used, 1, si1, 1, /*write_inverse =*/ false, stream);
 
   const int64_t mean = n_rows / n_experts;
-  const int bn = mean >= 40 ? 48 : 16;
+  const int bn = mmid_f16_choose_bn(mean);
   const int cap = (int) (n_rows / bn + n_experts);
   ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool(), cap);
-  if (bn == 48) {
-    mmid_f16_tile_list<48><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap);
-  } else {
-    mmid_f16_tile_list<16><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap);
+  switch (bn) {
+    case 112: mmid_f16_tile_list<112><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
+    case  80: mmid_f16_tile_list< 80><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
+    case  48: mmid_f16_tile_list< 48><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
+    default:  mmid_f16_tile_list< 16><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
   }
   const int32_t * pair_out = compact_act ? nullptr : out_g.get();
   const int32_t * down_in  = compact_act ? nullptr : out_g.get();
 #define MMID_F16_PAIR_CASE(T) \
-  if (bn == 48) mmid_f16_launch_pair<T, 48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); \
-  else          mmid_f16_launch_pair<T, 16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream);
+  switch (bn) { \
+    case 112: mmid_f16_launch_pair<T, 112>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
+    case  80: mmid_f16_launch_pair<T,  80>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
+    case  48: mmid_f16_launch_pair<T,  48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
+    default:  mmid_f16_launch_pair<T,  16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
+  }
   if (tg == WeightType::kQ4_K) { MMID_F16_PAIR_CASE(WeightType::kQ4_K) } else { MMID_F16_PAIR_CASE(WeightType::kQ5_K) }
 #undef MMID_F16_PAIR_CASE
 
-  // down over the F16 activations (same buckets and tiles; out_g scatters final F32 to token*n_used + slot)
-  float * out = (float *) down->data;
+  // down over the F16 activations (same buckets and tiles; optionally fuse weighted_sum via atomicAdd into reduce_out)
+  float * out = (float *) (fuse_reduce ? reduce_out->data : down->data);
+  const int32_t * r_tok = fuse_reduce ? in_g.get() : nullptr;
+  const float *   r_w   = fuse_reduce ? (const float *) reduce_weights->data : nullptr;
+  if (fuse_reduce) {
+    CUDA_CHECK(cudaMemsetAsync(out, 0, (size_t) m_down * n_tokens * sizeof(float), stream));
+  }
 #define MMID_F16_CASE(T) \
-  if (bn == 48) mmid_f16_launch<T, 48>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream); \
-  else          mmid_f16_launch<T, 16>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream);
+  switch (bn) { \
+    case 112: mmid_f16_launch<T, 112>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream, r_tok, r_w); break; \
+    case  80: mmid_f16_launch<T,  80>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream, r_tok, r_w); break; \
+    case  48: mmid_f16_launch<T,  48>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream, r_tok, r_w); break; \
+    default:  mmid_f16_launch<T,  16>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream, r_tok, r_w); break; \
+  }
   switch (td) {
     case WeightType::kQ4_K: MMID_F16_CASE(WeightType::kQ4_K); break;
     case WeightType::kQ5_K: MMID_F16_CASE(WeightType::kQ5_K); break;
