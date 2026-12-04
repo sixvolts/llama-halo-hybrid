@@ -10,9 +10,11 @@
 void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_node, ggml_tensor * dst);
 
 // dst[i, t] = scale * sum_c xn[c*n_embd + i, t] * sigmoid(g[c*n_embd + i, t]) + bias
-//   (UNARY(SIGMOID) -> MUL -> ADD x (hc-1) over stream views -> SCALE); the sum runs in stream order
+//   (UNARY(SIGMOID) -> MUL -> ADD x (hc-1) over stream views -> SCALE); the sum runs in stream order.
+//   res != nullptr: xn was left unwritten by the boundary; rebuild each element as (rstd * res) * gamma (bit-identical)
 void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * xn, const ggml_tensor * g,
-        int64_t n_embd, int64_t hc, int64_t nt, float scale, float bias, ggml_tensor * dst);
+        int64_t n_embd, int64_t hc, int64_t nt, float scale, float bias, ggml_tensor * dst,
+        const float * res = nullptr, const float * rstd = nullptr, const float * gamma = nullptr, int gamma_rows = 1);
 
 // dst[i, c, t] = x[i, c, t] + b[i, t] * (s2 * sigmoid(s1 * inj[c, t] + b1) + b2)
 //   (REPEAT(b) ; SCALE -> UNARY(SIGMOID) -> SCALE on inj ; MUL ; ADD)
@@ -25,12 +27,13 @@ void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_tensor 
 void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * b,
         const ggml_tensor * inj, const ggml_tensor * gamma, int64_t n_embd, int64_t hc, int64_t nt,
         float s1, float b1, float s2, float b2, float eps, ggml_tensor * res, ggml_tensor * xn);
+struct block_q8_1_mmq;
 // the same with the next mix's inject projection (w_inj [hc*n_embd, hc] f32) folded in at prefill widths: inj_out =
 //   w_inj^T xn per token, bit-identical to the swapped MMVF GEMV; false when the call does not fit (nothing launched)
 bool ggml_cuda_op_hc_combine_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * b,
         const ggml_tensor * inj, const ggml_tensor * gamma, const ggml_tensor * w_inj, int64_t n_embd, int64_t hc, int64_t nt,
         float s1, float b1, float s2, float b2, float eps, ggml_tensor * res, ggml_tensor * xn, ggml_tensor * inj_out,
-        half * xn16 = nullptr, float * rstd = nullptr);
+        half * xn16 = nullptr, float * rstd = nullptr, block_q8_1_mmq * mmq = nullptr);
 // the same boundary on a MoE layer, with the block output built in the kernel: the routed experts' weighted sum
 // (experts [n_embd, n_used, nt] * weights [n_used, nt], optional expert_scale) plus shexp * sigmoid(sgate [nt]).
 // false when the shape is not supported (nothing launched). GGML_CUDA_NO_HC_MOE_FUSE: 1 = all of it, 2 = the kernel
@@ -39,7 +42,7 @@ bool ggml_cuda_op_hc_moe_combine_norm_inject(ggml_backend_cuda_context & ctx, co
         const ggml_tensor * expert_scale, const ggml_tensor * weights, const ggml_tensor * shexp, const ggml_tensor * sgate,
         const ggml_tensor * x, const ggml_tensor * inj, const ggml_tensor * gamma, const ggml_tensor * w_inj, int64_t n_embd,
         int64_t hc, int64_t nt, float s1, float b1, float s2, float b2, float eps, ggml_tensor * res, ggml_tensor * xn,
-        ggml_tensor * inj_out, half * xn16 = nullptr, float * rstd = nullptr);
+        ggml_tensor * inj_out, half * xn16 = nullptr, float * rstd = nullptr, block_q8_1_mmq * mmq = nullptr);
 // (rstd != nullptr: xn is not written; the kernel stores the per-stream rms scales [nt, hc] instead)
 bool ggml_cuda_hc_moe_fuse_disabled(int level);
 // xn = (rstd * res) * gamma as the boundary kernel computes it, for a boundary that stored rstd in place of xn
@@ -48,10 +51,11 @@ void ggml_cuda_op_hc_xn_materialize(ggml_backend_cuda_context & ctx, const float
 // producer-side f16 copy of `prod` for the next q8_0 / k-quant WMMA GEMM's pre-pass; nullptr when not available
 half *       ggml_cuda_f16_side_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * prod);
 const half * ggml_cuda_f16_side_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
-// RMS_NORM(x, 128-wide rows) -> MUL(w) -> MUL(., sigmoid(z)) into dst, and its f16 copy into d16 when not null
-// (f16_only: dst is not written, the caller runs dst's only consumer on d16)
+// RMS_NORM(x, 128-wide rows) -> MUL(w) -> MUL(., sigmoid(z)) into dst, plus d16 (RDNA3 WMMA) or mmq (RDNA4 MMQ)
+// (skip_dst: dst is not written, the caller runs dst's only consumer on d16 or mmq)
 void ggml_cuda_op_gdn_out_norm_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,
-        const ggml_tensor * z, float eps, ggml_tensor * dst, half * d16, bool f16_only = false);
+        const ggml_tensor * z, float eps, ggml_tensor * dst, half * d16, bool skip_dst = false,
+        block_q8_1_mmq * mmq = nullptr);
 bool ggml_cuda_hc_boundary_disabled(int level);   // GGML_CUDA_NO_HC_BOUNDARY: 1 = all of it, 2 = the fused kernel only
 
 // dst = x * sigmoid(g) (+ y); g is either the same shape as x or a per-column scalar [1, ne1, ne2, ne3];

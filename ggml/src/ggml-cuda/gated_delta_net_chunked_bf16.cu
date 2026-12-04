@@ -227,8 +227,8 @@ gdn_bf16_kkt_cuda(
     __shared__ gdn_bf16_kkt_smem s;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int lo = lane & 15, hi = lane >> 4;
-    const int c  = blockIdx.x;      // chunk
-    const int hg = blockIdx.y;      // k-head
+    const int hg = blockIdx.x;      // k-head (fastest: consecutive WGs share the same token chunk in L2)
+    const int c  = blockIdx.y;      // chunk
     const int nq = blockIdx.z;      // seq
     const int c0 = c * GDN_BF16_BT;
     const int rows = min(GDN_BF16_BT, (int) n_tokens - c0);
@@ -882,7 +882,7 @@ static bool launch_gdn_bf16_kkt(
         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1, int64_t sq2, int64_t sq3, cudaStream_t stream) {
     const int n_chunks = (int) ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT);
-    const dim3 grid((unsigned) n_chunks, (unsigned) H_k, (unsigned) n_seqs);
+    const dim3 grid((unsigned) H_k, (unsigned) n_chunks, (unsigned) n_seqs);
     const dim3 block(GDN_BF16_KKT_NTHR);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
     return ggml_cuda_kernel_launch_try(gdn_bf16_kkt_cuda<HG_RATIO>, launch_params,

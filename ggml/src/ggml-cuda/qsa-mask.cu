@@ -98,10 +98,13 @@ static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const h
         const int64_t n_kv, const int64_t R, const char * __restrict__ idx, const int64_t n_top, const int64_t idx_ne1,
         const int64_t idx_nb1, int32_t * __restrict__ lists, half * __restrict__ vals, const int cap, const int G) {
     extern __shared__ uint32_t s_dyn[];
+    constexpr int NWARPS = QSA_LIST_NTHR / WARP_SIZE;
     __shared__ int s_base[QSA_LIST_NTHR];
-    __shared__ int s_scan[QSA_LIST_NTHR];
+    __shared__ int s_warp[NWARPS];
     __shared__ int s_total;
-    const int tid = threadIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
     const int64_t g  = blockIdx.x;
     const int64_t r0 = g*G;
     const int nw  = (int) ((n_kv + 31) / 32);
@@ -121,16 +124,21 @@ static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const h
     }
     __syncthreads();
 
-    const auto scan = [&](int v) {   // exclusive prefix over the threads
-        s_scan[tid] = v;
-        __syncthreads();
-        for (int off = 1; off < QSA_LIST_NTHR; off <<= 1) {
-            const int u = tid >= off ? s_scan[tid - off] : 0;
-            __syncthreads();
-            s_scan[tid] += u;
-            __syncthreads();
+    const auto scan = [&](int v) {   // 2-barrier warp-shuffle exclusive prefix over QSA_LIST_NTHR threads
+        const int inc = warp_prefix_inclusive_sum<int>(v);
+        if (lane == WARP_SIZE - 1) {
+            s_warp[warp] = inc;
         }
-        return s_scan[tid] - v;
+        __syncthreads();
+        if (warp == 0) {
+            const int w  = lane < NWARPS ? s_warp[lane] : 0;
+            const int ws = warp_prefix_inclusive_sum<int>(w);
+            if (lane < NWARPS) {
+                s_warp[lane] = ws;
+            }
+        }
+        __syncthreads();
+        return (warp > 0 ? s_warp[warp - 1] : 0) + inc - v;
     };
     const int per = (nw + QSA_LIST_NTHR - 1) / QSA_LIST_NTHR;
     const int w0  = min(nw, tid*per), w1 = min(nw, w0 + per);
@@ -179,7 +187,7 @@ static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const h
         bool fin = false;
         for (int r = 0; r < nrows; ++r) {
             if ((e >> (QSA_LIST_SHIFT + r)) & 1) {
-                fin = fin || isfinite(__half2float(__float2half(0.0f + __half2float(kq[(r0 + r)*s1 + c]))));
+                fin = fin || ((__half_as_ushort(kq[(r0 + r)*s1 + c]) & 0x7C00u) != 0x7C00u);
             }
         }
         if (fin) {

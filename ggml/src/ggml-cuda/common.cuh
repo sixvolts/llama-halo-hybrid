@@ -1577,8 +1577,9 @@ struct ggml_backend_cuda_context {
     // any other reader gets it materialised first. One at a time, reset per graph.
     struct {
         const ggml_tensor * xn = nullptr;     // the reshape of the boundary's xn that its three readers take
-        int                 i_down = -1;      // the hc down GEMM (reads the f16 copy)
-        int                 i_up   = -1;      // the hc up GEMM whose mix epilogue reads xn
+        int                 i_down = -1;      // the hc down GEMM (reads the f16 or mmq copy)
+        int                 i_up   = -1;      // the hc up GEMM whose mix epilogue reads xn (RDNA3)
+        int                 i_sig  = -1;      // the mix SIGMOID behind hc_up (RDNA4 k_hc_mix)
         const ggml_tensor * res    = nullptr;   // the boundary's res (add)
         const float *       gamma  = nullptr;
         int                 gamma_rows = 1;

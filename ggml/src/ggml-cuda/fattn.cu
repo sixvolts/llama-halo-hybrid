@@ -118,12 +118,19 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     // walks group x n_kv halves: 16 rows x 32K cells for Qwen3.8's QSA prefill)
     const bool vec16 = (reinterpret_cast<uintptr_t>(mask_ptr) % 16 == 0) && s31 % ITEMS == 0 && s33 % ITEMS == 0 && ne30 % ITEMS == 0;
 
-    __shared__ int counts[NT];
+    constexpr int NWARPS = NT / WARP_SIZE;
+    __shared__ int warp_sums[NWARPS];
     __shared__ int row_count;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
     if (tid == 0) {
         row_count = 0;
     }
     __syncthreads();
+
+    auto h_is_finite = [](half h) -> bool {
+        return (__half_as_ushort(h) & 0x7C00u) != 0x7C00u;
+    };
 
     for (int i0 = 0; i0 < ne30; i0 += NT*ITEMS) {
         bool sel[ITEMS];
@@ -140,7 +147,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
                     ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, mask + int64_t(r)*s31 + i);
 #pragma unroll
                     for (int item = 0; item < ITEMS; ++item) {
-                        sel[item] = sel[item] || isfinite(__half2float(tmp[item]));
+                        sel[item] = sel[item] || h_is_finite(tmp[item]);
                     }
                 }
             }
@@ -150,7 +157,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
                 const int i = i0 + tid*ITEMS + item;
                 if (i < ne30) {
                     for (int r = 0; r < nrows; ++r) {
-                        sel[item] = sel[item] || isfinite(__half2float(mask[int64_t(r)*s31 + i]));
+                        sel[item] = sel[item] || h_is_finite(mask[int64_t(r)*s31 + i]);
                     }
                 }
             }
@@ -159,17 +166,22 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         for (int item = 0; item < ITEMS; ++item) {
             my_count += sel[item] ? 1 : 0;
         }
-        counts[tid] = my_count;
-        __syncthreads();
-        // exclusive scan over the 256 counts (Hillis-Steele in shared memory)
-#pragma unroll
-        for (int off = 1; off < NT; off *= 2) {
-            const int v = tid >= off ? counts[tid - off] : 0;
-            __syncthreads();
-            counts[tid] += v;
-            __syncthreads();
+        // 2-barrier warp-shuffle exclusive scan over NT counts
+        const int v = warp_prefix_inclusive_sum<int>(my_count);
+        if (lane == WARP_SIZE - 1) {
+            warp_sums[warp] = v;
         }
-        const int my_off = row_count + counts[tid] - my_count; // inclusive -> exclusive
+        __syncthreads();
+        if (warp == 0) {
+            const int w = lane < NWARPS ? warp_sums[lane] : 0;
+            const int ws = warp_prefix_inclusive_sum<int>(w);
+            if (lane < NWARPS) {
+                warp_sums[lane] = ws;
+            }
+        }
+        __syncthreads();
+        const int warp_off = warp > 0 ? warp_sums[warp - 1] : 0;
+        const int my_off = row_count + warp_off + v - my_count;
         int rank = my_off;
 #pragma unroll
         for (int item = 0; item < ITEMS; ++item) {
@@ -182,7 +194,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         }
         __syncthreads();
         if (tid == 0) {
-            row_count += counts[NT - 1];
+            row_count += warp_sums[NWARPS - 1];
         }
         __syncthreads();
     }

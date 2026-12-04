@@ -242,17 +242,22 @@ static __global__ void k_scale_silu(const float * x, float * dst, block_q8_1 * q
 }
 
 static __global__ void k_hc_mix(const float * xn, const float * g, float * dst, block_q8_1 * q8, block_q8_1_mmq * mmq,
-        const int64_t n_embd, const int64_t hc, const int64_t nt, const float scale, const float bias) {
+        const int64_t n_embd, const int64_t hc, const int64_t nt, const float scale, const float bias,
+        const float * res, const float * rstd, const float * gamma, const int gamma_rows) {
     const int64_t n      = n_embd * nt;
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
     for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
         const int64_t t = idx / n_embd;
         const int64_t i = idx - t * n_embd;
-        const float * xr = xn + t * hc * n_embd + i;
+        const float * xr = (res ? res : xn) + t * hc * n_embd + i;
         const float * gr = g  + t * hc * n_embd + i;
-        float acc = __fmul_rn(xr[0], hc_sigmoid(gr[0]));
+        auto load_x = [&](int64_t c) -> float {
+            const float v = xr[c * n_embd];
+            return res ? (rstd[t * hc + c] * v * gamma[(c % gamma_rows) * n_embd + i]) : v;
+        };
+        float acc = __fmul_rn(load_x(0), hc_sigmoid(gr[0]));
         for (int64_t c = 1; c < hc; ++c) {
-            acc = ggml_cuda_add_mul_rn(acc, xr[c * n_embd], hc_sigmoid(gr[c * n_embd]));
+            acc = ggml_cuda_add_mul_rn(acc, load_x(c), hc_sigmoid(gr[c * n_embd]));
         }
         const float r = scale * acc + bias;
         dst[idx] = r;
@@ -310,9 +315,10 @@ void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor 
 }
 
 void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * xn, const ggml_tensor * g,
-        int64_t n_embd, int64_t hc, int64_t nt, float scale, float bias, ggml_tensor * dst) {
-    GGML_ASSERT(xn->type == GGML_TYPE_F32 && g->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous(xn) && ggml_is_contiguous(g) && ggml_is_contiguous(dst));
+        int64_t n_embd, int64_t hc, int64_t nt, float scale, float bias, ggml_tensor * dst,
+        const float * res, const float * rstd, const float * gamma, int gamma_rows) {
+    GGML_ASSERT((res != nullptr || xn->type == GGML_TYPE_F32) && g->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT((res != nullptr || ggml_is_contiguous(xn)) && ggml_is_contiguous(g) && ggml_is_contiguous(dst));
     const int64_t n = n_embd * nt;
     // verify widths: n_embd % MATRIX_ROW_PADDING == 0 makes the consumer's column layout the flat one
     block_q8_1 * q8 = nt == 1 ? ggml_cuda_q8_side_reserve(ctx, dst, n)
@@ -323,8 +329,8 @@ void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * xn
     if (nt > 8 && n_embd % QK8_1_MMQ == 0 && n_embd % MATRIX_ROW_PADDING == 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
         mmq = ggml_cuda_mmq_side_reserve(ctx, dst, n_embd, nt);
     }
-    k_hc_mix<<<hc_grid(n), HC_BLOCK, 0, ctx.stream()>>>((const float *) xn->data, (const float *) g->data, (float *) dst->data, q8, mmq,
-            n_embd, hc, nt, scale, bias);
+    k_hc_mix<<<hc_grid(n), HC_BLOCK, 0, ctx.stream()>>>((const float *) (xn ? xn->data : nullptr), (const float *) g->data,
+            (float *) dst->data, q8, mmq, n_embd, hc, nt, scale, bias, res, rstd, gamma, gamma_rows);
 }
 
 void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * b,
@@ -457,9 +463,9 @@ struct hc_moe_args {
 
 template <int HC, bool MOE>
 static __global__ void __launch_bounds__(1024) k_hc_combine_norm_inject(const float * x, const float * b, const float * inj,
-        const float * gamma, const float * w_inj, float * res, float * xn, half * xn16, float * rstd, float * inj_out,
-        const int n_embd, const int gamma_rows, const float s1, const float b1, const float s2, const float b2, const float eps,
-        const hc_moe_args moe) {
+        const float * gamma, const float * w_inj, float * res, float * xn, half * xn16, float * rstd, block_q8_1_mmq * mmq,
+        float * inj_out, const int nt, const int n_embd, const int gamma_rows, const float s1, const float b1, const float s2,
+        const float b2, const float eps, const hc_moe_args moe) {
     constexpr int BS = 1024;
     constexpr int IB = 256;
     constexpr int WS = 32;
@@ -554,6 +560,17 @@ static __global__ void __launch_bounds__(1024) k_hc_combine_norm_inject(const fl
             if (xn16 != nullptr) {   // mmqw_f32_to_f16_sat's conversion, for the hc down GEMM
                 xn16[(int64_t) t*ne + c*n_embd + col] = __float2half(v != v ? v : fminf(fmaxf(v, -65504.0f), 65504.0f));
             }
+            if (mmq != nullptr) {   // MMQ q8_1 copy of [hc*n_embd, nt], bit-identical to quantize_mmq_q8_1<D4>
+                const float amax  = warp_reduce_max<32>(fabsf(v));
+                const float d_inv = 127.0f / amax;
+                const int64_t k   = (int64_t) c*n_embd + col;
+                block_q8_1_mmq * y = mmq + (k / QK8_1_MMQ)*nt + t;
+                const int iq = (int) (k % QK8_1_MMQ);
+                y->qs[iq] = (int8_t) roundf(v*d_inv);
+                if (iq % 32 == 0) {
+                    y->d4[iq/32] = 1.0f / d_inv;
+                }
+            }
         }
     }
     // the HC dot products run side by side, one per 256-thread group: group j is mul_mat_vec_f's block for output j
@@ -608,18 +625,21 @@ static bool hc_inject_fuse_ok(ggml_backend_cuda_context & ctx, int64_t n_embd, i
     // GGML_CUDA_NO_HC_INJECT_FUSE=1: the separate inject GEMV (graph_optimize's reordering stays)
     static const bool off = ggml_env_flag("GGML_CUDA_NO_HC_INJECT_FUSE", false);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    // prefill widths only: there the per-row kernel writes neither q8_1 side copy on RDNA3 (RDNA4 writes the MMQ one)
-    return !(off || hc != 4 || nt <= 8 || nt > INT_MAX || GGML_CUDA_CC_IS_RDNA4(cc) || n_embd < 1024 || n_embd % 2 != 0 ||
+    const bool is_r4 = GGML_CUDA_CC_IS_RDNA4(cc);
+    // On RDNA4, mmvf's wave-cliff guard steps block_size from 256 -> 224 at nt=4096 (exact multiple of 2048 wave slots);
+    // k_hc_combine_norm_inject uses IB=256 (exact match to mmvf without the cliff guard, and 100% CU wave occupancy).
+    const bool bs_ok = is_r4 ? (hc*n_embd >= 512) : (ggml_cuda_mmvf_block_size(ctx.device, hc*n_embd, nt) == 256);
+    return !(off || hc != 4 || nt <= 8 || nt > INT_MAX || n_embd < 1024 || n_embd % 2 != 0 ||
+            (is_r4 && n_embd % QK8_1_MMQ != 0) ||
             !rms_norm_vec_order((int) n_embd) || hc*n_embd*sizeof(float) > 64*1024 ||
-            ggml_cuda_info().devices[ctx.device].warp_size != 32 ||
-            ggml_cuda_mmvf_block_size(ctx.device, hc*n_embd, nt) != 256);
+            ggml_cuda_info().devices[ctx.device].warp_size != 32 || !bs_ok);
 }
 
 bool ggml_cuda_op_hc_combine_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * b,
         const ggml_tensor * inj, const ggml_tensor * gamma, const ggml_tensor * w_inj, int64_t n_embd, int64_t hc, int64_t nt,
         float s1, float b1, float s2, float b2, float eps, ggml_tensor * res, ggml_tensor * xn, ggml_tensor * inj_out, half * xn16,
-        float * rstd) {
-    if (!hc_inject_fuse_ok(ctx, n_embd, hc, nt)) {
+        float * rstd, block_q8_1_mmq * mmq) {
+    if (!hc_inject_fuse_ok(ctx, n_embd, hc, nt) || (mmq != nullptr && n_embd % QK8_1_MMQ != 0)) {
         return false;
     }
     GGML_ASSERT(ggml_is_contiguous(xn) && ggml_is_contiguous(res) && ggml_is_contiguous(gamma) && ggml_is_contiguous(w_inj) &&
@@ -627,8 +647,8 @@ bool ggml_cuda_op_hc_combine_norm_inject(ggml_backend_cuda_context & ctx, const 
     const size_t smem = hc*n_embd*sizeof(float);
     k_hc_combine_norm_inject<4, false><<<(unsigned) nt, 1024, smem, ctx.stream()>>>((const float *) x->data, (const float *) b->data,
             (const float *) inj->data, (const float *) gamma->data, (const float *) w_inj->data, (float *) res->data,
-            rstd ? nullptr : (float *) xn->data, xn16, rstd, (float *) inj_out->data, (int) n_embd, (int) gamma->ne[1], s1, b1, s2, b2,
-            eps, hc_moe_args {});
+            rstd ? nullptr : (float *) xn->data, xn16, rstd, mmq, (float *) inj_out->data, (int) nt, (int) n_embd,
+            (int) gamma->ne[1], s1, b1, s2, b2, eps, hc_moe_args {});
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -642,9 +662,10 @@ bool ggml_cuda_op_hc_moe_combine_norm_inject(ggml_backend_cuda_context & ctx, co
         const ggml_tensor * expert_scale, const ggml_tensor * weights, const ggml_tensor * shexp, const ggml_tensor * sgate,
         const ggml_tensor * x, const ggml_tensor * inj, const ggml_tensor * gamma, const ggml_tensor * w_inj, int64_t n_embd,
         int64_t hc, int64_t nt, float s1, float b1, float s2, float b2, float eps, ggml_tensor * res, ggml_tensor * xn,
-        ggml_tensor * inj_out, half * xn16, float * rstd) {
+        ggml_tensor * inj_out, half * xn16, float * rstd, block_q8_1_mmq * mmq) {
     auto al16 = [](const void * p) { return ((uintptr_t) p) % 16 == 0; };
     if (ggml_cuda_hc_moe_fuse_disabled(2) || !hc_inject_fuse_ok(ctx, n_embd, hc, nt) || n_embd % 4 != 0 ||
+            (mmq != nullptr && n_embd % QK8_1_MMQ != 0) ||
             !al16(experts->data) || !al16(shexp->data) || !al16(x->data) || !al16(res->data)) {
         return false;
     }
@@ -656,8 +677,8 @@ bool ggml_cuda_op_hc_moe_combine_norm_inject(ggml_backend_cuda_context & ctx, co
     const size_t smem = hc*n_embd*sizeof(float);
     k_hc_combine_norm_inject<4, true><<<(unsigned) nt, 1024, smem, ctx.stream()>>>((const float *) x->data, nullptr,
             (const float *) inj->data, (const float *) gamma->data, (const float *) w_inj->data, (float *) res->data,
-            rstd ? nullptr : (float *) xn->data, xn16, rstd, (float *) inj_out->data, (int) n_embd, (int) gamma->ne[1], s1, b1, s2, b2,
-            eps, moe);
+            rstd ? nullptr : (float *) xn->data, xn16, rstd, mmq, (float *) inj_out->data, (int) nt, (int) n_embd,
+            (int) gamma->ne[1], s1, b1, s2, b2, eps, moe);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -692,20 +713,25 @@ void ggml_cuda_op_hc_xn_materialize(ggml_backend_cuda_context & ctx, const float
 // ncols + eps), (scale * x) * w), then k_mul_sigmoid's x * hc_sigmoid(z), then mmqw_f32_to_f16_sat's saturating
 // conversion: bit-identical to the three launches and the pre-pass it replaces. Saves the normed rows' write and re-read
 // and the pre-pass read and write (Qwen3.8: ~400 MB per DeltaNet layer at 4096 tokens).
-static __global__ void __launch_bounds__(32) k_gdn_out_norm_gate(const float * x, const float * w, const float * z, float * dst,
-        half * d16, block_q8_1 * q8, const int nr1, const int nr2, const int64_t sx1, const int64_t sx2, const int64_t sx3,
+// halo-hybrid: 4 warps (4 head rows) per 128-thread block lifts the 50% WG-count occupancy cap on RDNA3/4.
+// Each warp processes one 128-wide head row (32 lanes x float4 = 128 elements = exact 1 block_q8_1_mmq).
+static __global__ void __launch_bounds__(128) k_gdn_out_norm_gate(const float * x, const float * w, const float * z, float * dst,
+        half * d16, block_q8_1 * q8, block_q8_1_mmq * mmq, const int nr1, const int nr2, const int64_t sx1, const int64_t sx2, const int64_t sx3,
         const int64_t sz1, const int64_t sz2, const int64_t sz3, const float eps) {
     constexpr int ncols = 128;
-    __shared__ float s_sum[32];
-    const int r1  = blockIdx.x;
+    const int warp = threadIdx.x / 32;
+    const int tid  = threadIdx.x % 32;
+    const int r1   = blockIdx.x * 4 + warp;
+    if (r1 >= nr1) {
+        return;
+    }
     const int r2  = blockIdx.y;
     const int r3  = blockIdx.z;
-    const int tid = threadIdx.x;
     const int64_t row = ((int64_t) r3*nr2 + r2)*nr1 + r1;
 
     const float4 xs = ((const float4 *) (x + r3*sx3 + r2*sx2 + r1*sx1))[tid];
     float tmp = rms_norm_sumsq4(xs);
-    tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, s_sum);
+    tmp = warp_reduce_sum<32>(tmp);
     const float scale = rsqrtf(tmp / ncols + eps);
 
     float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
@@ -718,7 +744,7 @@ static __global__ void __launch_bounds__(32) k_gdn_out_norm_gate(const float * x
     o.y = r.y * hc_sigmoid(zz.y);
     o.z = r.z * hc_sigmoid(zz.z);
     o.w = r.w * hc_sigmoid(zz.w);
-    if (dst) {   // nullptr: the f16 copy is the only output (its GEMM runs in the same fusion)
+    if (dst) {   // nullptr: the f16 or mmq copy is the only output (its GEMM runs in the same fusion)
         ((float4 *) (dst + row*ncols))[tid] = o;
     }
     if (q8) {   // the next GEMV's q8_1 copy (decode / verify widths): a block is 8 lanes, quantized as q8_side_store does
@@ -738,6 +764,21 @@ static __global__ void __launch_bounds__(32) k_gdn_out_norm_gate(const float * x
             bq->ds = make_half2(d, d*sumq);
         }
     }
+    if (mmq) {   // MMQ q8_1<D4> copy of [128*nr1, nr2] (r3 == 0): 8 lanes = 32 vals = 1 d4, 1 warp = 1 block_q8_1_mmq
+        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+        amax = warp_reduce_max<8>(amax);
+        const float d_inv = 127.0f / amax;
+        char4 q;
+        q.x = (int8_t) roundf(o.x * d_inv);
+        q.y = (int8_t) roundf(o.y * d_inv);
+        q.z = (int8_t) roundf(o.z * d_inv);
+        q.w = (int8_t) roundf(o.w * d_inv);
+        block_q8_1_mmq * y = mmq + (int64_t) r1 * nr2 + r2;
+        ((char4 *) y->qs)[tid] = q;
+        if (tid % 8 == 0) {
+            y->d4[tid / 8] = 1.0f / d_inv;
+        }
+    }
     if (d16) {
         const auto sat = [](const float v) { return v != v ? v : fminf(fmaxf(v, -65504.0f), 65504.0f); };
         half * h = d16 + row*ncols + 4*tid;
@@ -749,18 +790,18 @@ static __global__ void __launch_bounds__(32) k_gdn_out_norm_gate(const float * x
 }
 
 void ggml_cuda_op_gdn_out_norm_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,
-        const ggml_tensor * z, float eps, ggml_tensor * dst, half * d16, bool f16_only) {
-    GGML_ASSERT(!f16_only || d16);
+        const ggml_tensor * z, float eps, ggml_tensor * dst, half * d16, bool skip_dst, block_q8_1_mmq * mmq) {
+    GGML_ASSERT(!skip_dst || d16 || mmq);
     GGML_ASSERT(x->ne[0] == 128 && ggml_are_same_shape(x, z) && ggml_are_same_shape(x, dst) && ggml_is_contiguous(dst));
     GGML_ASSERT(x->ne[1] <= 65535 && x->ne[2] <= 65535 && x->ne[3] <= 65535);
-    const dim3 grid((unsigned) x->ne[1], (unsigned) x->ne[2], (unsigned) x->ne[3]);
+    const dim3 grid((unsigned) ((x->ne[1] + 3) / 4), (unsigned) x->ne[2], (unsigned) x->ne[3]);
     // decode / verify widths: register the q8_1 copy of the [128*heads, nt] view the out projection reads; with
     // 128*heads % MATRIX_ROW_PADDING == 0 the consumer's padded column layout is the flat block sequence
     const int64_t ne0f = x->ne[0]*x->ne[1];
-    block_q8_1 * q8 = !f16_only && !d16 && x->ne[3] == 1 && ne0f % MATRIX_ROW_PADDING == 0
+    block_q8_1 * q8 = !skip_dst && !d16 && !mmq && x->ne[3] == 1 && ne0f % MATRIX_ROW_PADDING == 0
         ? ggml_cuda_q8_side_reserve_rows(ctx, dst, ne0f, x->ne[2], ne0f) : nullptr;
-    k_gdn_out_norm_gate<<<grid, 32, 0, ctx.stream()>>>((const float *) x->data, (const float *) w->data, (const float *) z->data,
-            f16_only ? nullptr : (float *) dst->data, d16, q8, (int) x->ne[1], (int) x->ne[2],
+    k_gdn_out_norm_gate<<<grid, 128, 0, ctx.stream()>>>((const float *) x->data, (const float *) w->data, (const float *) z->data,
+            skip_dst ? nullptr : (float *) dst->data, d16, q8, mmq, (int) x->ne[1], (int) x->ne[2],
             x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float),
             z->nb[1] / sizeof(float), z->nb[2] / sizeof(float), z->nb[3] / sizeof(float), eps);
     CUDA_CHECK(cudaGetLastError());

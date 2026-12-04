@@ -4162,10 +4162,29 @@ static half * ggml_cuda_hc_xn16_reserve(ggml_backend_cuda_context * cuda_ctx, co
     return ggml_cuda_f16_side_reserve(*cuda_ctx, m.xn);
 }
 
-// halo-hybrid: with the f16 copy in place, the boundary need not write xn at all (Qwen3.8: 168 MB per boundary at 4096
-// tokens): its readers are the inject projection (inside the boundary), the hc down GEMM (the f16 copy) and the mix
-// MUL, which the up GEMM's mix epilogue does (mmq-wmma.cu) and which rebuilds xn from res and the per-stream rms
-// scales the kernel stores instead. Planned only when xn's use counts show exactly those readers; the evaluator then
+// RDNA4 counterpart of ggml_cuda_hc_xn16_reserve: MMQ q8_1<D4> side copy of a level-3 boundary's xn for the next
+// mix's hc down GEMM (the MUL_MAT behind the inject projection, its index in *k).
+static block_q8_1_mmq * ggml_cuda_hc_mmq_reserve(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
+        const ggml_cuda_hc_boundary_match & m, int * k) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    *k = m.level == 3 ? ggml_cuda_fuse_next(cgraph, m.j8 + 1) : cgraph->n_nodes;
+    if (!GGML_CUDA_CC_IS_RDNA4(cc) || *k >= cgraph->n_nodes || m.n_embd % QK8_1_MMQ != 0) {
+        return nullptr;
+    }
+    const ggml_tensor * mm = cgraph->nodes[*k];
+    if (mm->op != GGML_OP_MUL_MAT || ggml_cuda_fuse_root(mm->src[1]) != m.xn || mm->src[1]->data != m.xn->data ||
+            mm->src[1]->ne[0] != m.hc*m.n_embd || mm->src[1]->ne[1] != m.nt || mm->src[1]->ne[2] != 1 || mm->src[1]->ne[3] != 1 ||
+            mmq_get_q8_1_ds_layout(mm->src[0]->type) != MMQ_Q8_1_DS_LAYOUT_D4 ||
+            !ggml_cuda_should_use_mmq(mm->src[0]->type, cc, m.nt, 0)) {
+        return nullptr;
+    }
+    return ggml_cuda_mmq_side_reserve(*cuda_ctx, m.xn, m.hc*m.n_embd, m.nt);
+}
+
+// halo-hybrid: with the f16 (RDNA3) or MMQ (RDNA4) copy in place, the boundary need not write xn at all (Qwen3.8: 168 MB
+// per boundary at 4096 tokens): its readers are the inject projection (inside the boundary), the hc down GEMM (the side
+// copy) and the mix MUL (mmq-wmma.cu epilogue on RDNA3, k_hc_mix on RDNA4), which rebuilds xn from res and the per-stream
+// rms scales the kernel stores instead. Planned only when xn's use counts show exactly those readers; the evaluator then
 // runs the down GEMM itself (ggml_cuda_hc_xn_lazy_node) and materialises xn first for anything else. Returns the scale
 // buffer the kernel writes, nullptr to write xn. GGML_CUDA_NO_HC_XN_LAZY=1 disables
 static float * ggml_cuda_hc_xn_lazy_plan(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
@@ -4186,11 +4205,13 @@ static float * ggml_cuda_hc_xn_lazy_plan(ggml_backend_cuda_context * cuda_ctx, c
     if (i_xs < 0 || ggml_node_get_use_count(cgraph, m.j7) != 1 || ggml_node_get_use_count(cgraph, i_xs) != 3) {
         return nullptr;
     }
-    int i_up = -1, i_mul = -1;
+    int i_up = -1, i_sig = -1, i_mul = -1;
     for (int q = k + 1; q < n && q <= k + 16; ++q) {
         const ggml_tensor * t = cgraph->nodes[q];
         if (i_up < 0 && t->op == GGML_OP_MUL_MAT) {
             i_up = q;
+        } else if (i_up >= 0 && i_sig < 0 && ggml_cuda_fuse_unary(t, GGML_UNARY_OP_SIGMOID) && t->src[0] == cgraph->nodes[i_up]) {
+            i_sig = q;
         } else if (i_up >= 0 && t->op == GGML_OP_MUL && (t->src[0] == xs || t->src[1] == xs)) {
             i_mul = q;
             break;
@@ -4216,7 +4237,7 @@ static float * ggml_cuda_hc_xn_lazy_plan(ggml_backend_cuda_context * cuda_ctx, c
     }
     auto & L = cuda_ctx->hc_xn_lazy;
     L.xn = nullptr;   // armed by the caller once the boundary kernel has run
-    L.i_down = k; L.i_up = i_up;
+    L.i_down = k; L.i_up = i_up; L.i_sig = i_sig;
     L.res = m.add; L.gamma = (const float *) m.gamma->data; L.gamma_rows = (int) m.gamma->ne[1];
     L.n_embd = m.n_embd; L.hc = m.hc; L.nt = m.nt;
     return cuda_ctx->hc_rstd_buf;
@@ -4237,9 +4258,15 @@ static int ggml_cuda_hc_xn_lazy_node(ggml_backend_cuda_context * cuda_ctx, ggml_
     auto & L = cuda_ctx->hc_xn_lazy;
     ggml_tensor * node = cgraph->nodes[i];
     if (i == L.i_down) {
-        // the same WMMA GEMM the MUL_MAT dispatch reaches for this shape, on the f16 copy
+        // the same GEMM the MUL_MAT dispatch reaches for this shape, on the f16 (RDNA3) or MMQ (RDNA4) side copy
         if (ggml_cuda_f16_side_find(*cuda_ctx, node->src[1]) != nullptr &&
                 ggml_cuda_mul_mat_q_wmma(*cuda_ctx, node->src[0], node->src[1], node)) {
+            return 0;
+        }
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_mmq_side_find(*cuda_ctx, node->src[1], node->src[0]->type) != nullptr &&
+                ggml_cuda_should_use_mmq(node->src[0]->type, cc, node->src[1]->ne[1], 0)) {
+            ggml_cuda_mul_mat_q(*cuda_ctx, node->src[0], node->src[1], nullptr, node);
             return 0;
         }
         ggml_cuda_hc_xn_materialize(cuda_ctx);
@@ -4248,12 +4275,31 @@ static int ggml_cuda_hc_xn_lazy_node(ggml_backend_cuda_context * cuda_ctx, ggml_
     if (i == L.i_up) {
         const int skip = ggml_cuda_try_fuse_hc(cuda_ctx, cgraph, i);
         if (L.xn == nullptr) {
-            return skip;   // the mix epilogue took it
+            return skip;   // the mix epilogue took it (RDNA3)
+        }
+        if (skip == 0 && L.i_sig > L.i_up) {
+            // RDNA4: hc_up runs via MMQ (does not touch L.xn); k_hc_mix at L.i_sig will rebuild xn from res + rstd
+            bool reads = false;
+            for (int s = 0; s < GGML_MAX_SRC && node->src[s] != nullptr && !reads; ++s) {
+                const ggml_tensor * t = node->src[s];
+                reads = t == L.xn || ggml_cuda_fuse_root(t) == ggml_cuda_fuse_root(L.xn) || !ggml_cuda_fuse_disjoint(L.xn, t);
+            }
+            if (!reads) {
+                return -1;
+            }
         }
         ggml_cuda_hc_xn_materialize(cuda_ctx);
         return skip > 0 ? skip : -1;
     }
-    bool reads = i > L.i_up;
+    if (i == L.i_sig) {
+        const int skip = ggml_cuda_try_fuse_hc(cuda_ctx, cgraph, i);
+        if (L.xn == nullptr) {
+            return skip;   // k_hc_mix took it (RDNA4)
+        }
+        ggml_cuda_hc_xn_materialize(cuda_ctx);
+        return skip > 0 ? skip : -1;
+    }
+    bool reads = i > (L.i_sig >= 0 ? L.i_sig : L.i_up);
     for (int s = 0; s < GGML_MAX_SRC && node->src[s] != nullptr && !reads; ++s) {
         const ggml_tensor * t = node->src[s];
         reads = t == L.xn || ggml_cuda_fuse_root(t) == ggml_cuda_fuse_root(L.xn) || !ggml_cuda_fuse_disjoint(L.xn, t);
@@ -4299,24 +4345,43 @@ static int ggml_cuda_try_fuse_hc(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
         // x or z may be out's own memory (in place): each float4 is read, then written, by one thread at the same offset
         auto same_or_disjoint = [&](const ggml_tensor * t) { return ggml_cuda_fuse_disjoint(out, t) || (out->data == t->data && ggml_is_contiguous(t)); };
         if (!same_or_disjoint(x) || !same_or_disjoint(z)) { return 0; }
-        // the consumer: the next node, a WMMA GEMM over a reshape of out that converts it in its pre-pass
+        // the consumer: the next node, a WMMA GEMM (RDNA3) or MMQ GEMM (RDNA4) over a reshape of out
         half * d16 = nullptr;
+        block_q8_1_mmq * mmq = nullptr;
         const int m = ggml_cuda_fuse_next(cgraph, l + 1);
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         if (m < n && cgraph->nodes[m]->op == GGML_OP_MUL_MAT && ggml_cuda_fuse_root(cgraph->nodes[m]->src[1]) == out &&
-                cgraph->nodes[m]->src[1]->data == out->data && ggml_cuda_fuse_uses1(cgraph, l) &&
-                ggml_cuda_mul_mat_q_wmma_prepass(*cuda_ctx, cgraph->nodes[m]->src[0], cgraph->nodes[m]->src[1])) {
-            d16 = ggml_cuda_f16_side_reserve(*cuda_ctx, out);
+                cgraph->nodes[m]->src[1]->data == out->data && ggml_cuda_fuse_uses1(cgraph, l)) {
+            const ggml_tensor * m_node = cgraph->nodes[m];
+            const int64_t ne0f = x->ne[0]*x->ne[1];
+            if (ggml_cuda_mul_mat_q_wmma_prepass(*cuda_ctx, m_node->src[0], m_node->src[1])) {
+                d16 = ggml_cuda_f16_side_reserve(*cuda_ctx, out);
+            } else if (GGML_CUDA_CC_IS_RDNA4(cc) && x->ne[3] == 1 && ne0f % QK8_1_MMQ == 0 && ne0f % MATRIX_ROW_PADDING == 0 &&
+                    m_node->src[0]->ne[2] == 1 && m_node->src[0]->ne[3] == 1 &&
+                    m_node->src[1]->ne[0] == ne0f && m_node->src[1]->ne[1] == x->ne[2] &&
+                    m_node->src[1]->ne[2] == 1 && m_node->src[1]->ne[3] == 1 &&
+                    mmq_get_q8_1_ds_layout(m_node->src[0]->type) == MMQ_Q8_1_DS_LAYOUT_D4 &&
+                    !ggml_cuda_should_use_mmvq(m_node->src[0]->type, cc, m_node->src[1]->ne[1]) &&
+                    ggml_cuda_should_use_mmq(m_node->src[0]->type, cc, m_node->src[1]->ne[1], 0)) {
+                mmq = ggml_cuda_mmq_side_reserve(*cuda_ctx, out, ne0f, x->ne[2]);
+            }
         }
-        // halo-hybrid: the GEMM reads only the f16 copy, so with it in this fusion out is never written in f32 (Qwen3.8:
-        // 100 MB per GDN layer at 4096 tokens). GGML_CUDA_NO_F16_ONLY=1: write out and leave the GEMM to its node
+        // halo-hybrid: the GEMM reads only the f16 (RDNA3) or mmq (RDNA4) copy, so with it in this fusion out is never
+        // written in f32 (Qwen3.8: 100 MB per GDN layer at 4096 tokens). GGML_CUDA_NO_F16_ONLY=1 / GGML_CUDA_NO_MMQ_ONLY=1 disable
         static const bool f16_only_off = ggml_env_flag("GGML_CUDA_NO_F16_ONLY", false);
-        ggml_tensor * mm = d16 ? cgraph->nodes[m] : nullptr;
-        const bool f16_only = mm && !f16_only_off && mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
+        static const bool mmq_only_off = ggml_env_flag("GGML_CUDA_NO_MMQ_ONLY", false);
+        ggml_tensor * mm = (d16 || mmq) ? cgraph->nodes[m] : nullptr;
+        const bool skip_dst = mm && ((d16 && !f16_only_off) || (mmq && !f16_only_off && !mmq_only_off)) &&
+                mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
                 ggml_cuda_fuse_disjoint(mm, out) && ggml_cuda_fuse_views_belong(cgraph, i, m, { node, cgraph->nodes[j], cgraph->nodes[k], ggml_cuda_fuse_root(z), ggml_cuda_fuse_root(x), out });
-        ggml_cuda_op_gdn_out_norm_gate(*cuda_ctx, x, w, z, ggml_get_op_params_f32(node, 0), out, d16, f16_only);
-        if (f16_only) {
-            const bool ok = ggml_cuda_mul_mat_q_wmma(*cuda_ctx, mm->src[0], mm->src[1], mm);
-            GGML_ASSERT(ok && "the pre-pass predicate accepted this GEMM");
+        ggml_cuda_op_gdn_out_norm_gate(*cuda_ctx, x, w, z, ggml_get_op_params_f32(node, 0), out, d16, skip_dst, mmq);
+        if (skip_dst) {
+            if (d16) {
+                const bool ok = ggml_cuda_mul_mat_q_wmma(*cuda_ctx, mm->src[0], mm->src[1], mm);
+                GGML_ASSERT(ok && "the pre-pass predicate accepted this GEMM");
+            } else {
+                ggml_cuda_mul_mat_q(*cuda_ctx, mm->src[0], mm->src[1], nullptr, mm);
+            }
             return m - i;
         }
         return l - i;
@@ -4399,6 +4464,15 @@ static int ggml_cuda_try_fuse_hc(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
         // token every thread reads only its own stream-0 element of that region before writing it, and the
         // grid covers n_embd in one pass, so a base-aligned alias is race-free; any other overlap is not.
         auto alias_ok = [&](const ggml_tensor * in) { return ggml_cuda_fuse_disjoint(scale_node, in) || (nt == 1 && scale_node->data == in->data); };
+        auto & lazy = cuda_ctx->hc_xn_lazy;
+        if (lazy.xn != nullptr && xn == lazy.xn) {
+            if (!ggml_cuda_fuse_disjoint(scale_node, lazy.res) || !alias_ok(g)) { return 0; }
+            ggml_cuda_op_hc_mix(*cuda_ctx, xn, g, n_embd, hc, nt, ggml_cuda_fuse_param_f32(scale_node, 0),
+                    ggml_cuda_fuse_param_f32(scale_node, 1), scale_node,
+                    (const float *) lazy.res->data, cuda_ctx->hc_rstd_buf, lazy.gamma, lazy.gamma_rows);
+            lazy.xn = nullptr;
+            return sidx - i;
+        }
         if (!alias_ok(xn) || !alias_ok(g)) { return 0; }
         ggml_cuda_op_hc_mix(*cuda_ctx, xn, g, n_embd, hc, nt, ggml_cuda_fuse_param_f32(scale_node, 0), ggml_cuda_fuse_param_f32(scale_node, 1), scale_node);
         return sidx - i;
@@ -4613,10 +4687,11 @@ static int ggml_cuda_try_fuse_hc(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
         const float s2 = ggml_cuda_fuse_param_f32(m.sc2, 0), b2 = ggml_cuda_fuse_param_f32(m.sc2, 1);
         if (m.level == 3) {
             int k = -1;
-            half *  xn16 = ggml_cuda_hc_xn16_reserve(cuda_ctx, cgraph, m, &k);
-            float * rstd = xn16 ? ggml_cuda_hc_xn_lazy_plan(cuda_ctx, cgraph, m, k) : nullptr;
+            half *           xn16 = ggml_cuda_hc_xn16_reserve(cuda_ctx, cgraph, m, &k);
+            block_q8_1_mmq * mmq  = xn16 ? nullptr : ggml_cuda_hc_mmq_reserve(cuda_ctx, cgraph, m, &k);
+            float *          rstd = (xn16 || mmq) ? ggml_cuda_hc_xn_lazy_plan(cuda_ctx, cgraph, m, k) : nullptr;
             if (ggml_cuda_op_hc_combine_norm_inject(*cuda_ctx, m.x, m.b, m.inj, m.gamma, m.wi, m.n_embd, m.hc, m.nt,
-                        s1, b1, s2, b2, ggml_cuda_fuse_param_f32(m.rms, 0), m.add, m.xn, m.mm, xn16, rstd)) {
+                        s1, b1, s2, b2, ggml_cuda_fuse_param_f32(m.rms, 0), m.add, m.xn, m.mm, xn16, rstd, mmq)) {
                 if (rstd) {
                     cuda_ctx->hc_xn_lazy.xn = cgraph->nodes[k]->src[1];
                 }
@@ -4624,6 +4699,9 @@ static int ggml_cuda_try_fuse_hc(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
             }
             if (xn16) {
                 cuda_ctx->f16_side_prod = nullptr;   // reserved for nothing
+            }
+            if (mmq) {
+                cuda_ctx->mmq_side_prod = nullptr;
             }
         }
         if (m.level >= 2) {
@@ -4790,7 +4868,8 @@ static bool hc_f32_rows16(const ggml_tensor * t) {   // f32, contiguous dim 0, 1
 // ggml_cuda_hc_moe_find, k_hc_combine_norm_inject<4, true>). GGML_CUDA_NO_HC_MOE_FUSE: see hc.cuh
 static int ggml_cuda_try_fuse_hc_moe(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool no_hc_fuse = ggml_env_flag("GGML_CUDA_NO_HC_FUSE", false);
-    if (no_hc_fuse || ggml_cuda_hc_moe_fuse_disabled(2) || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (no_hc_fuse || ggml_cuda_hc_moe_fuse_disabled(2) || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
         return 0;
     }
     ggml_cuda_hc_moe_match m;
@@ -4806,14 +4885,18 @@ static int ggml_cuda_try_fuse_hc_moe(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     int k = -1;
-    half *  xn16 = ggml_cuda_hc_xn16_reserve(cuda_ctx, cgraph, bm, &k);
-    float * rstd = xn16 ? ggml_cuda_hc_xn_lazy_plan(cuda_ctx, cgraph, bm, k) : nullptr;
+    half *           xn16 = ggml_cuda_hc_xn16_reserve(cuda_ctx, cgraph, bm, &k);
+    block_q8_1_mmq * mmq  = xn16 ? nullptr : ggml_cuda_hc_mmq_reserve(cuda_ctx, cgraph, bm, &k);
+    float *          rstd = (xn16 || mmq) ? ggml_cuda_hc_xn_lazy_plan(cuda_ctx, cgraph, bm, k) : nullptr;
     if (!ggml_cuda_op_hc_moe_combine_norm_inject(*cuda_ctx, m.red.experts, m.red.expert_scale, m.red.weights, m.shexp, m.g,
                 bm.x, bm.inj, bm.gamma, bm.wi, bm.n_embd, bm.hc, bm.nt,
                 ggml_cuda_fuse_param_f32(bm.sc1, 0), ggml_cuda_fuse_param_f32(bm.sc1, 1), ggml_cuda_fuse_param_f32(bm.sc2, 0),
-                ggml_cuda_fuse_param_f32(bm.sc2, 1), ggml_cuda_fuse_param_f32(bm.rms, 0), bm.add, bm.xn, bm.mm, xn16, rstd)) {
+                ggml_cuda_fuse_param_f32(bm.sc2, 1), ggml_cuda_fuse_param_f32(bm.rms, 0), bm.add, bm.xn, bm.mm, xn16, rstd, mmq)) {
         if (xn16) {
             cuda_ctx->f16_side_prod = nullptr;   // reserved for nothing
+        }
+        if (mmq) {
+            cuda_ctx->mmq_side_prod = nullptr;
         }
         return 0;
     }
@@ -7015,6 +7098,55 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // halo-hybrid (P6): CPY(f16 -> f32) [optional RESHAPE] -> MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU + MUL_MAT_ID(down)
+    // feeds the pre-existing F16 crossing buffer straight into ggml_cuda_mmid_f16_moe, skipping both the f16 -> f32 CPY
+    // and mmid-f16's f32 -> f16 convert_src1. GGML_CUDA_NO_MMID_F16_SKIP_CPY=1 disables.
+    if (node->op == GGML_OP_CPY && node->src[0]->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32 &&
+            !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+            ggml_are_same_shape(node, node->src[0])) {
+        static const bool no_skip_cpy = ggml_env_flag("GGML_CUDA_NO_MMID_F16_SKIP_CPY", false);
+        const int j = no_skip_cpy ? cgraph->n_nodes : ggml_cuda_fuse_next(cgraph, i + 1);
+        if (j + 3 < cgraph->n_nodes &&
+                cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID &&
+                cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT_ID &&
+                cgraph->nodes[j + 2]->op == GGML_OP_GLU &&
+                cgraph->nodes[j + 3]->op == GGML_OP_MUL_MAT_ID) {
+            ggml_tensor * glu  = cgraph->nodes[j + 2];
+            ggml_tensor * gate = glu->src[0];
+            ggml_tensor * up   = glu->src[1];
+            ggml_tensor * down = cgraph->nodes[j + 3];
+            const bool pair_ok = (gate == cgraph->nodes[j] && up == cgraph->nodes[j + 1]) ||
+                                 (gate == cgraph->nodes[j + 1] && up == cgraph->nodes[j]);
+            const ggml_tensor * src1 = gate->src[1];
+            // ggml_cast creates GGML_OP_CPY with node->src[1] == node (self-reference), which adds +1 to its use_count
+            const int self_use = (node->src[1] == node) ? 1 : 0;
+            bool src_only = false;
+            if (pair_ok && src1 == up->src[1] && ggml_is_contiguous(src1) && src1->data == node->data &&
+                    ggml_nelements(src1) == ggml_nelements(node)) {
+                if (src1 == node) {
+                    src_only = ggml_node_get_use_count(cgraph, i) == 2 + self_use;
+                } else if (src1->op == GGML_OP_RESHAPE && src1->src[0] == node && !(src1->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    int i_r = -1;
+                    for (int q = i + 1; q < j; ++q) {
+                        if (cgraph->nodes[q] == src1) { i_r = q; break; }
+                    }
+                    src_only = i_r >= 0 && ggml_node_get_use_count(cgraph, i) == 1 + self_use &&
+                               ggml_node_get_use_count(cgraph, i_r) == 2;
+                }
+            }
+            if (src_only && down->src[1] == glu &&
+                    ggml_node_get_use_count(cgraph, j) == 1 &&
+                    ggml_node_get_use_count(cgraph, j + 1) == 1 &&
+                    ggml_node_get_use_count(cgraph, j + 2) == 1 &&
+                    !(glu->flags & GGML_TENSOR_FLAG_OUTPUT) && glu->view_src == nullptr &&
+                    (down->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                    ggml_cuda_fuse_disjoint(down, node->src[0]) &&
+                    ggml_cuda_mmid_f16_moe(*cuda_ctx, gate, up, glu, down, (const half *) node->src[0]->data)) {
+                return (j + 3) - i;
+            }
+        }
+    }
+
     bool fused_mul_mat_vec = false;
     int  fused_node_count  = 0;
 
@@ -8391,10 +8523,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    // halo-hybrid: hc inject reorder (RDNA3, prefill widths). qwen4exp builds each mix's down projection, then its thin
-    //     f32 inject projection, both of xn; put the inject first so it directly follows the hc boundary that produces
+    // halo-hybrid: hc inject reorder (RDNA3 & RDNA4, prefill widths). qwen4exp builds each mix's down projection, then its
+    //     thin f32 inject projection, both of xn; put the inject first so it directly follows the hc boundary that produces
     //     xn, which then computes it (k_hc_combine_norm_inject, hc.cu). Both read only xn and a weight.
-    if (!disable_fusion && !ggml_cuda_hc_boundary_disabled(1) && GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+    const int opt_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!disable_fusion && !ggml_cuda_hc_boundary_disabled(1) && (GGML_CUDA_CC_IS_RDNA3(opt_cc) || GGML_CUDA_CC_IS_RDNA4(opt_cc))) {
         for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
             ggml_tensor * a = cgraph->nodes[i];
             ggml_tensor * q = cgraph->nodes[i + 1];
@@ -8412,7 +8545,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    // halo-hybrid: MoE output into the hc boundary (ggml_cuda_try_fuse_hc_moe, RDNA3, prefill widths). qwen4exp
+    // halo-hybrid: MoE output into the hc boundary (ggml_cuda_try_fuse_hc_moe, RDNA3 & RDNA4, prefill widths). qwen4exp
     //     builds the routed reduction, then the shared expert (gate/up/GLU/down GEMMs and the gate logit), then its
     //     sigmoid gate and the ADD that the boundary reads: move the reduction down behind the shared expert so the run
     //     reduction -> gate -> ADD -> boundary -> inject is contiguous (the nodes it moves past do not read it). Keep
@@ -8420,7 +8553,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     //     reads them while it writes the boundary's three outputs. After the inject reorder, which puts the inject GEMM
     //     right behind xn.
     if (!disable_fusion && !ggml_cuda_hc_boundary_disabled(1) && !ggml_cuda_hc_moe_fuse_disabled(1) &&
-            GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            (GGML_CUDA_CC_IS_RDNA3(opt_cc) || GGML_CUDA_CC_IS_RDNA4(opt_cc))) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_cuda_hc_moe_match m;
             if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_hc_moe_find(cgraph, i, m, /*adjacent =*/ false)) {
@@ -8449,6 +8582,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
             i = m.i_sig - 1;   // the reduction now ends right before the SIGMOID
+        }
+    }
+
+    // halo-hybrid (P6): keep the F16 crossing tensor alive through mmid_f16_moe's down projection when CPY(f16 -> f32)
+    //     is skipped directly into ggml_cuda_mmid_f16_moe (so down's output never aliases the F16 input).
+    if (!disable_fusion && !ggml_env_flag("GGML_CUDA_NO_MMID_F16_SKIP_CPY", false)) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_CPY || node->src[0]->type != GGML_TYPE_F16 || node->type != GGML_TYPE_F32) {
+                continue;
+            }
+            const int j = ggml_cuda_fuse_next(cgraph, i + 1);
+            if (j + 3 < cgraph->n_nodes &&
+                    cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID &&
+                    cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT_ID &&
+                    cgraph->nodes[j + 2]->op == GGML_OP_GLU &&
+                    cgraph->nodes[j + 3]->op == GGML_OP_MUL_MAT_ID) {
+                ggml_tensor * glu = cgraph->nodes[j + 2];
+                if ((glu->src[0] == cgraph->nodes[j] && glu->src[1] == cgraph->nodes[j + 1]) ||
+                        (glu->src[0] == cgraph->nodes[j + 1] && glu->src[1] == cgraph->nodes[j])) {
+                    if (ggml_cuda_fuse_root(glu->src[0]->src[1]) == node) {
+                        params->add_alloc_dep(params->user_data,
+                                const_cast<ggml_tensor *>(ggml_cuda_fuse_root(node->src[0])), cgraph->nodes[j + 3]);
+                        i = j + 3;
+                    }
+                }
+            }
         }
     }
 

@@ -7,6 +7,7 @@ bool ggml_cuda_mmid_f16_enabled();
 bool ggml_cuda_mmid_f16_takes(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                         const ggml_tensor * ids, ggml_tensor * dst);
-// gate + up + swiglu + down of one routed MoE block in two launches (paired gate/up, then down on its F16 output)
+// gate + up + swiglu + down of one routed MoE block in two launches (paired gate/up, then down on its F16 output).
+// x16_override: pre-existing contiguous [k, n_tokens] F16 input (e.g. from LLAMA_MOE_F16_CROSS), skipping src1 conversion.
 bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-                            const ggml_tensor * glu, ggml_tensor * down);
+                            const ggml_tensor * glu, ggml_tensor * down, const half * x16_override = nullptr);

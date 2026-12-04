@@ -282,7 +282,7 @@ __launch_bounds__(256) __global__
     const int sub = chunk % (BK * 4);
     const int c_row = t_local + t;
     const std::int32_t src = (chunk < kActChunks && c_row < bucket_rows)
-                                 ? rows_in[bucket_begin + c_row]
+                                 ? (rows_in ? rows_in[bucket_begin + c_row] : (bucket_begin + c_row))
                                  : -1;
     a_src[i] = src >= 0 ? x + (static_cast<std::size_t>(src) * k) + (sub * 8)
                         : nullptr;
@@ -580,7 +580,7 @@ __launch_bounds__(256) __global__
         const int t = t_local + j * 16 + flat / kRows;
         const int r = flat % kRows;
         if (t < bucket_rows && r_block + r < m_i) {
-          const std::int32_t dst = rows_out[bucket_begin + t];
+          const std::int32_t dst = rows_out ? rows_out[bucket_begin + t] : (bucket_begin + t);
           if (dst >= 0) {
             const int idx = (r / 16) * plane + (flat / kRows) * stride + r % 16;
             // Preserve the separate projection epilogue's F32 evaluation
@@ -636,7 +636,7 @@ __launch_bounds__(256) __global__
           const unsigned tr = flat / BM, row = flat % BM;
           const unsigned t = t_local + j * 16 + tr, r = r_block + row;
           if (t < unsigned(bucket_rows) && r < m) {
-            const int dst = rows_out[bucket_begin + t];
+            const int dst = rows_out ? rows_out[bucket_begin + t] : int(bucket_begin + t);
             if (dst >= 0) {
               float2 v =
                   *reinterpret_cast<const float2*>(scratch + tr * stride + row);
@@ -682,7 +682,7 @@ __launch_bounds__(256) __global__
         const int t = t0 + (flat >> 4);
         const int r = r0 + (flat & 15);
         if (t < bucket_rows && r < m_i) {
-          const std::int32_t dst = rows_out[bucket_begin + t];
+          const std::int32_t dst = rows_out ? rows_out[bucket_begin + t] : (bucket_begin + t);
           if (dst >= 0) {
             const std::size_t o = (static_cast<std::size_t>(dst) * m) +
                                   static_cast<std::size_t>(r);
@@ -894,7 +894,7 @@ bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 // F32 outputs nor the GLU output are written and down skips its conversion. The three skipped nodes must have no other
 // reader (the caller checks). GGML_CUDA_MMID_F16_PAIR=0 disables.
 bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-                            const ggml_tensor * glu, ggml_tensor * down) {
+                            const ggml_tensor * glu, ggml_tensor * down, const half * x16_override) {
   static const bool disabled = !ggml_env_flag("GGML_CUDA_MMID_F16_PAIR", true);
   if (disabled) {
     return false;
@@ -916,13 +916,20 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   const int64_t n_rows = n_used*n_tokens;
   const int64_t m_down = down->src[0]->ne[1];
 
-  ggml_cuda_pool_alloc<__half>  act(ctx.pool(), n_rows*m);          // down's F16 input, row = token*n_used + slot
+  // halo-hybrid: gate/up and down share identical expert buckets and output row map (out_g[c] == in_d[c] == out_d[c] ==
+  // token*n_used + slot, bounds_d == bounds), so one mm_ids_helper pass suffices. Moreover, storing intermediate F16
+  // activations in bucket-sorted contiguous order (rows_out=nullptr on pair, rows_in=nullptr on down) avoids scattering
+  // and gathering act across DRAM; GGML_CUDA_MMID_F16_NO_COMPACT_ACT=1 restores scattered act for A/B verification.
+  static const bool compact_act = !ggml_env_flag("GGML_CUDA_MMID_F16_NO_COMPACT_ACT", false);
+
+  ggml_cuda_pool_alloc<__half>  act(ctx.pool(), n_rows*m);
   ggml_cuda_pool_alloc<int32_t> in_g(ctx.pool(), n_rows), out_g(ctx.pool(), n_rows);
-  ggml_cuda_pool_alloc<int32_t> in_d(ctx.pool(), n_rows), out_d(ctx.pool(), n_rows);
-  ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), n_experts + 1), bounds_d(ctx.pool(), n_experts + 1);
+  ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), n_experts + 1);
 
   ggml_cuda_pool_alloc<__half>  x16(ctx.pool());   // allocated last, as above
-  const __half * x16p = ggml_is_contiguous(src1) ? ggml_cuda_f16_side_find(ctx, src1) : nullptr;   // as above
+  const __half * x16p = x16_override != nullptr
+      ? x16_override
+      : (ggml_is_contiguous(src1) ? ggml_cuda_f16_side_find(ctx, src1) : nullptr);
   if (x16p == nullptr) {
     x16.alloc(n_tokens*k);
     mmid_f16_convert_src1<<<(unsigned) n_tokens, 256, 0, stream>>>((const char *) src1->data, x16.get(), k, 1,
@@ -932,8 +939,6 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   const int si1 = (int) (ids->nb[1] / sizeof(int32_t));
   ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, in_g.get(), out_g.get(), bounds.get(),
       (int) n_experts, (int) n_tokens, (int) n_used, 1, si1, 1, /*write_inverse =*/ false, stream);
-  ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, in_d.get(), out_d.get(), bounds_d.get(),
-      (int) n_experts, (int) n_tokens, (int) n_used, (int) n_used, si1, (int) n_used, /*write_inverse =*/ false, stream);
 
   const int64_t mean = n_rows / n_experts;
   const int bn = mean >= 40 ? 48 : 16;
@@ -944,17 +949,19 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   } else {
     mmid_f16_tile_list<16><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap);
   }
+  const int32_t * pair_out = compact_act ? nullptr : out_g.get();
+  const int32_t * down_in  = compact_act ? nullptr : out_g.get();
 #define MMID_F16_PAIR_CASE(T) \
-  if (bn == 48) mmid_f16_launch_pair<T, 48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), out_g.get(), act.get(), m, k, stream); \
-  else          mmid_f16_launch_pair<T, 16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), out_g.get(), act.get(), m, k, stream);
+  if (bn == 48) mmid_f16_launch_pair<T, 48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); \
+  else          mmid_f16_launch_pair<T, 16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream);
   if (tg == WeightType::kQ4_K) { MMID_F16_PAIR_CASE(WeightType::kQ4_K) } else { MMID_F16_PAIR_CASE(WeightType::kQ5_K) }
 #undef MMID_F16_PAIR_CASE
 
-  // down over the F16 activations (same buckets and tiles; its own row maps: src1 rows are token*n_used + slot)
+  // down over the F16 activations (same buckets and tiles; out_g scatters final F32 to token*n_used + slot)
   float * out = (float *) down->data;
 #define MMID_F16_CASE(T) \
-  if (bn == 48) mmid_f16_launch<T, 48>(down->src[0]->data, act.get(), tiles.get(), cap, bounds_d.get(), in_d.get(), out_d.get(), out, m_down, m, stream); \
-  else          mmid_f16_launch<T, 16>(down->src[0]->data, act.get(), tiles.get(), cap, bounds_d.get(), in_d.get(), out_d.get(), out, m_down, m, stream);
+  if (bn == 48) mmid_f16_launch<T, 48>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream); \
+  else          mmid_f16_launch<T, 16>(down->src[0]->data, act.get(), tiles.get(), cap, bounds.get(), down_in, out_g.get(), out, m_down, m, stream);
   switch (td) {
     case WeightType::kQ4_K: MMID_F16_CASE(WeightType::kQ4_K); break;
     case WeightType::kQ5_K: MMID_F16_CASE(WeightType::kQ5_K); break;
