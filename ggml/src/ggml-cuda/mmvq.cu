@@ -1822,7 +1822,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                             }
                         }
                         if (dbg) {
-                            fprintf(stderr, "mmvq rdna3: rows=%d K=%d n=%d ch*s=%lld slots=%lld trips=%lld -> %d warps x %d rows\n",
+                            GGML_LOG_INFO("mmvq rdna3: rows=%d K=%d n=%d ch*s=%lld slots=%lld trips=%lld -> %d warps x %d rows\n",
                                 nrows_x, ncols_x, c_ncols_dst, (long long) launches, (long long) slots, (long long) trips(1), nwarps, rpb);
                         }
                         switch (nwarps) {
@@ -1863,7 +1863,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     const bool tall = can_tall && wide && nrows_x <= 64 && blocks_per_row_x >= 32 * blocks_per_iter_1warp &&
                         !on_cliff((int64_t) nrows_x * 32 * launches);
                     if (dbg) {
-                        fprintf(stderr, "mmvq rdna4: rows=%d K=%d n=%d ch*s=%lld slots=%lld long_k=%d big=%d -> %s\n",
+                        GGML_LOG_INFO("mmvq rdna4: rows=%d K=%d n=%d ch*s=%lld slots=%lld long_k=%d big=%d -> %s\n",
                             nrows_x, ncols_x, c_ncols_dst,
                             (long long) launches, (long long) slots, long_k, big, tall ? "tall" : wide ? "wide" : "upstream");
                     }

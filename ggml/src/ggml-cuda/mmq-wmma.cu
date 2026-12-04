@@ -735,10 +735,10 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 #endif // MMQ_WMMA_ENABLED
 
 bool ggml_cuda_mul_mat_q_wmma_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
-        const ggml_tensor * xn, int64_t n_embd, int64_t hc, float scale, float bias, ggml_tensor * out, float * g_debug,
+        const ggml_tensor * xn, int64_t n_embd, int64_t hc, float scale, float bias, ggml_tensor * out,
         const ggml_cuda_hc_xn_src * xs, half * out16) {
 #ifndef MMQ_WMMA_ENABLED
-    GGML_UNUSED_VARS(ctx, w, x, xn, n_embd, hc, scale, bias, out, g_debug, xs, out16);
+    GGML_UNUSED_VARS(ctx, w, x, xn, n_embd, hc, scale, bias, out, xs, out16);
     return false;
 #else
     static const bool off = ggml_env_flag("GGML_CUDA_NO_HC_MIX_GEMM", false);
@@ -765,7 +765,7 @@ bool ggml_cuda_mul_mat_q_wmma_hc_mix(ggml_backend_cuda_context & ctx, const ggml
         mix.res = xs->res; mix.rstd = xs->rstd; mix.gamma = xs->gamma; mix.gamma_rows = xs->gamma_rows;
     }
     mix.out16 = out16;
-#define MMQW_MIX(LZ, O16) launch_mul_mat_q_wmma<GGML_TYPE_Q8_0, 128, 128, 64, 4, 2, 1, 1, true, 4, LZ, O16>(w->data, x->data, g_debug, \
+#define MMQW_MIX(LZ, O16) launch_mul_mat_q_wmma<GGML_TYPE_Q8_0, 128, 128, 64, 4, 2, 1, 1, true, 4, LZ, O16>(w->data, x->data, nullptr, \
         (int) M, (int) N, (int) K, K, M, ctx.stream(), mix)
     if (xs != nullptr) {
         if (out16 != nullptr) { MMQW_MIX(true, true); } else { MMQW_MIX(true, false); }

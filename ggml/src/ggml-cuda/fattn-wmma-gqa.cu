@@ -545,8 +545,11 @@ static void fa_gqa12_launch(ggml_backend_cuda_context & ctx, const ggml_tensor *
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, nullptr, skip->lists, skip->vals,
             out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
             0, nbo1, nbo2, gate, gate_s, gate_hs, d16);
-        ctx.pool().free(skip->buf, skip->buf_size);
-        *skip = {};
+        skip->mask   = nullptr;   // keep skip->buf / skip->buf_cap allocated for reuse
+        skip->lists  = nullptr;
+        skip->vals   = nullptr;
+        skip->cap    = 0;
+        skip->groups = 0;
     } else {
         ggml_cuda_pool_alloc<int32_t> lists(ctx.pool(), size_t(groups) * (cap + 1));
         ggml_cuda_flash_attn_ext_compact_mask(mask, lists.get(), cap, kQueries, stream);

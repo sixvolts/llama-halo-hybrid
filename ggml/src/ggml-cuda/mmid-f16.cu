@@ -770,30 +770,46 @@ __launch_bounds__(256) __global__
 #endif
 
 
-// Tile list for BN-token tiles: one block, one thread per expert, prefix sum in LDS. Unused slots up to cap get -1.
+// Tile list for BN-token tiles: one block, one thread per expert, 2-barrier warp-shuffle prefix sum in LDS.
+// Unused slots up to cap get -1. Caller guarantees n_experts <= 1024 (mmid_f16_check).
 template <int BN>
 __global__ void mmid_f16_tile_list(const int32_t * __restrict__ bounds, const int n_experts, int32_t * __restrict__ tiles,
                                    const int cap) {
+  constexpr int NTHR   = 1024;
+  constexpr int NWARPS = NTHR / WARP_SIZE;
   __shared__ int offs[1025];
-  for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
-    offs[e + 1] = (bounds[e + 1] - bounds[e] + BN - 1) / BN;
-  }
-  if (threadIdx.x == 0) {
-    offs[0] = 0;
+  __shared__ int wsum[NWARPS];
+  const int tid  = threadIdx.x;
+  const int warp = tid / WARP_SIZE;
+  const int lane = tid % WARP_SIZE;
+  const int v    = tid < n_experts ? (bounds[tid + 1] - bounds[tid] + BN - 1) / BN : 0;
+  const int inc  = warp_prefix_inclusive_sum<int>(v);
+  if (lane == WARP_SIZE - 1) {
+    wsum[warp] = inc;
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    for (int e = 0; e < n_experts; ++e) {
-      offs[e + 1] += offs[e];
+  if (warp == 0) {
+    const int w  = lane < NWARPS ? wsum[lane] : 0;
+    const int ws = warp_prefix_inclusive_sum<int>(w);
+    if (lane < NWARPS) {
+      wsum[lane] = ws;
     }
   }
   __syncthreads();
-  for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
-    for (int j = offs[e]; j < offs[e + 1]; ++j) {
-      tiles[j] = e | ((j - offs[e]) << 16);
+  const int excl = (warp > 0 ? wsum[warp - 1] : 0) + inc - v;
+  if (tid < n_experts) {
+    offs[tid] = excl;
+  }
+  if (tid == n_experts - 1) {
+    offs[n_experts] = excl + v;
+  }
+  __syncthreads();
+  if (tid < n_experts) {
+    for (int j = offs[tid]; j < offs[tid + 1]; ++j) {
+      tiles[j] = tid | ((j - offs[tid]) << 16);
     }
   }
-  for (int j = offs[n_experts] + threadIdx.x; j < cap; j += blockDim.x) {
+  for (int j = offs[n_experts] + tid; j < cap; j += NTHR) {
     tiles[j] = -1;
   }
 }
