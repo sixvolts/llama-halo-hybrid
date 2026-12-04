@@ -101,6 +101,9 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_KQ_WMMA=0` | q4_K / q5_K / q6_K GEMMs on WMMA (RDNA3 and RDNA4) |
 | `GGML_CUDA_MMID_F16=0` | the f16 routed expert GEMM where it measured faster (`=1` uses it for every eligible shape) |
 | `GGML_CUDA_MMID_F16_PAIR=0` | gate and up of the f16 expert GEMM as one paired kernel with the GLU in its epilogue |
+| `GGML_CUDA_MMID_F16_NO_COMPACT_ACT=1` | compacting the f16 expert GEMM's activations into contiguous per-expert buckets (back to indirect gather) |
+| `GGML_CUDA_MMID_F16_NO_FUSE_REDUCE=1` | fusing the trailing MoE weighted sum into the f16 down-projection epilogue |
+| `GGML_CUDA_NO_MMID_F16_SKIP_CPY=1` | feeding the cross-device f16 buffer straight into the f16 expert GEMM (back to the f16 -> f32 CPY + f32 -> f16 prepass) |
 | `GGML_CUDA_MMQ_GATEUP=0` | sharing gate/up's quantize and expert sort (1) and the fused gate+up+GLU MMQ kernel (2, default) |
 | `GGML_CUDA_MMQ_MOE_TILE_LIST=0` | the compact list of non-empty expert tiles (back to launching empty blocks) |
 | `GGML_CUDA_MMQ_SUBTILE_SKIP=0` | skipping 16-column subtiles past the last token |
@@ -114,7 +117,8 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 |---|---|
 | `GGML_CUDA_FA_NO_SPARSE=1` | the sparse flash-attention walk on RDNA for top-k-selected attention (GLM-5.3 DSA, D=512) |
 | `GGML_CUDA_FA_SPARSE_D256=0` | the same for Qwen3.8's QSA layers (D=256) at prefill widths |
-| `GGML_CUDA_FA_GQA12=0` | the RDNA3 QSA prefill attention kernel with 4 queries x 12 heads per block (back to the MMA kernel's 16 x 4 union walk) |
+| `GGML_CUDA_FA_GQA12=0` | the RDNA3/RDNA4 QSA prefill attention kernel with 4 queries x 12 heads per block (back to the MMA kernel's 16 x 4 union walk) |
+| `GGML_CUDA_FA_GQA12_R4=0` | the RDNA4 path of `GGML_CUDA_FA_GQA12` |
 | `GGML_CUDA_NO_FA_GATE_FUSE=1` | the qwen4exp attention output gate in that kernel's epilogue |
 | `GGML_CUDA_FA_SPARSE_PAIRS=0` | two queries sharing one gathered tile at prefill |
 | `GGML_CUDA_FA_NCOLS16=0` | 16 heads of one query per tile for one-query-per-sequence batches (back to 8) |
@@ -175,6 +179,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_HC_XN_LAZY=1` | the hc boundary writes the normed streams in f32 again instead of leaving them to the mix epilogue to rebuild (RDNA3 prefill) |
 | `GGML_CUDA_NO_F32_TILE_PAIR=1` | two thin f32 projections of the same activations (qwen4exp ssm_beta + ssm_alpha) as one f32 tile launch at prefill (AMD) |
 | `GGML_CUDA_NO_F16_ONLY=1` | the GDN output norm+gate writes its f32 result again instead of only the f16 copy its ssm_out GEMM reads (that GEMM then runs inside the fusion; RDNA prefill) |
+| `GGML_CUDA_NO_MMQ_ONLY=1` | the GDN output norm+gate writes its f32 result again instead of only the q8_1 MMQ copy its ssm_out GEMM reads (RDNA4 prefill) |
 | `GGML_CUDA_NO_HC_MIX_F16=1` | the hc up GEMM's mix epilogue writes no f16 copy of the mixed rows (the next GEMMs convert them themselves again; RDNA3 prefill) |
 | `GGML_CUDA_NO_HC_MIX_SPLIT=1` | the multi-block hc mix kernel (back to one block per token) |
 | `GGML_CUDA_NO_EWCHAIN=1` | generic element-wise chain fusion |
@@ -214,6 +219,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_GEMV_GROUP_MINROWS` | 512 | fewest total rows for a GEMV group (smaller groups run per matrix) |
 | `GGML_CUDA_GEMV_GROUP_F32ROWS` | 0 | fewest rows of an f32 member of a GEMV group |
 | `GGML_CUDA_MMID_F16_MIN` | 64 | fewest tokens for the f16 expert GEMM |
+| `GGML_CUDA_MMID_F16_BN` | 0 (auto) | override the f16 expert GEMM column tile width (`16`, `32`, `48`, `64`, `80`, `96`, `112`; `0` picks by mean rows/expert) |
 | `GGML_CUDA_MMID_HIST_MIN` | 1 | fewest tokens for the expert histogram kernel (0 = off) |
 | `GGML_CUDA_MMID_WIDE_MIN` | 512 | fewest tokens for the wide expert-sort kernel (0 = off) |
 | `GGML_CUDA_MMID_MMVQ_MAX_RDNA3` | 0 (built-in table) | cap the expert GEMV path at N tokens for the k-quants on RDNA3 (lowering only) |
@@ -250,7 +256,7 @@ Measured, kept for comparison, off by default. They may be removed.
 ## Diagnostics
 
 They log at the library's INFO level, which `llama-server` and `llama-cli` show with `-lv 4`; the op timer
-(`GGML_CUDA_TIME_OPS`) and the GEMV planner trace print to stderr directly.
+(`GGML_CUDA_TIME_OPS`) prints to stderr directly.
 
 | Switch | What |
 |---|---|
@@ -271,7 +277,6 @@ They log at the library's INFO level, which `llama-server` and `llama-cli` show 
 | `LLAMA_LANES_DEBUG=1` | per prefill pair: tokens, splits, wall time (2-4 add detail) |
 | `LLAMA_KQ_MASK_VERIFY=1` | fill every mask on one thread as well and abort if the threaded fill differs |
 | `LLAMA_QSA_LAYOUT_CHECK=1` | verify every cell of the shared-pool QSA layout |
-| `GGML_CUDA_HC_MIX_GEMM_CHECK=N` | compare the fused hc up projection + mix against the plain GEMM + k_hc_mix on the first N calls (host copies; disable graphs) |
 | `GGML_CUDA_HC_MIX_GEMM_DEBUG=1` | why a hc up projection did not take the fused WMMA mix |
 | `LLAMA_LOOKUP_TRACE=1` | every prompt-lookup copy: position, match length, accepted tokens |
 | `LLAMA_MTP_DV_TRACE=1` | per request, MTP drafts on the draft vocabulary vs the full head |
