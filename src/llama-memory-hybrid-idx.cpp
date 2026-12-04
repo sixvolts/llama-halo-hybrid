@@ -666,23 +666,9 @@ void llama_memory_hybrid_idx::set_input_qsa(
     GGML_ASSERT(r <= 64);
     const uint64_t slots_full = r == 64 ? ~uint64_t(0) : ((uint64_t(1) << r) - 1);
 
-    // TODO: this runs per ubatch and is O(n_kv) per stream, about 865 us at 33k context. the cost
-    //       is the per-cell scan rather than these allocations, so hoisting them buys nothing
-    std::vector<int32_t>  blk_of(n_kv);
-    std::vector<int32_t>  cell_grp(n_kv);
-    std::vector<int32_t>  grp_head(n_blocks);
-    std::vector<int32_t>  grp_next;
-    std::vector<int32_t>  grp_first;
-    std::vector<int32_t>  grp_slot0;
-    std::vector<uint64_t> grp_slots;
-    std::vector<int32_t>  grp_bid;
-    std::vector<int32_t>  bid_idx;
-    std::vector<int32_t>  bid_cell;
-    std::vector<int32_t>  bid_slot0;
-
-    std::vector<int32_t> order;
-    std::vector<int32_t> rank;
-
+    // The general fallback grouping scan below is O(n_kv) per stream (~865 us at 33k); the common decode
+    // layouts (qsa_shared_pool and contiguous single-sequence identity cells) return via the O(n_kv)
+    // direct-write fast paths below without allocating any scratch vectors.
     std::fill(dst_blk_pos, dst_blk_pos + 4*n_blocks*n_ns, 0);
 
     // halo-hybrid: a shared pool whose groups are the ubatch's sequences, each laid out from its own base cell (see
@@ -734,6 +720,22 @@ void llama_memory_hybrid_idx::set_input_qsa(
         vis.set(ubatch->seq_id_unq[i]);
     }
 
+    // Lazily sized only when a stream enters the general fallback scan below.
+    std::vector<int32_t>  blk_of;
+    std::vector<int32_t>  cell_grp;
+    std::vector<int32_t>  grp_head;
+    std::vector<int32_t>  grp_next;
+    std::vector<int32_t>  grp_first;
+    std::vector<int32_t>  grp_slot0;
+    std::vector<uint64_t> grp_slots;
+    std::vector<int32_t>  grp_bid;
+    std::vector<int32_t>  bid_idx;
+    std::vector<int32_t>  bid_cell;
+    std::vector<int32_t>  bid_slot0;
+
+    std::vector<int32_t> order;
+    std::vector<int32_t> rank;
+
     for (int64_t s = 0; s < n_ns; ++s) {
         // ubatch index s*n_tps belongs to this stream; ask which cells array it uses
         const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
@@ -743,10 +745,6 @@ void llama_memory_hybrid_idx::set_input_qsa(
         int32_t * cur_blk_cells = dst_blk_cells + s*(r*n_blocks);
 
         std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
-
-        bid_idx  .clear();
-        bid_cell .clear();
-        bid_slot0.clear();
 
         int n_seq_present = 0;
 
@@ -806,6 +804,10 @@ void llama_memory_hybrid_idx::set_input_qsa(
             }
         }
 
+        bid_idx  .clear();
+        bid_cell .clear();
+        bid_slot0.clear();
+
         // a cell no block covers needs its own -inf, which a per-block bias cannot carry
         // every cache path keeps the position below the cell window, so this stays false
         bool oor = false;
@@ -816,9 +818,9 @@ void llama_memory_hybrid_idx::set_input_qsa(
 
         auto group_cells = [&]() {
             // -1 means no usable block: an incomplete or short group cannot be pooled
-            std::fill(blk_of.begin(),   blk_of.end(),   -1);
-            std::fill(cell_grp.begin(), cell_grp.end(), -1);
-            std::fill(grp_head.begin(), grp_head.end(), -1);
+            blk_of  .assign(n_kv,     -1);
+            cell_grp.assign(n_kv,     -1);
+            grp_head.assign(n_blocks, -1);
 
             grp_next .clear();
             grp_first.clear();
