@@ -21,7 +21,11 @@
 #if defined(GGML_USE_HIP)
 
 typedef __attribute__((ext_vector_type(8)))  float    fgqa_v8f;
-typedef __attribute__((ext_vector_type(16))) _Float16 fgqa_v16h;
+#if defined(RDNA4)
+typedef __attribute__((ext_vector_type(8)))  _Float16 fgqa_frag_t;
+#else
+typedef __attribute__((ext_vector_type(16))) _Float16 fgqa_frag_t;
+#endif
 
 namespace {
 
@@ -41,8 +45,10 @@ constexpr int kVRegs   = (kKeys * kD) / (256 * 8);   // 2 uint4 of V per thread 
 static_assert(kRows % 16 == 0, "row blocks");
 static_assert(kKSteps == 2 * 8, "8 waves own two 16-dim O tiles each");
 
-static __device__ __forceinline__ fgqa_v8f fgqa_wmma(const fgqa_v16h a, const fgqa_v16h b, const fgqa_v8f c) {
-#if defined(AMD_WMMA_AVAILABLE) && !defined(RDNA4)
+static __device__ __forceinline__ fgqa_v8f fgqa_wmma(const fgqa_frag_t a, const fgqa_frag_t b, const fgqa_v8f c) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(AMD_WMMA_AVAILABLE)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     GGML_UNUSED_VARS(a, b);
@@ -50,29 +56,49 @@ static __device__ __forceinline__ fgqa_v8f fgqa_wmma(const fgqa_v16h a, const fg
 #endif
 }
 
-static __device__ __forceinline__ fgqa_v16h fgqa_frag(const half * p) {
-    return *reinterpret_cast<const fgqa_v16h *>(p);
+static __device__ __forceinline__ fgqa_frag_t fgqa_frag(const half * p, const int half_id) {
+#if defined(RDNA4)
+    return *reinterpret_cast<const fgqa_frag_t *>(p + half_id * 8);
+#else
+    GGML_UNUSED(half_id);
+    return *reinterpret_cast<const fgqa_frag_t *>(p);
+#endif
 }
 
-// lane i gets lane i ^ off (off < 16) as a DPP row_xmask move instead of an LDS crossbar round trip
+// accumulator row index for element i (0..7) in half-wave half_id (0..1)
+static __device__ __forceinline__ int fgqa_acc_row(const int i, const int half_id) {
+#if defined(RDNA4)
+    return 8 * half_id + i;
+#else
+    return 2 * i + half_id;
+#endif
+}
+
+// lane i gets lane i ^ off (off in {1, 2}) via a DPP move instead of an LDS crossbar round trip
 static __device__ __forceinline__ float fgqa_xor(const float v, const int off) {
-#if defined(RDNA3)
+#if defined(RDNA3) || defined(RDNA4)
     const int i = __builtin_bit_cast(int, v);
     switch (off) {
-        case 1: return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, i, 0x161, 0xF, 0xF, false));
-        case 2: return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, i, 0x162, 0xF, 0xF, false));
+        case 1: return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, i, 0xB1, 0xF, 0xF, false));
+        case 2: return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, i, 0x4E, 0xF, 0xF, false));
         default: break;
     }
-#endif // defined(RDNA3)
+#endif // defined(RDNA3) || defined(RDNA4)
     return __shfl_xor(v, off, 32);
 }
 
 // a barrier for LDS traffic only: __syncthreads also waits for the outstanding global loads, which would serialize the
 // next tile's register prefetch behind it
 static __device__ __forceinline__ void fgqa_sync_lds() {
+#if defined(RDNA4)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     __builtin_amdgcn_s_barrier();
     asm volatile("" ::: "memory");
+#endif
 }
 
 } // namespace
@@ -88,7 +114,7 @@ static __global__ void flash_attn_wmma_gqa12(
         const int64_t nbq1, const int64_t nbq2, const int64_t nbk1, const int64_t nbk2,
         const int64_t nbv1, const int64_t nbv2, const int64_t s31, const int64_t nbd1, const int64_t nbd2,
         const float * __restrict__ gate, const int64_t gate_s, const int64_t gate_hs, half * __restrict__ d16) {
-#if defined(AMD_WMMA_AVAILABLE) && !defined(RDNA4)
+#if defined(AMD_WMMA_AVAILABLE)
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
     const int wave    = tid >> 5;
@@ -118,13 +144,25 @@ static __global__ void flash_attn_wmma_gqa12(
     const int s_rb = wave % kRB;
     const int s_kh = wave / kRB;
 
-    fgqa_v16h q_frag[kKStepsW];
+    fgqa_frag_t q_frag[kKStepsW];
     if (wave < 2 * kRB) {
         const int  qi   = row_query(s_rb, sub);
         const bool live = qi < n_q;
         const float * q_row = (const float *) (Q + int64_t(live ? qi : 0) * nbq1 + int64_t(row_head(s_rb, sub)) * nbq2);
 #pragma unroll
         for (int ks = 0; ks < kKStepsW; ++ks) {
+#if defined(RDNA4)
+            const int d0 = (s_kh * kKStepsW + ks) * 16 + half_id * 8;
+            const float4 * qp = reinterpret_cast<const float4 *>(q_row + d0);
+#pragma unroll
+            for (int v = 0; v < 2; ++v) {
+                const float4 f = live ? qp[v] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                q_frag[ks][4*v + 0] = (_Float16) (f.x * scale);
+                q_frag[ks][4*v + 1] = (_Float16) (f.y * scale);
+                q_frag[ks][4*v + 2] = (_Float16) (f.z * scale);
+                q_frag[ks][4*v + 3] = (_Float16) (f.w * scale);
+            }
+#else
             const int d0 = (s_kh * kKStepsW + ks) * 16;
             const float4 * qp = reinterpret_cast<const float4 *>(q_row + d0);
 #pragma unroll
@@ -135,6 +173,7 @@ static __global__ void flash_attn_wmma_gqa12(
                 q_frag[ks][4*v + 2] = (_Float16) (f.z * scale);
                 q_frag[ks][4*v + 3] = (_Float16) (f.w * scale);
             }
+#endif
         }
     }
 
@@ -216,7 +255,7 @@ static __global__ void flash_attn_wmma_gqa12(
 #pragma unroll
             for (int ks = 0; ks < kKStepsW; ++ks) {
                 const int d0 = (s_kh * kKStepsW + ks) * 16;
-                s_acc = fgqa_wmma(q_frag[ks], fgqa_frag(&k_lds[sub * kKStride + d0]), s_acc);
+                s_acc = fgqa_wmma(q_frag[ks], fgqa_frag(&k_lds[sub * kKStride + d0], half_id), s_acc);
                 if ((ks + 1) % 2 == 0) {
                     // bound the live K fragments; hoisting all eight raises register use
                     __builtin_amdgcn_sched_barrier(0);
@@ -224,7 +263,7 @@ static __global__ void flash_attn_wmma_gqa12(
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                s_lds[s_kh][s_rb][2*i + half_id][sub] = s_acc[i];
+                s_lds[s_kh][s_rb][fgqa_acc_row(i, half_id)][sub] = s_acc[i];
             }
         }
     };
@@ -298,7 +337,7 @@ static __global__ void flash_attn_wmma_gqa12(
         for (int rb = 0; rb < kRB; ++rb) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float s = row_scale[rb * 16 + 2*i + half_id];
+                const float s = row_scale[rb * 16 + fgqa_acc_row(i, half_id)];
                 o_acc[rb][0][i] *= s;
                 o_acc[rb][1][i] *= s;
             }
@@ -306,10 +345,10 @@ static __global__ void flash_attn_wmma_gqa12(
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
             const int dim_tile = wave + t * 8;
-            const fgqa_v16h v_frag = fgqa_frag(&v_lds[(dim_tile * 16 + sub) * kVtStride]);
+            const fgqa_frag_t v_frag = fgqa_frag(&v_lds[(dim_tile * 16 + sub) * kVtStride], half_id);
 #pragma unroll
             for (int rb = 0; rb < kRB; ++rb) {
-                o_acc[rb][t] = fgqa_wmma(fgqa_frag(&p_lds[rb * 16 + sub][0]), v_frag, o_acc[rb][t]);
+                o_acc[rb][t] = fgqa_wmma(fgqa_frag(&p_lds[rb * 16 + sub][0], half_id), v_frag, o_acc[rb][t]);
             }
         }
     };
@@ -410,7 +449,7 @@ static __global__ void flash_attn_wmma_gqa12(
             const int dim_tile = wave + t * 8;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int row = 2*i + half_id;
+                const int row = fgqa_acc_row(i, half_id);
                 const int qi  = row_query(rb, row);
                 if (qi >= n_q) {
                     continue;
@@ -436,22 +475,24 @@ static __global__ void flash_attn_wmma_gqa12(
     GGML_UNUSED_VARS(Q, K, V, mask, lists, vals, dst, scale, n_q, list_stride, nbq1, nbq2, nbk1, nbk2, nbv1, nbv2, s31, nbd1, nbd2,
         gate, gate_s, gate_hs, d16);
     NO_DEVICE_CODE;
-#endif // defined(AMD_WMMA_AVAILABLE) && !defined(RDNA4)
+#endif // defined(AMD_WMMA_AVAILABLE)
 }
 
 #endif // defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP)
 static bool fa_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
-    // GGML_CUDA_FA_GQA12=0 = off (the MMA kernel's 16 x 4 union walk)
-    static const bool enabled = ggml_env_flag("GGML_CUDA_FA_GQA12", true);
+    // GGML_CUDA_FA_GQA12=0 = off (the MMA kernel's 16 x 4 union walk); GGML_CUDA_FA_GQA12_R4=0 = RDNA4 off only
+    static const bool enabled    = ggml_env_flag("GGML_CUDA_FA_GQA12", true);
+    static const bool enabled_r4 = ggml_env_flag("GGML_CUDA_FA_GQA12_R4", true);
     const ggml_tensor * Q     = dst->src[0];
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!enabled || !GGML_CUDA_CC_IS_RDNA3(cc) || mask == nullptr || sinks != nullptr) {
+    const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc) || (GGML_CUDA_CC_IS_RDNA4(cc) && enabled_r4);
+    if (!enabled || !arch_ok || mask == nullptr || sinks != nullptr) {
         return false;
     }
     float max_bias, logit_softcap;
