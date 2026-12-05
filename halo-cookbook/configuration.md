@@ -99,6 +99,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_HC_MIX_GEMM=1` | the qwen4exp hc up projection with the hc mix as its WMMA epilogue (RDNA3) |
 | `GGML_CUDA_NO_F16_SIDE=1` | producer-written f16 copies that replace the WMMA GEMM's f16 pre-pass |
 | `GGML_CUDA_KQ_WMMA=0` | q4_K / q5_K / q6_K GEMMs on WMMA (RDNA3 and RDNA4) |
+| `GGML_CUDA_BF16_WMMA=0` | native bf16 WMMA GEMMs on RDNA4 (back to rocBLAS) |
 | `GGML_CUDA_MMID_F16=0` | the f16 routed expert GEMM where it measured faster (`=1` uses it for every eligible shape) |
 | `GGML_CUDA_MMID_F16_PAIR=0` | gate and up of the f16 expert GEMM as one paired kernel with the GLU in its epilogue |
 | `GGML_CUDA_MMID_F16_NO_COMPACT_ACT=1` | compacting the f16 expert GEMM's activations into contiguous per-expert buckets (back to indirect gather) |

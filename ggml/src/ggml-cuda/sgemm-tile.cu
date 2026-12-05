@@ -120,6 +120,118 @@ static __global__ void __launch_bounds__(SGT_THREADS) mul_mat_f32_tile(
     }
 }
 
+// Wider 64 (m) x 128 (n) x 16 (k) tile, 128 threads (8 x 16), 8 x 8 outputs per thread for M >= 64 (e.g. the
+// 512-expert MoE router). Higher arithmetic intensity (42.7 vs 25.6 FMA/load), half the prefetch VGPRs (24 vs 80),
+// and zero LDS bank conflicts (each wave writes 32 consecutive lr values across all 32 banks).
+#define SGTW_TM 64
+#define SGTW_TN 128
+#define SGTW_TK 16
+#define SGTW_THREADS 128
+
+static __global__ void __launch_bounds__(SGTW_THREADS) mul_mat_f32_tile_wide(
+        const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ C,
+        const int M, const int N, const int K, const int64_t stride_a, const int64_t stride_b, const int64_t stride_c) {
+    __shared__ float As[SGTW_TK][SGTW_TM + SGT_PAD];
+    __shared__ float Bs[SGTW_TK][SGTW_TN + SGT_PAD];
+
+    const int tid = threadIdx.x;
+    const int tm  = tid % 8;
+    const int tn  = tid / 8;
+    const int m0  = blockIdx.x * SGTW_TM;
+    const int n0  = blockIdx.y * SGTW_TN;
+
+    float acc[8][8] = {};
+
+    const int lr = tid % 64;
+    const int lk = (tid / 64) * 8;
+
+    const bool a_ok = m0 + lr < M;
+    const float * Ap = A + (int64_t)(m0 + (a_ok ? lr : 0)) * stride_a + lk;
+    const float * Bp[2];
+    bool b_ok[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        b_ok[j] = n0 + lr + 64 * j < N;
+        Bp[j]   = B + (int64_t)(n0 + (b_ok[j] ? lr + 64 * j : 0)) * stride_b + lk;
+    }
+
+    float4 ar[2], br[2][2];
+    auto load_tile = [&](const int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            ar[i] = a_ok ? *(const float4 *)(Ap + k0 + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                br[j][i] = b_ok[j] ? *(const float4 *)(Bp[j] + k0 + 4 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+    };
+    load_tile(0);
+
+    for (int k0 = 0; k0 < K; k0 += SGTW_TK) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            As[lk + 4 * i + 0][lr] = ar[i].x; As[lk + 4 * i + 1][lr] = ar[i].y;
+            As[lk + 4 * i + 2][lr] = ar[i].z; As[lk + 4 * i + 3][lr] = ar[i].w;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                Bs[lk + 4 * i + 0][lr + 64 * j] = br[j][i].x; Bs[lk + 4 * i + 1][lr + 64 * j] = br[j][i].y;
+                Bs[lk + 4 * i + 2][lr + 64 * j] = br[j][i].z; Bs[lk + 4 * i + 3][lr + 64 * j] = br[j][i].w;
+            }
+        }
+        __syncthreads();
+
+        if (k0 + SGTW_TK < K) {
+            load_tile(k0 + SGTW_TK);
+        }
+
+#pragma unroll 8
+        for (int k = 0; k < SGTW_TK; ++k) {
+            const float4 a0 = *(const float4 *)&As[k][tm * 8];
+            const float4 a1 = *(const float4 *)&As[k][tm * 8 + 4];
+            const float4 b0 = *(const float4 *)&Bs[k][tn * 8];
+            const float4 b1 = *(const float4 *)&Bs[k][tn * 8 + 4];
+            const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float b[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[j][i] += a[i] * b[j];
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int n = n0 + tn * 8 + j;
+        if (n >= N) {
+            continue;
+        }
+        const int mo = m0 + tm * 8;
+        float * Cp = C + (int64_t) n * stride_c + mo;
+        if (mo + 7 < M) {
+            *(float4 *) Cp      = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+            *(float4 *)(Cp + 4) = make_float4(acc[j][4], acc[j][5], acc[j][6], acc[j][7]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (mo + i < M) {
+                    Cp[i] = acc[j][i];
+                }
+            }
+        }
+    }
+}
+
 static bool f32_tile_disabled() {
     static const bool disabled = ggml_env_flag("GGML_CUDA_NO_F32_TILE", false);
     return disabled;
@@ -135,11 +247,18 @@ bool ggml_cuda_mul_mat_f32_tile(ggml_backend_cuda_context & ctx, const ggml_tens
     const int64_t K = src0->ne[0];
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
-    const dim3 grid((M + SGT_TM - 1) / SGT_TM, (N + SGT_TN - 1) / SGT_TN, 1);
-    mul_mat_f32_tile<<<grid, SGT_THREADS, 0, ctx.stream()>>>(
-        (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
-        (int) M, (int) N, (int) K, src0->nb[1] / sizeof(float), src1->nb[1] / sizeof(float), dst->nb[1] / sizeof(float),
-        nullptr, nullptr, (int) M, 0, 0);
+    if (M >= SGTW_TM) {
+        const dim3 grid((M + SGTW_TM - 1) / SGTW_TM, (N + SGTW_TN - 1) / SGTW_TN, 1);
+        mul_mat_f32_tile_wide<<<grid, SGTW_THREADS, 0, ctx.stream()>>>(
+            (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+            (int) M, (int) N, (int) K, src0->nb[1] / sizeof(float), src1->nb[1] / sizeof(float), dst->nb[1] / sizeof(float));
+    } else {
+        const dim3 grid((M + SGT_TM - 1) / SGT_TM, (N + SGT_TN - 1) / SGT_TN, 1);
+        mul_mat_f32_tile<<<grid, SGT_THREADS, 0, ctx.stream()>>>(
+            (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+            (int) M, (int) N, (int) K, src0->nb[1] / sizeof(float), src1->nb[1] / sizeof(float), dst->nb[1] / sizeof(float),
+            nullptr, nullptr, (int) M, 0, 0);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

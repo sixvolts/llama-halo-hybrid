@@ -32,6 +32,18 @@
 typedef __attribute__((ext_vector_type(8)))  float   floatx8_t;
 typedef __attribute__((ext_vector_type(16))) _Float16 halfx16_t;
 typedef __attribute__((ext_vector_type(8)))  _Float16 halfx8_t;
+#if defined(AMD_WMMA_AVAILABLE)
+typedef __attribute__((ext_vector_type(16))) __bf16  bf16x16_t;
+typedef __attribute__((ext_vector_type(8)))  __bf16  bf16x8_t;
+#endif
+
+static __device__ __forceinline__ uint32_t mmqw_f32x2_to_bf16x2(const float a, const float b) {
+    uint32_t ua = __float_as_uint(a);
+    uint32_t ub = __float_as_uint(b);
+    ua = (ua & 0x7FFFFFFFu) <= 0x7F800000u ? (ua + 0x7FFFu + ((ua >> 16) & 1u)) : (ua | 0x00400000u);
+    ub = (ub & 0x7FFFFFFFu) <= 0x7F800000u ? (ub + 0x7FFFu + ((ub >> 16) & 1u)) : (ub | 0x00400000u);
+    return (ua >> 16) | (ub & 0xFFFF0000u);
+}
 
 // halo-hybrid (A4): saturating f32 -> f16 for activations narrowed inside these kernels (|x| > 65504 would become inf and
 // poison a whole output row); NaN passes through
@@ -52,11 +64,22 @@ typedef halfx8_t  mmqw_frag_t;   // gfx12: lane l holds 8 k of row l%16, k offse
 typedef halfx16_t mmqw_frag_t;   // gfx11: lane l holds all 16 k of row l%16 (both half-waves identical)
 #endif
 
+template <bool IS_BF16 = false>
 static __device__ __forceinline__ void mmqw_wmma(floatx8_t & acc, const mmqw_frag_t & a, const mmqw_frag_t & b) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
-    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+    if constexpr (IS_BF16) {
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+            reinterpret_cast<const bf16x8_t &>(a), reinterpret_cast<const bf16x8_t &>(b), acc);
+    } else {
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+    }
 #elif defined(AMD_WMMA_AVAILABLE)
-    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+    if constexpr (IS_BF16) {
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            reinterpret_cast<const bf16x16_t &>(a), reinterpret_cast<const bf16x16_t &>(b), acc);
+    } else {
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+    }
 #else
     GGML_UNUSED_VARS(acc, a, b);
     NO_DEVICE_CODE;
@@ -118,6 +141,7 @@ template <> struct mmqw_wtraits<GGML_TYPE_Q8_0> { static constexpr int QK = 32; 
 template <> struct mmqw_wtraits<GGML_TYPE_Q4_K> { static constexpr int QK = 256; static constexpr int BYTES = 144; };
 template <> struct mmqw_wtraits<GGML_TYPE_Q5_K> { static constexpr int QK = 256; static constexpr int BYTES = 176; };
 template <> struct mmqw_wtraits<GGML_TYPE_Q6_K> { static constexpr int QK = 256; static constexpr int BYTES = 210; };
+template <> struct mmqw_wtraits<GGML_TYPE_BF16> { static constexpr int QK = 1;   static constexpr int BYTES = 2;   };
 
 // halo-hybrid: the hyper-connection mix epilogue (HC > 0). The GEMM is qwen4exp's hc up projection g = W x (M = HC*n_embd
 // rows, row c*n_embd + i = stream c of channel i), and instead of storing g the block computes what k_hc_mix (hc.cu) reads
@@ -161,8 +185,9 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
         const void * __restrict__ W, const void * __restrict__ Xv, float * __restrict__ dst,
         const int M, const int N, const int K, const int64_t ldx, const int64_t ldd, const mmqw_mix_args mix) {
     static_assert(KT % 32 == 0, "K tile must cover whole q8_0 blocks");
-    constexpr bool KQ = WT != GGML_TYPE_Q8_0;
-    static_assert(HC == 0 || (!KQ && (BM / (16 * WM)) % HC == 0), "the mix epilogue covers q8_0 with a multiple of HC fragments per warp");
+    constexpr bool IS_BF16 = WT == GGML_TYPE_BF16;
+    constexpr bool KQ      = WT != GGML_TYPE_Q8_0 && !IS_BF16;
+    static_assert(HC == 0 || (!KQ && !IS_BF16 && (BM / (16 * WM)) % HC == 0), "the mix epilogue covers q8_0 with a multiple of HC fragments per warp");
     static_assert(!KQ || 256 % KT == 0, "a K tile must not straddle k-quant superblocks");
     static_assert(BN % (16 * WN) == 0 && BM % (16 * WM) == 0, "warp grid must tile the block");
     static_assert(PF == 1 || PF == 2, "register prefetch depth");
@@ -220,7 +245,7 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
     uint4    rw[PF][XW];              // q8_0: 16 int8 of a half-block; k-quants: 16 code bytes (ql / qs)
     half     rd[PF][XW];
     uint4    rh[PF][KQ ? XW : 1];     // q4_K / q5_K: header; q6_K: .x = d | scale << 16
-    uint4    rq[PF][KQ ? XW : 1];     // q5_K / q6_K: 16 high-bit bytes (qh)
+    uint4    rq[PF][(KQ || IS_BF16) ? XW : 1]; // q5_K / q6_K: 16 high-bit bytes (qh); bf16: second 8 weights
     int      rm[PF][KQ ? XW : 1];     // unit geometry: q4/q5_K: sub-block j | nibble << 3 | qh bit << 4; q6_K: quarter qd
 
     auto load_stage = [&](const int k0, const int st) {
@@ -250,7 +275,15 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
                 // logical row m: group g = m / (16*HC), stream c = (m / 16) % HC, channel 16*g + m % 16 -> weight row c*n_embd + ch
                 m = ((m / 16) % HC) * (M / HC) + (m / (16 * HC)) * 16 + m % 16;
             }
-            if constexpr (!KQ) {
+            if constexpr (IS_BF16) {
+            const int urow = idx / (KT / 16);
+            const int u    = idx % (KT / 16);
+            const int mm   = min(m0 + urow, M - 1);
+            const uint16_t * src = (const uint16_t *) W + (int64_t) mm * K + k0 + 16 * u;
+            rw[st][x] = *(const uint4 *) (src);
+            rq[st][x] = *(const uint4 *) (src + 8);
+            GGML_UNUSED_VARS(blk, hf, row, kb, m);
+            } else if constexpr (!KQ) {
             const block_q8_0 * b = Wq + (int64_t) m * nbk + k0 / 32 + kb;
             rd[st][x] = b->d;
             rw[st][x] = *(const uint4 *) (b->qs + 16 * hf);   // 2-byte aligned: AMD runs unaligned dwordx4 loads
@@ -296,8 +329,15 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
             if constexpr (XF32) {
                 const float4 f0 = *(const float4 *) &ra[st][2*x + 0];
                 const float4 f1 = *(const float4 *) &ra[st][2*x + 1];
-                half2 h[4] = {__floats2half2_rn(f16_sat(f0.x), f16_sat(f0.y)), __floats2half2_rn(f16_sat(f0.z), f16_sat(f0.w)), __floats2half2_rn(f16_sat(f1.x), f16_sat(f1.y)), __floats2half2_rn(f16_sat(f1.z), f16_sat(f1.w))};
-                *(uint4 *) (as + row * PITCH + col) = *(const uint4 *) h;
+                if constexpr (IS_BF16) {
+                    const uint4 b = make_uint4(
+                        mmqw_f32x2_to_bf16x2(f0.x, f0.y), mmqw_f32x2_to_bf16x2(f0.z, f0.w),
+                        mmqw_f32x2_to_bf16x2(f1.x, f1.y), mmqw_f32x2_to_bf16x2(f1.z, f1.w));
+                    *(uint4 *) (as + row * PITCH + col) = b;
+                } else {
+                    half2 h[4] = {__floats2half2_rn(f16_sat(f0.x), f16_sat(f0.y)), __floats2half2_rn(f16_sat(f0.z), f16_sat(f0.w)), __floats2half2_rn(f16_sat(f1.x), f16_sat(f1.y)), __floats2half2_rn(f16_sat(f1.z), f16_sat(f1.w))};
+                    *(uint4 *) (as + row * PITCH + col) = *(const uint4 *) h;
+                }
             } else {
                 *(uint4 *) (as + row * PITCH + col) = ra[st][x];
             }
@@ -310,6 +350,15 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
             const int row = blk / KB;
             const int kb  = blk % KB;
             uint4 out[2];
+            if constexpr (IS_BF16) {
+                const int urow = idx / (KT / 16);
+                const int u    = idx % (KT / 16);
+                half * p = bs + urow * PITCH + 16 * u;
+                *(uint4 *) (p)     = rw[st][x];
+                *(uint4 *) (p + 8) = rq[st][x];
+                GGML_UNUSED_VARS(blk, hf, row, kb, out);
+                continue;
+            }
             if constexpr (KQ) {
                 const int urow = idx / (KT / 16);
                 const int u    = idx % (KT / 16);
@@ -408,7 +457,7 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
                 for (int i = 0; i < TN; ++i) {
 #pragma unroll
                     for (int j = 0; j < TM; ++j) {
-                        mmqw_wmma(acc[i][j], a[i], b[j]);
+                        mmqw_wmma<IS_BF16>(acc[i][j], a[i], b[j]);
                     }
                 }
             }
@@ -696,7 +745,7 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     //  (15.7M each) read f32 in-kernel at 17.7 / 28 TFLOPS; with the pre-pass 2.49 vs 3.45 ms and 2.09 vs 2.40 ms per
     //  2048 tokens on gfx1151. The f16 rounding of the activations is the same either way.)
     static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
-    const bool prepass = M * K > prepass_min;
+    const bool prepass = WT != GGML_TYPE_BF16 && M * K > prepass_min;
     if (prepass) {
         // the producer may have written the f16 copy already (hc.cu, f16 side copies): the same conversion
         const half * pre = ggml_cuda_f16_side_find(ctx, src1);
@@ -716,6 +765,12 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     // output over the same 16-wide K slices in the same order, so this is bit-identical. RDNA3 only (not measured on RDNA4).
     // GGML_CUDA_Q8_WMMA_NARROW=0 = off
     static const bool narrow = ggml_env_flag("GGML_CUDA_Q8_WMMA_NARROW", true);
+    if (WT == GGML_TYPE_BF16) {
+        if (M <= 128) { MMQW_LAUNCH32(32, 128, 64, 1, 4, 1, 1); }
+        else if (big) { MMQW_LAUNCH32(128, 128, 64, 2, 4, 1, 1); }
+        else          { MMQW_LAUNCH32(64, 128, 64, 2, 2, 1, 1); }
+        return true;
+    }
     if (narrow && M <= 640 && GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
         // a producer-side f16 copy (the hc boundary's xn) is the conversion the f32 load does at the LDS store
         const half * x16 = ggml_cuda_f16_side_find(ctx, src1);
@@ -884,7 +939,14 @@ static bool mmqw_accepts(const ggml_backend_cuda_context & ctx, const ggml_tenso
     // against 88 for q8_0, while this kernel runs every type at the q8_0 rate.
     static const int kq_mode = (int) ggml_env_int("GGML_CUDA_KQ_WMMA", -1);
     const bool kq = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K;
-    if (kq) {
+    // halo-hybrid: BF16 WMMA on RDNA4 (rocBLAS Tensile lacks tuned BF16 WMMA kernels on gfx1201, running ~8.8 TFLOPS
+    // vs ~80-120+ TFLOPS native BF16 WMMA). GGML_CUDA_BF16_WMMA=0 disables.
+    static const bool bf16_wmma = ggml_env_flag("GGML_CUDA_BF16_WMMA", true);
+    if (src0->type == GGML_TYPE_BF16) {
+        if (!bf16_wmma || !GGML_CUDA_CC_IS_RDNA4(cc)) {
+            return false;
+        }
+    } else if (kq) {
         if (kq_mode == 0 || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
             return false;
         }
@@ -923,6 +985,7 @@ bool ggml_cuda_mul_mat_q_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor
         case GGML_TYPE_Q4_K: return mmqw_launch<GGML_TYPE_Q4_K>(ctx, src0, src1, dst);
         case GGML_TYPE_Q5_K: return mmqw_launch<GGML_TYPE_Q5_K>(ctx, src0, src1, dst);
         case GGML_TYPE_Q6_K: return mmqw_launch<GGML_TYPE_Q6_K>(ctx, src0, src1, dst);
+        case GGML_TYPE_BF16: return mmqw_launch<GGML_TYPE_BF16>(ctx, src0, src1, dst);
         default:             return mmqw_launch<GGML_TYPE_Q8_0>(ctx, src0, src1, dst);
     }
 #endif
