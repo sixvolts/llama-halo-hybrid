@@ -1597,10 +1597,11 @@ struct ggml_backend_cuda_context {
 
     // a cuda graph instance is only valid for the shapes it captured, so a caller that
     // alternates shapes needs one instance per shape to stay on the graph path
-    // halo-hybrid: a hybrid decode step submits ~76 card splits (plus the draft's), so the old 64-entry LRU evicted
-    // every key before its reuse (4% replays). Default 256; GGML_CUDA_MAX_GRAPHS=<n> overrides the per-device size.
+    // halo-hybrid: a 48-layer hybrid decode step submits ~98 card splits across MTP verify widths (n=1..4) and
+    // concurrent slots (-np 2), plus prefill chunks (~492 entries for 1 slot, >512 once prefill or 2 slots run).
+    // Unused graphs are swept after 10s. Default 1024; GGML_CUDA_MAX_GRAPHS=<n> overrides the per-device size.
     static size_t max_cuda_graphs_n() {
-        static const size_t n = (size_t) std::max<int64_t>(1, ggml_env_int("GGML_CUDA_MAX_GRAPHS", 256));
+        static const size_t n = (size_t) std::max<int64_t>(1, ggml_env_int("GGML_CUDA_MAX_GRAPHS", 1024));
         return n;
     }
 

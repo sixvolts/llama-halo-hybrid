@@ -206,7 +206,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | Switch | Default | What |
 |---|---|---|
 | `GGML_SCHED_OVERLAP_CUT_BACKEND` | 0 | the backend whose splits the overlap cut applies to (0 = the card) |
-| `GGML_CUDA_MAX_GRAPHS` | 256 | HIP/CUDA graph instances cached per device (at least 1) |
+| `GGML_CUDA_MAX_GRAPHS` | 1024 | HIP/CUDA graph instances cached per device (at least 1) |
 | `GGML_CUDA_KERNEL_COPY_MAX` | 262144 | largest copy (bytes) the batched peer-copy kernel takes |
 | `GGML_CUDA_FA_MMA256_MIN` | 64 | columns from which D=256 attention takes the MMA kernel (-1 = never) |
 | `GGML_CUDA_FA_MMA512_MIN` | 8 | the same for D=512 |
