@@ -1,0 +1,13 @@
+# Halo-hybrid custom ops and fusions only (used by the "quick" level for fast ~2-3 min iteration).
+# Full sweeps of upstream MUL_MAT / MUL_MAT_ID / FLASH_ATTN_EXT / CPY run under "smoke" and "full" (ops.txt).
+# matmul + MoE fusions
+BF16_SHARED_SRC1 MOE_BLOCK MOE_GATE_UP MOE_REDUCE MOE_TAIL TOPK_MOE
+# attention, QSA / sparse indexer
+FA_GATE QSA_TOP_K QSA_HEAD_SUM QSA_SCORE QSA_MASK QSA_MASK_ATTN TOPK_QSA KPOOL_COMPRESS LIGHTNING_INDEXER KQ_MASK_BUILD
+# recurrent: gated delta net, conv state, KDA, PLE
+GATED_DELTA_NET GATED_DELTA_NET_CACHE_FUSION GDN_CONV_FRONT PLE_CONV SSM_CONV_BIAS_SILU SSM_SCAN_ROLLBACK
+L2_NORM_BATCH KDA_CONV_L2 KDA_CONV_STATE KDA_STATE_GATHER
+# hyper-connections (GLM-5.x / DSV4, qwen4exp)
+DSV4_HC_MIX DSV4_HC_COMB DSV4_HC_POST DSV4_HC_PRE DSV4_HC_BOUNDARY QWEN4EXP_HC_BOUNDARY
+# fused element-wise / norm / rope chains
+ROPE_SET_ROWS RMS_NORM_MUL_ADD RMS_NORM_MUL_ROPE ADD_RMS_NORM ADD_ADD NORM_MUL_ADD

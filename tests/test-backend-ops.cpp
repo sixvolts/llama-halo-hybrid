@@ -5565,6 +5565,38 @@ struct test_qsa_mask_attn : public test_case {
     }
 };
 
+// halo-hybrid: qwen4exp's gated QSA prefill attention: FLASH_ATTN_EXT -> RESHAPE ; [CONT(strided_gate)] ; SIGMOID -> MUL
+// (ggml_cuda_try_fuse_fa_gate on RDNA3/RDNA4). Also exercises qsa_mask_skip when mask is built inline.
+struct test_fa_gate : public test_qsa_mask_attn {
+    const bool strided_gate;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "FA_GATE"; }
+    std::string vars() override { return test_qsa_mask_attn::vars() + (strided_gate ? ",strided_gate=1" : ",strided_gate=0"); }
+
+    test_fa_gate(int64_t n_kv, int64_t n_q, int64_t n_top, bool strided_gate)
+        : test_qsa_mask_attn(n_kv, n_q, n_top), strided_gate(strided_gate) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = 256, n_head = 12;
+        ggml_tensor * fa = test_qsa_mask_attn::build_graph(ctx);
+        ggml_tensor * a  = ggml_reshape_2d(ctx, fa, D * n_head, n_q);
+        ggml_tensor * gate = nullptr;
+        if (strided_gate) {
+            ggml_tensor * qg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D * 2, n_head, n_q);
+            ggml_set_name(qg, "qg");
+            ggml_tensor * gv = ggml_view_3d(ctx, qg, D, n_head, n_q,
+                    sizeof(float) * D * 2, sizeof(float) * D * 2 * n_head, sizeof(float) * D);
+            gate = ggml_cont_2d(ctx, gv, D * n_head, n_q);
+        } else {
+            gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D * n_head, n_q);
+            ggml_set_name(gate, "gate");
+        }
+        ggml_tensor * out = ggml_mul(ctx, a, ggml_sigmoid(ctx, gate));
+        ggml_set_name(out, "gated_out");
+        return out;
+    }
+};
+
 // halo-hybrid: glm5next DSA indexer pool compressor (build_indexer's new-pool branch) in GLM node order:
 // GET_ROWS(members) -> CONT(PERMUTE key), CONT(PERMUTE gate), CONT(TRANSPOSE ape) -> ADD -> SOFT_MAX -> MUL ->
 // SUM_ROWS -> SET_ROWS(pooled head of the same cache). The CUDA backend fuses the whole chain (kpool-compress.cu).
@@ -6800,6 +6832,8 @@ struct test_moe_block : public test_case {
     const int64_t m; // n_ff (gate/up rows, down K)
     const int64_t n; // tokens
     const int64_t k; // n_embd
+    const bool f16_cross;    // halo-hybrid: CPY(f16->f32) prefix (P6 skip)
+    const bool weighted_sum; // halo-hybrid: trailing MUL(down, w) -> VIEW -> ADD chain (fused epilogue)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6807,7 +6841,9 @@ struct test_moe_block : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type_gu, type_down, n_mats, n_used, m, n, k);
+        return VARS_TO_STR7(type_gu, type_down, n_mats, n_used, m, n, k)
+            + (f16_cross ? ",f16_cross=1" : "")
+            + (weighted_sum ? ",weighted_sum=1" : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -6816,8 +6852,10 @@ struct test_moe_block : public test_case {
         return 5e-3;
     }
 
-    test_moe_block(ggml_type type_gu, ggml_type type_down, int n_mats, int n_used, int64_t m, int64_t n, int64_t k)
-        : type_gu(type_gu), type_down(type_down), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k) {
+    test_moe_block(ggml_type type_gu, ggml_type type_down, int n_mats, int n_used, int64_t m, int64_t n, int64_t k,
+            bool f16_cross = false, bool weighted_sum = false)
+        : type_gu(type_gu), type_down(type_down), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k),
+          f16_cross(f16_cross), weighted_sum(weighted_sum) {
         GGML_ASSERT(n_used <= n_mats);
     }
 
@@ -6835,13 +6873,31 @@ struct test_moe_block : public test_case {
             ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
         }
 
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
-        ggml_set_name(x, "x");
+        ggml_tensor * x = nullptr;
+        if (f16_cross) {
+            ggml_tensor * x16 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, 1, n);
+            ggml_set_name(x16, "x16");
+            x = ggml_cast(ctx, x16, GGML_TYPE_F32);
+        } else {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+            ggml_set_name(x, "x");
+        }
 
         ggml_tensor * gate = ggml_mul_mat_id(ctx, gates, x, ids);
         ggml_tensor * up   = ggml_mul_mat_id(ctx, ups,   x, ids);
         ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
         ggml_tensor * out  = ggml_mul_mat_id(ctx, downs, glu, ids);
+        if (weighted_sum) {
+            ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+            ggml_set_name(w, "w");
+            ggml_tensor * mul = ggml_mul(ctx, out, w);
+            ggml_tensor * cur = ggml_view_2d(ctx, mul, k, n, mul->nb[2], 0);
+            for (int c = 1; c < n_used; ++c) {
+                ggml_tensor * vc = ggml_view_2d(ctx, mul, k, n, mul->nb[2], (size_t) c * mul->nb[1]);
+                cur = ggml_add(ctx, cur, vc);
+            }
+            out = cur;
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -11249,6 +11305,100 @@ static ggml_type halo_type_by_name(const char * name) {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // Exclusive halo-hybrid eval case sets: checked BEFORE any default cases are appended so they do not leak.
+    // thin bf16 / f16 / f32 weights at prefill widths (Swift-1.5's hc_*_inject: 4 x 10240), TBO_THIN_W=1
+    if (getenv("TBO_THIN_W") != nullptr) {
+        for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
+            for (int64_t n : {3, 64, 1199, 2048}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4, n, 10240, {1, 1}, {1, 1}));
+            }
+        }
+        return test_cases;
+    }
+
+    // Qwen3.8-Flash-Next expert GEMMs at decode/verify widths (TBO_Q38_MOE_DEC=1)
+    if (getenv("TBO_Q38_MOE_DEC") != nullptr) {
+        for (int64_t n_tokens : {1, 2, 3, 4, 5, 6, 8}) {
+            test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 512, 10, true, 640, n_tokens, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tokens, 640));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tokens, 640));
+            // whole MoE blocks: the down projection reuses gate_up's expert-group table (same ids tensor)
+            for (ggml_type td : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+                test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, td, 512, 10, 640, n_tokens, 2560));
+            }
+        }
+        return test_cases;
+    }
+
+    // Qwen3.8-Flash-Next expert GEMMs and MoE blocks at prefill widths (TBO_Q38_MOE_EVAL=1 or =quick):
+    //     gate/up q4_K [2560 -> 640], down q5_1 / q5_0 / q8_0 [640 -> 2560] (K = 640: the last K iteration is half padding)
+    //     n = 1024 / 2048 / 3072 / 3696 cover all mmid-f16 BN tiers (16 / 48 / 80 / 112), plain and f16_cross+weighted_sum.
+    if (const char * moe_eval = getenv("TBO_Q38_MOE_EVAL")) {
+        const bool quick = strcmp(moe_eval, "quick") == 0;
+        if (quick) {
+            for (int64_t n : {1024, 2048, 3072, 3696}) {
+                test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 512, 10, 640, n, 2560, true, true));
+            }
+            test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 512, 10, 640, 2048, 2560));
+            return test_cases;
+        }
+        for (int64_t n : {1, 3, 37, 256, 1024, 2048, 4096}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640,  n, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));   // Swift 1.5 Q4_K_M down
+        }
+        for (int64_t n : {1024, 2048, 3696}) {
+            for (ggml_type td : {GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+                test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, td, 512, 10, 640, n, 2560));
+            }
+        }
+        for (int64_t n : {2048, 3072, 3696}) {
+            for (ggml_type td : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+                test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, td, 512, 10, 640, n, 2560, true, true));
+            }
+        }
+        return test_cases;
+    }
+
+    // halo-hybrid: arbitrary dense q8_0 GEMV/GEMM shapes for kernel work, TBO_MMV_SHAPES="m:k[:n],m:k[:n],..." (n defaults to 3)
+    if (const char * env = getenv("TBO_MMV_SHAPES")) {
+        halo_for_each_shape_spec("TBO_MMV_SHAPES", env, [&](const char * one) {
+            int64_t m = 0, k = 0, n = 3; char tname[16] = "q8_0";
+            if (sscanf(one, "%" SCNd64 ":%" SCNd64 ":%" SCNd64 ":%15s", &m, &k, &n, tname) < 2 || m <= 0 || k <= 0 || n <= 0) {
+                return false;
+            }
+            const ggml_type t = halo_type_by_name(tname);
+            if (t == GGML_TYPE_COUNT) {
+                return false;
+            }
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            return true;
+        });
+        return test_cases;
+    }
+
+    // GLM-5.3-Flash shapes (halo-hybrid bisect): 288 experts / 8 used, q4_K / q5_K / q6_K experts, q8_0 trunk
+    if (getenv("TBO_GLM_SHAPES") != nullptr) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            for (bool b : {false, true}) {
+                for (int n : {1, 8, 18, 256}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 288, 8, b, 2048, n, 4096));
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 288, 8, b, 4096, n, 2048));
+                }
+            }
+        }
+        for (int n : {1, 8, 18, 256}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 288, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 3, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 4096, n, 16384, {1, 1}, {1, 1}));
+        }
+        return test_cases;
+    }
+
     // halo-hybrid: fused element-wise chains and the shared-activation GEMV quantize (ewchain.cu, mmvq q8 side copies)
     for (int64_t nt : {1, 3, 17}) {
         test_cases.emplace_back(new test_ew_chain("hc",   nt));
@@ -11290,8 +11440,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_mask(1003, 7, 300));                         // odd n_kv: scalar row path
     test_cases.emplace_back(new test_qsa_mask(2048, 16, 1027, 2));                    // two streams
     test_cases.emplace_back(new test_qsa_mask(640, 3, 640, 1, GGML_TYPE_I64));        // every cell selected, i64 ids
-    test_cases.emplace_back(new test_qsa_mask_attn(8192, 67, 2051));                   // the mask unwritten on RDNA3
+    test_cases.emplace_back(new test_qsa_mask_attn(8192, 67, 2051));                   // the mask unwritten on RDNA3/4
     test_cases.emplace_back(new test_qsa_mask_attn(4100, 64, 515));
+    // halo-hybrid: gated QSA prefill attention (contiguous and strided CONT(VIEW) gate)
+    for (bool sg : {false, true}) {
+        test_cases.emplace_back(new test_fa_gate(8192, 67, 2051, sg));
+        test_cases.emplace_back(new test_fa_gate(4100, 64, 515, sg));
+    }
     for (int64_t nt : {64, 200, 300}) {   // halo-hybrid: GDN conv front as the qkv GEMM epilogue (RDNA3, partial tiles)
         test_cases.emplace_back(new test_gdn_conv_front(10240, 32, 4, nt, 1, "gemm"));
         test_cases.emplace_back(new test_gdn_conv_front(10240, 32, 4, nt, 3, "gemm"));   // rollback slots read raw x
@@ -11327,47 +11482,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_shared(GGML_TYPE_Q8_0, 640, n, 2560, 1, false, true));   // router + shexp gate/up/GLU + gate
         test_cases.emplace_back(new test_mul_mat_shared(GGML_TYPE_Q4_K, 640, n, 2560, 1, false, true));
-    }
-
-    // thin bf16 / f16 / f32 weights at prefill widths (Swift-1.5's hc_*_inject: 4 x 10240), TBO_THIN_W=1
-    if (getenv("TBO_THIN_W") != nullptr) {
-        for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
-            for (int64_t n : {3, 64, 1199, 2048}) {
-                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4, n, 10240, {1, 1}, {1, 1}));
-            }
-        }
-        return test_cases;
-    }
-
-    // Qwen3.8-Flash-Next expert GEMMs at prefill widths, correctness of the MMQ subtile / K-tail skips (TBO_Q38_MOE_EVAL=1):
-    //     gate/up q4_K [2560 -> 640], down q5_1 / q8_0 [640 -> 2560] (K = 640: the last K iteration is half padding)
-    if (getenv("TBO_Q38_MOE_DEC") != nullptr) {
-        for (int64_t n_tokens : {1, 2, 3, 4, 5, 6, 8}) {
-            test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 512, 10, true, 640, n_tokens, 2560));
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tokens, 640));
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tokens, 640));
-            // whole MoE blocks: the down projection reuses gate_up's expert-group table (same ids tensor)
-            for (ggml_type td : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
-                test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, td, 512, 10, 640, n_tokens, 2560));
-            }
-        }
-        return test_cases;
-    }
-
-    if (getenv("TBO_Q38_MOE_EVAL") != nullptr) {
-        for (int64_t n : {1, 3, 37, 256, 1024, 2048, 4096}) {
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640,  n, 2560));
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));   // Swift 1.5 Q4_K_M down
-        }
-        // whole Qwen3.8 MoE blocks through P6 (>= 2048 tokens) and just below it
-        for (int64_t n : {1024, 2048, 3696}) {
-            for (ggml_type td : {GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
-                test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, td, 512, 10, 640, n, 2560));
-            }
-        }
-        return test_cases;
     }
 
     // GLM-5.3-Flash shapes at prefill widths, correctness of the RDNA3.5 MMQ configs (TBO_GLM_EVAL=1)
@@ -12552,43 +12666,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_kq_mask_build(t, 4096, 64, mode));
         }
     }
-    // halo-hybrid: arbitrary dense q8_0 GEMV/GEMM shapes for kernel work, TBO_MMV_SHAPES="m:k[:n],m:k[:n],..." (n defaults to 3)
-    if (const char * env = getenv("TBO_MMV_SHAPES")) {
-        halo_for_each_shape_spec("TBO_MMV_SHAPES", env, [&](const char * one) {
-            int64_t m = 0, k = 0, n = 3; char tname[16] = "q8_0";
-            if (sscanf(one, "%" SCNd64 ":%" SCNd64 ":%" SCNd64 ":%15s", &m, &k, &n, tname) < 2 || m <= 0 || k <= 0 || n <= 0) {
-                return false;
-            }
-            const ggml_type t = halo_type_by_name(tname);
-            if (t == GGML_TYPE_COUNT) {
-                return false;
-            }
-            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
-            return true;
-        });
-        return test_cases;
-    }
-    // GLM-5.3-Flash shapes (halo-hybrid bisect): 288 experts / 8 used, q4_K / q5_K / q6_K experts, q8_0 trunk
-    if (getenv("TBO_GLM_SHAPES") != nullptr) {
-        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
-            for (bool b : {false, true}) {
-                for (int n : {1, 8, 18, 256}) {
-                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 288, 8, b, 2048, n, 4096));
-                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 288, 8, b, 4096, n, 2048));
-                }
-            }
-        }
-        for (int n : {1, 8, 18, 256}) {
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 4096, {1, 1}, {1, 1}));
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 288, n, 4096, {1, 1}, {1, 1}));
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 3, n, 4096, {1, 1}, {1, 1}));
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 4096, n, 16384, {1, 1}, {1, 1}));
-        }
-        return test_cases;
-    }
-
     // thin f32 matrices with many columns (CUDA: swapped MMVF + transpose)
     for (int64_t m : {2, 4, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, 1024, 256, {1, 1}, {1, 1}));

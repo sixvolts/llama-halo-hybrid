@@ -99,6 +99,7 @@ prod_stop() {
 
 prod_restore() {
     exec 9>&-
+    models_cleanup
     [ $PROD_WAS_UP = 1 ] || return 0
     PROD_WAS_UP=0
     halo_log "restoring production ($PROD_LAUNCHER)"
@@ -117,8 +118,14 @@ prod_restore() {
     halo_log "WARNING: production not healthy after 600 s"
 }
 
+models_cleanup() {
+    [ "${HALO_KEEP_MODELS:-0}" = 1 ] && return 0
+    [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR/models" ] && rm -rf "$RUN_DIR/models"
+}
+
 # --- results ---
 halo_finish() {
+    models_cleanup
     local verdict=PASS
     grep -q $'\tSETUP\t' "$RUN_DIR/steps.tsv" && verdict=SETUP
     grep -q $'\tHOST-STATE\t' "$RUN_DIR/steps.tsv" && verdict=HOST-STATE
@@ -139,13 +146,24 @@ run_ops() {
     # one worker: with -j N a worker's hipMemset on the legacy stream breaks another's HIP graph capture (2026-10-09)
     env "$@" "$BUILD/bin/test-backend-ops" test -b "$backend" "${filter[@]}" 2>&1 | tee -a /dev/stderr \
         | python3 "$HALO_DIR/lib/tbo_check.py"
+    local ps=("${PIPESTATUS[@]}")
+    local rc_tbo=${ps[0]} rc_chk=${ps[2]}
+    if [ "$rc_chk" != 0 ]; then
+        return "$rc_chk"
+    fi
+    if [ "$rc_tbo" != 0 ]; then
+        echo "detail: test-backend-ops exited $rc_tbo"
+        return "$rc_tbo"
+    fi
+    return 0
 }
 
 # run_shapes <backend>: the real-model shape sets that replace the case list (Qwen3.8 expert GEMMs + MoE blocks,
 # Swift's thin bf16 weights)
 run_shapes() {
     local a="$RUN_DIR/shapes-$1-q38moe.out" b="$RUN_DIR/shapes-$1-thinw.out" rc=0
-    run_ops "$1" - TBO_Q38_MOE_EVAL=1 > "$a" || rc=1
+    local moe_mode=1; [ "${LEVEL:-full}" = quick ] && moe_mode=quick
+    run_ops "$1" - TBO_Q38_MOE_EVAL="$moe_mode" > "$a" || rc=1
     run_ops "$1" - TBO_THIN_W=1 > "$b" || rc=1
     grep -hv '^detail:' "$a" "$b"
     echo "detail: q38 moe $(grep '^detail:' "$a" | cut -c9-); thin w $(grep '^detail:' "$b" | cut -c9-)"

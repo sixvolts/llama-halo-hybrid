@@ -1,6 +1,7 @@
 # base: infra + APU. Needs only the Strix Halo. Sourced by run.sh after halo_init; $BUILD, $LEVEL, $NO_BUILD set.
-#   smoke: HIP build (every cookbook target) + CPU build + CPU unit tests, then on the APU: op cases + model shapes
-#   full:  + random-weight architectures vs CPU, state rollback / save-load, scheduler + RPC loopback exactness
+#   quick: HIP + CPU builds, infra checks, then on the APU: halo-hybrid ops + model shapes + archs + sched-rpc (~2-3 min)
+#   smoke: HIP + CPU builds, infra checks, then on the APU: full op cases + model shapes
+#   full:  smoke + random-weight architectures vs CPU, state rollback / save-load, scheduler + RPC loopback exactness
 
 CPU_BUILD=${CPU_BUILD:-$REPO/build-halo-cpu}
 GPU_TARGETS_ALL=${HALO_GPU_TARGETS:-"gfx1151;gfx1201;gfx1100;gfx1101;gfx1030"}   # every cookbook target by default
@@ -8,9 +9,11 @@ GPU_TARGETS_ALL=${HALO_GPU_TARGETS:-"gfx1151;gfx1201;gfx1100;gfx1101;gfx1030"}  
 # shared MoE and attention paths)
 ARCHS='^(qwen4exp|qwen35|qwen35moe|glm5next|glm5-next|glm-dsa|deepseek4|bailingmoe3|dots3note)$'
 
-build_jobs() {   # ~3 GiB per HIP compile job: production runs during builds and memguard kills it below 10 GiB
+build_jobs() {   # ~3 GiB per HIP compile job; cap at HALO_BUILD_JOBS (default 10) to avoid starving prod decode
+    local cap=${HALO_BUILD_JOBS:-10}
     local avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
     local j=$(( (avail - 16) / 3 ))
+    [ $j -gt "$cap" ] && j=$cap
     [ $j -gt "$(nproc)" ] && j=$(nproc)
     [ $j -lt 2 ] && j=2
     echo $j
@@ -90,31 +93,41 @@ state_check() {   # state_check <bin dir> <tag>: rollback + save/load per genera
     python3 "$HALO_DIR/lib/state_check.py" "$1" "$RUN_DIR/models" "$RUN_DIR/state-$2" "$HALO_DIR/known-failures.txt"
 }
 
-suite_base() {
+suite_base_steps() {
     unset ROCR_VISIBLE_DEVICES
     step_gate apu SETUP python3 "$HALO_DIR/lib/devices.py" visible apu
     if [ "$NO_BUILD" != 1 ]; then
-        step build-hip build_hip || { halo_finish; return 1; }
-        step build-cpu build_cpu || { halo_finish; return 1; }
+        step build-hip build_hip || return 1
+        step build-cpu build_cpu || return 1
     fi
     step unit-cpu unit_cpu
     step env-doc python3 "$HALO_DIR/lib/env_check.py" "$REPO"
     step server-cpu server_cpu
     step models gen_models
-    step state-cpu state_check "$CPU_BUILD/bin" cpu
+    if [ "$LEVEL" != quick ]; then
+        step state-cpu state_check "$CPU_BUILD/bin" cpu
+    fi
     step fuse-cpu  python3 "$HALO_DIR/lib/sched_check.py" fuse --bin "$CPU_BUILD/bin" --models "$RUN_DIR/models" \
         --out "$RUN_DIR/fuse-cpu" --known "$HALO_DIR/known-failures.txt"
 
     step_gate prod-stop SETUP prod_stop
     step_gate devices SETUP python3 "$HALO_DIR/lib/devices.py" check apu --build "$BUILD"
     export ROCR_VISIBLE_DEVICES=$(python3 "$HALO_DIR/lib/devices.py" visible apu)
-    step ops-apu      run_ops ROCm0 "$HALO_DIR/ops.txt" TBO_Q38_EVAL=1 TBO_GLM_EVAL=1
+    if [ "$LEVEL" = quick ]; then
+        step ops-apu    run_ops ROCm0 "$HALO_DIR/ops-quick.txt"
+    else
+        step ops-apu    run_ops ROCm0 "$HALO_DIR/ops.txt" TBO_Q38_EVAL=1 TBO_GLM_EVAL=1
+    fi
     step shapes-apu   run_shapes ROCm0
-    if [ "$LEVEL" = full ]; then
+    if [ "$LEVEL" = full ] || [ "$LEVEL" = quick ]; then
         step archs-apu archs_dev ROCm0
-        step state-apu state_check "$BUILD/bin" apu
+        [ "$LEVEL" = full ] && step state-apu state_check "$BUILD/bin" apu
         step sched-rpc python3 "$HALO_DIR/lib/sched_check.py" base --bin "$BUILD/bin" --models "$RUN_DIR/models" \
             --out "$RUN_DIR/sched-rpc" --known "$HALO_DIR/known-failures.txt"
     fi
+}
+
+suite_base() {
+    suite_base_steps
     halo_finish
 }

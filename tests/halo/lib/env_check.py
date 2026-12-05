@@ -11,11 +11,16 @@ import re
 import subprocess
 import sys
 
-UPSTREAM_BASE = 'ec7630a64'   # the last upstream merge (update at every sync, see HALO-HYBRID.md)
+UPSTREAM_BASE = 'ec7630a64'   # fallback if upstream/master ref is absent (update at every sync, see HALO-HYBRID.md)
 DIRS = ['ggml/src', 'ggml/include', 'src', 'include', 'common', 'tools']
 READ = r'(?<![A-Za-z0-9_])(?:getenv|ggml_env_flag_unsafe|ggml_env_flag|ggml_env_int|ggml_env_float|set_env|on)\s*\(\s*"((?:GGML|LLAMA)_[A-Z0-9_]+)"'
 PAGE = 'halo-cookbook/configuration.md'
 UPSTREAM_ON_PAGE = {'GGML_CUDA_DISABLE_FUSION', 'GGML_CUDA_DISABLE_GRAPHS'}   # upstream's, named for context
+
+
+def upstream_base(repo):
+    r = subprocess.run(['git', '-C', repo, 'merge-base', 'HEAD', 'upstream/master'], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else UPSTREAM_BASE
 
 
 def code_names(repo, rev=None):
@@ -45,7 +50,7 @@ def main():
         print(__doc__)
         sys.exit(2)
     repo = sys.argv[1]
-    fork = code_names(repo) - code_names(repo, UPSTREAM_BASE)
+    fork = code_names(repo) - code_names(repo, upstream_base(repo))
     page = page_names(repo)
     missing, stale = sorted(fork - page), sorted(page - fork)
     for n in missing:

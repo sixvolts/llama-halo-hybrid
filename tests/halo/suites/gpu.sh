@@ -20,18 +20,26 @@ build_present() {   # the gpu suites use the base suite's build
     echo "detail: $BUILD"
 }
 
-suite_gpu() {
-    step_gate build SETUP build_present
+suite_gpu_steps() {
+    local already_stopped=${1:-0}
     local bless=; [ "$BLESS" = 1 ] && bless=--bless
-    step_gate prod-stop    SETUP      prod_stop
-    step_gate devices      SETUP      python3 "$HALO_DIR/lib/devices.py" check "$GEN" --build "$BUILD"
+    if [ "$already_stopped" != 1 ]; then
+        step_gate build SETUP build_present
+        step_gate prod-stop SETUP prod_stop
+    fi
+    unset ROCR_VISIBLE_DEVICES
+    step_gate devices-card SETUP      python3 "$HALO_DIR/lib/devices.py" check "$GEN" --build "$BUILD"
     export ROCR_VISIBLE_DEVICES=$(python3 "$HALO_DIR/lib/devices.py" visible "$GEN")
     step_gate p2p-build    SETUP      build_p2p
     step_gate host-state   HOST-STATE python3 "$HALO_DIR/lib/preflight.py" host "$GEN" "$MACHINE_JSON" $bless
     step_gate gemv-probe   HOST-STATE python3 "$HALO_DIR/lib/preflight.py" gemv "$GEN" "$MACHINE_JSON" "$BUILD/bin" $bless
     step_gate peer-copy    HOST-STATE python3 "$HALO_DIR/lib/preflight.py" p2p "$GEN" "$MACHINE_JSON" "$BUILD/bin/halo-p2p" $bless
 
-    step ops-card     run_ops ROCm0 "$HALO_DIR/ops.txt" TBO_Q38_EVAL=1 TBO_GLM_EVAL=1
+    if [ "$LEVEL" = quick ]; then
+        step ops-card   run_ops ROCm0 "$HALO_DIR/ops-quick.txt"
+    else
+        step ops-card   run_ops ROCm0 "$HALO_DIR/ops.txt" TBO_Q38_EVAL=1 TBO_GLM_EVAL=1
+    fi
     step shapes-card  run_shapes ROCm0
     step archs-card   archs_dev ROCm0
     if [ -f "$HALO_DIR/gpu/$GEN.sh" ]; then . "$HALO_DIR/gpu/$GEN.sh"; gen_steps; fi
@@ -39,5 +47,9 @@ suite_gpu() {
     [ -d "$RUN_DIR/models" ] || step models gen_models
     step sched-card   python3 "$HALO_DIR/lib/sched_check.py" card --bin "$BUILD/bin" --models "$RUN_DIR/models" \
         --out "$RUN_DIR/sched-card" --known "$HALO_DIR/known-failures.txt"
+}
+
+suite_gpu() {
+    suite_gpu_steps 0
     halo_finish
 }
