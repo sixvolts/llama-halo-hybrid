@@ -321,11 +321,6 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
-        // halo-hybrid: cumulative top-1 probability stopping for MTP drafts (LLAMA_MTP_P_CUM, 0 = off;
-        // LLAMA_MTP_P_CUM_PRE=1 keeps the token that crossed the threshold and stops further drafting)
-        static const float mtp_p_cum     = (float) ggml_env_float("LLAMA_MTP_P_CUM", 0.0);
-        static const bool  mtp_p_cum_pre = ggml_env_flag("LLAMA_MTP_P_CUM_PRE", true);
-        std::vector<float> p_cum(n_seq, 1.0f);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -756,11 +751,6 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
-        // halo-hybrid: cumulative top-1 probability stopping for MTP drafts (LLAMA_MTP_P_CUM, 0 = off;
-        // LLAMA_MTP_P_CUM_PRE=1 keeps the token that crossed the threshold and stops further drafting)
-        static const float mtp_p_cum     = (float) ggml_env_float("LLAMA_MTP_P_CUM", 0.0);
-        static const bool  mtp_p_cum_pre = ggml_env_flag("LLAMA_MTP_P_CUM_PRE", true);
-        std::vector<float> p_cum(n_seq, 1.0f);
 
         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
