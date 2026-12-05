@@ -342,6 +342,153 @@ static bool top_k_small_enabled() {
     return !disabled;
 }
 
+// halo-hybrid: two-stage block-parallel top-k for small k (e.g. MTP draft top-k=10..20 and target sampling top-k<=32
+// over 248K vocabulary rows). Reads src once in coalesced order with deterministic lower-index tie-breaking via packed
+// (ordered_key, ~col) keys (2 launches instead of top_k_radix_cuda's 12 launches + 970-barrier single-block gather).
+static __device__ __forceinline__ uint64_t top_k_pack(float val, int col) {
+    const uint32_t key = top_k_float_to_ordered(val);
+    return ((uint64_t) key << 32) | (uint32_t) (~(uint32_t) col);
+}
+
+static __device__ __forceinline__ uint64_t top_k_shfl_xor_u64(uint64_t v, int mask) {
+    const uint32_t lo = __shfl_xor((uint32_t) (v & 0xFFFFFFFFULL), mask);
+    const uint32_t hi = __shfl_xor((uint32_t) (v >> 32), mask);
+    return ((uint64_t) hi << 32) | lo;
+}
+
+template<int BLOCK_SIZE>
+static __device__ __forceinline__ uint64_t top_k_block_max_u64(uint64_t val, uint64_t * s_warp) {
+    const int tid    = threadIdx.x;
+    const int lane   = tid % warpSize;
+    const int warp   = tid / warpSize;
+    const int nwarps = BLOCK_SIZE / warpSize;
+
+    for (int mask = warpSize / 2; mask > 0; mask >>= 1) {
+        const uint64_t other = top_k_shfl_xor_u64(val, mask);
+        if (other > val) { val = other; }
+    }
+    if (lane == 0) {
+        s_warp[warp] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint64_t wmax = lane < nwarps ? s_warp[lane] : 0ULL;
+        for (int mask = warpSize / 2; mask > 0; mask >>= 1) {
+            const uint64_t other = top_k_shfl_xor_u64(wmax, mask);
+            if (other > wmax) { wmax = other; }
+        }
+        if (lane == 0) {
+            s_warp[0] = wmax;
+        }
+    }
+    __syncthreads();
+    return s_warp[0];
+}
+
+template<int BLOCK_SIZE, int MAX_ITEMS>
+static __global__ void top_k_small_k_stage1(
+        const float * __restrict__ src,
+        uint64_t * __restrict__ tmp,
+        int ncols, int k, int blocks_per_row) {
+    __shared__ uint64_t s_warp[BLOCK_SIZE / 32];
+
+    const int row       = blockIdx.x / blocks_per_row;
+    const int row_block = blockIdx.x % blocks_per_row;
+    const int tid       = threadIdx.x;
+    const int stride    = blocks_per_row * BLOCK_SIZE;
+    const float * row_src = src + (size_t) row * ncols;
+
+    uint64_t v[MAX_ITEMS];
+    #pragma unroll
+    for (int j = 0; j < MAX_ITEMS; ++j) {
+        const int col = row_block * BLOCK_SIZE + tid + j * stride;
+        v[j] = col < ncols ? top_k_pack(row_src[col], col) : 0ULL;
+    }
+
+    uint64_t * out = tmp + ((size_t) row * blocks_per_row + row_block) * k;
+    for (int step = 0; step < k; ++step) {
+        uint64_t best_p = 0ULL;
+        int      best_j = 0;
+        #pragma unroll
+        for (int j = 0; j < MAX_ITEMS; ++j) {
+            if (v[j] > best_p) {
+                best_p = v[j];
+                best_j = j;
+            }
+        }
+        const uint64_t bmax = top_k_block_max_u64<BLOCK_SIZE>(best_p, s_warp);
+        if (bmax == 0ULL) {
+            if (tid == 0) { out[step] = 0ULL; }
+            continue;
+        }
+        if (best_p == bmax) {
+            v[best_j] = 0ULL;
+            out[step] = bmax;
+        }
+    }
+}
+
+template<int BLOCK_SIZE, int MAX_ITEMS>
+static __global__ void top_k_small_k_stage2(
+        const uint64_t * __restrict__ tmp,
+        int * __restrict__ dst,
+        int n_cand, int k) {
+    __shared__ uint64_t s_warp[BLOCK_SIZE / 32];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const uint64_t * row_tmp = tmp + (size_t) row * n_cand;
+    int * row_dst = dst + (size_t) row * k;
+
+    uint64_t v[MAX_ITEMS];
+    #pragma unroll
+    for (int j = 0; j < MAX_ITEMS; ++j) {
+        const int idx = tid + j * BLOCK_SIZE;
+        v[j] = idx < n_cand ? row_tmp[idx] : 0ULL;
+    }
+
+    for (int step = 0; step < k; ++step) {
+        uint64_t best_p = 0ULL;
+        int      best_j = 0;
+        #pragma unroll
+        for (int j = 0; j < MAX_ITEMS; ++j) {
+            if (v[j] > best_p) {
+                best_p = v[j];
+                best_j = j;
+            }
+        }
+        const uint64_t bmax = top_k_block_max_u64<BLOCK_SIZE>(best_p, s_warp);
+        if (bmax == 0ULL) {
+            break;
+        }
+        if (best_p == bmax) {
+            v[best_j] = 0ULL;
+            row_dst[step] = (int) (~(uint32_t) (bmax & 0xFFFFFFFFULL));
+        }
+    }
+}
+
+static void top_k_small_k_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int MAX_S1     = 8;   // 256 * 8 = 2048 elements/block -> up to 262,144 cols at 128 blocks
+    const int min_blocks     = (ncols + BLOCK_SIZE * MAX_S1 - 1) / (BLOCK_SIZE * MAX_S1);
+    const int blocks_per_row = std::min(128, std::max(min_blocks, std::min(64, (ncols + BLOCK_SIZE - 1) / BLOCK_SIZE)));
+    const int n_cand         = blocks_per_row * k;
+
+    ggml_cuda_pool_alloc<uint64_t> tmp_alloc(pool, (size_t) nrows * n_cand);
+    uint64_t * tmp = tmp_alloc.get();
+
+    top_k_small_k_stage1<BLOCK_SIZE, MAX_S1>
+        <<<nrows * blocks_per_row, BLOCK_SIZE, 0, stream>>>(src, tmp, ncols, k, blocks_per_row);
+    if (n_cand <= BLOCK_SIZE * 8) {
+        top_k_small_k_stage2<BLOCK_SIZE, 8><<<nrows, BLOCK_SIZE, 0, stream>>>(tmp, dst, n_cand, k);
+    } else {
+        top_k_small_k_stage2<BLOCK_SIZE, 16><<<nrows, BLOCK_SIZE, 0, stream>>>(tmp, dst, n_cand, k);
+    }
+}
+
 #endif // !defined(GGML_CUDA_USE_CUB) && defined(GGML_USE_HIP)
 
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -393,7 +540,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 #else                             // GGML_CUDA_USE_CUB
 #if defined(GGML_USE_HIP)
-    if (top_k_small_enabled() && nrows <= 64 && ncols <= 16384 && k <= ncols) {
+    if (top_k_small_enabled() && nrows <= 16 && k >= 1 && k <= 32 && ncols > 4096 && ncols <= 262144 && k <= ncols) {
+        top_k_small_k_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+    } else if (top_k_small_enabled() && nrows <= 64 && ncols <= 16384 && k <= ncols) {
         top_k_small<512><<<nrows, 512, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
     } else if (ncols > 1024) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);

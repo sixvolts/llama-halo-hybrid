@@ -42,6 +42,7 @@ on that line.
 | `GGML_RPC_COMPOSITE=1` | off | A multi-device `rpc-server` schedules its half of the graph itself ([multi-machine.md](multi-machine.md)). Set on the client (the server needs nothing). |
 | `LLAMA_UBATCH_TAPER=N` | 0 | Shape the first and last ubatches of a prompt so a pipeline fills sooner: 1 = half a ubatch first and an equal final pair, 2 = equal final pair only, 3 = partial first ubatch. |
 | `LLAMA_MTP_EARLY_MIN=N` | 256 | The MTP draft ingests a prompt per target ubatch, inside the target's prefill, for prompts of at least N tokens. 0 = after the prefill, as upstream. |
+| `LLAMA_MTP_DRAFT_TOPK=N` | 20 | Top-k candidates kept per MTP draft step (backend and CPU draft sampler; matches `--top-k 20` under rejection sampling). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
 
 ## Kill switches

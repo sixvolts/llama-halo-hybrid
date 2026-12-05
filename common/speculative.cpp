@@ -1463,11 +1463,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_dft = (int32_t) llama_n_batch(ctx_dft);
         batch = common_batch(ctx_dft);
 
+        // halo-hybrid: top-20 matches the target's top-k under lossless rejection sampling (previously top-10 clipped
+        // ranks 11..20 of q); with 2-stage top_k_small_k on GPU, k=20 costs ~25 us (8.5x faster than radix top-10).
+        const int32_t draft_top_k = (int32_t) std::max<int64_t>(1, ggml_env_int("LLAMA_MTP_DRAFT_TOPK", 20));
+
         smpls.resize(n_seq);
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
-            sparams.top_k    = 10;
+            sparams.top_k    = draft_top_k;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
@@ -1477,7 +1481,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(draft_top_k));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
