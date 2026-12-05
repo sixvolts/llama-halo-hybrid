@@ -43,6 +43,9 @@ on that line.
 | `LLAMA_UBATCH_TAPER=N` | 0 | Shape the first and last ubatches of a prompt so a pipeline fills sooner: 1 = half a ubatch first and an equal final pair, 2 = equal final pair only, 3 = partial first ubatch. |
 | `LLAMA_MTP_EARLY_MIN=N` | 256 | The MTP draft ingests a prompt per target ubatch, inside the target's prefill, for prompts of at least N tokens. 0 = after the prefill, as upstream. |
 | `LLAMA_MTP_DRAFT_TOPK=N` | 20 | Top-k candidates kept per MTP draft step (backend and CPU draft sampler; matches `--top-k 20` under rejection sampling). |
+| `LLAMA_MTP_P_CUM=F` | 0 | Cumulative top-1 confidence threshold for early-stopping MTP drafts (`0` = off; e.g. `0.50` stops once `prod(p_top1) < 0.50`). |
+| `LLAMA_MTP_P_CUM_PRE=0` | on | With `LLAMA_MTP_P_CUM`, keep the token that crossed the threshold and stop further drafting (`0` = discard it as well). |
+| `LLAMA_DEC_GRAPH_CACHE=N` | 8 | LRU cache of up to N lightweight decode graph+scheduler slots per `(n_tokens, n_outputs)` for `n_tokens <= 16` so varying speculative verify widths keep graph reuse and HIP/CUDA graph replay (`0` = off). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
 
 ## Kill switches

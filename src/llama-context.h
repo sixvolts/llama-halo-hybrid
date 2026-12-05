@@ -279,6 +279,10 @@ public:
     llm_graph_result_ptr & lane_res(int lane);
     ggml_status graph_compute_tail(int lane);
 
+    // halo-hybrid: per-(n_tokens, n_outputs) decode graph+scheduler cache (LLAMA_DEC_GRAPH_CACHE)
+    void sync_dec_cache();
+    void reset_dec_cache(bool free_slots);
+
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, int lane = 0);
@@ -442,6 +446,22 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // halo-hybrid: LRU cache of small-batch (decode / speculative verify) graphs + dedicated lightweight schedulers
+    // so alternating verify widths (e.g. dynamic MTP p_cum or DFlash2 p_min) keep graph reuse and HIP/CUDA graph replay.
+    static constexpr uint32_t DEC_CACHE_MAX_TOKENS = 16;
+    struct dec_cache_entry {
+        uint32_t               n_tokens  = 0;
+        uint32_t               n_outputs = 0;
+        uint64_t               last_use  = 0;
+        bool                   dirty     = false;
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+    };
+    std::vector<dec_cache_entry> dec_cache;
+    uint64_t dec_cache_tick   = 0;
+    uint32_t dec_cache_slots  = 0;
+    bool     dec_sync_pending = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

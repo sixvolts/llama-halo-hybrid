@@ -540,7 +540,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 #else                             // GGML_CUDA_USE_CUB
 #if defined(GGML_USE_HIP)
-    if (top_k_small_enabled() && nrows <= 16 && k >= 1 && k <= 32 && ncols > 4096 && ncols <= 262144 && k <= ncols) {
+    if (top_k_small_enabled() && nrows <= 64 && k >= 1 && k <= 32 && ncols > 4096 && ncols <= 262144 && k <= ncols) {
         top_k_small_k_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
     } else if (top_k_small_enabled() && nrows <= 64 && ncols <= 16384 && k <= ncols) {
         top_k_small<512><<<nrows, 512, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);

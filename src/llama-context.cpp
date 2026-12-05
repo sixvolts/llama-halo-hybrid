@@ -739,6 +739,11 @@ void llama_context::sched_reserve() {
     }
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
     gf_res_prev_active = nullptr;
+    reset_dec_cache(true);
+    {
+        const int64_t env_slots = ggml_env_int("LLAMA_DEC_GRAPH_CACHE", 8);
+        dec_cache_slots = env_slots <= 0 ? 0u : (uint32_t) std::min<int64_t>(env_slots, DEC_CACHE_MAX_TOKENS);
+    }
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
 
@@ -956,6 +961,36 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+void llama_context::sync_dec_cache() {
+    if (!dec_sync_pending) {
+        return;
+    }
+    for (auto & e : dec_cache) {
+        if (e.dirty && e.sched) {
+            ggml_backend_sched_synchronize(e.sched.get());
+            e.dirty = false;
+        }
+    }
+    dec_sync_pending = false;
+}
+
+void llama_context::reset_dec_cache(bool free_slots) {
+    sync_dec_cache();
+    if (free_slots) {
+        dec_cache.clear();
+        dec_cache_tick = 0;
+        return;
+    }
+    for (auto & e : dec_cache) {
+        if (e.res) {
+            e.res->reset();
+        }
+        if (e.sched) {
+            ggml_backend_sched_reset(e.sched.get());
+        }
+    }
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -970,6 +1005,7 @@ void llama_context::synchronize() {
             ggml_backend_sched_synchronize(sched_lane_x[x].get());
         }
     }
+    sync_dec_cache();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1122,6 +1158,7 @@ bool llama_context::memory_update(bool optimize) {
             }
         }
         gf_res_prev_active = nullptr;
+        reset_dec_cache(false);
 
         reserve = mctx->needs_reserve();
 
@@ -2543,6 +2580,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
 
+    // ensure any prior async decode-cache compute finished before overwriting output/input buffers
+    sync_dec_cache();
+
     bool more = true;
 
     while (more) {
@@ -2783,6 +2823,202 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 LLAMA_LOG_ERROR("%s: failed to compute graph tail, compute status: %d\n", __func__, status);
                 return handle_failure({&ubatch}, status);
             }
+        }
+
+        // halo-hybrid: multi-width decode graph+scheduler cache (LLAMA_DEC_GRAPH_CACHE).
+        // Keeps separate lightweight schedulers per (n_tokens, n_outputs) for small single-ubatch decode/verify steps
+        // so varying speculative draft lengths keep 100% graph reuse and HIP/CUDA graph replay.
+        const bool can_dec_cache =
+            dec_cache_slots > 0 &&
+            !graph_reuse_disable &&
+            !cparams.pipeline_parallel &&
+            !cparams.training &&
+            !pipeline_active &&
+            ubatch.n_tokens >= 1 && ubatch.n_tokens <= DEC_CACHE_MAX_TOKENS &&
+            n_outputs_a > 0 &&
+            (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+            !(use_lanes && ubatch.n_tokens > 1 && mctx->peek_ubatch(1) && mctx->peek_ubatch(1)->n_tokens > 1);
+
+        if (can_dec_cache) {
+            if (cparams.prefill_lanes >= 2 && lanes_sync_pending) {
+                ggml_backend_sched_synchronize(sched.get());
+                ggml_backend_sched_synchronize(sched_lane.get());
+                for (int x = 0; x < 2; ++x) {
+                    if (sched_lane_x[x]) {
+                        ggml_backend_sched_synchronize(sched_lane_x[x].get());
+                    }
+                }
+                lanes_sync_pending = false;
+            }
+
+            if (mctx && !mctx->apply()) {
+                LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+                return handle_failure({&ubatch}, GGML_STATUS_FAILED);
+            }
+
+            // locate or allocate/evict LRU slot for (n_tokens, n_outputs)
+            size_t slot_idx = dec_cache.size();
+            for (size_t si = 0; si < dec_cache.size(); ++si) {
+                if (dec_cache[si].n_tokens == ubatch.n_tokens && dec_cache[si].n_outputs == (uint32_t) n_outputs_a) {
+                    slot_idx = si;
+                    break;
+                }
+            }
+            bool slot_new = false;
+            if (slot_idx == dec_cache.size()) {
+                if (dec_cache.size() < dec_cache_slots) {
+                    dec_cache_entry ne;
+                    ne.n_tokens  = ubatch.n_tokens;
+                    ne.n_outputs = (uint32_t) n_outputs_a;
+                    ne.res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+                    ne.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                            gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+                    if (async_inputs) {
+                        ggml_backend_sched_set_async_inputs(ne.sched.get(), true);
+                    }
+                    dec_cache.push_back(std::move(ne));
+                    slot_idx = dec_cache.size() - 1;
+                    slot_new = true;
+                } else {
+                    size_t lru = 0;
+                    for (size_t si = 1; si < dec_cache.size(); ++si) {
+                        if (dec_cache[si].last_use < dec_cache[lru].last_use) {
+                            lru = si;
+                        }
+                    }
+                    slot_idx = lru;
+                    if (dec_cache[slot_idx].dirty && dec_cache[slot_idx].sched) {
+                        ggml_backend_sched_synchronize(dec_cache[slot_idx].sched.get());
+                        dec_cache[slot_idx].dirty = false;
+                    }
+                    dec_cache[slot_idx].n_tokens  = ubatch.n_tokens;
+                    dec_cache[slot_idx].n_outputs = (uint32_t) n_outputs_a;
+                }
+            }
+
+            auto & entry = dec_cache[slot_idx];
+            entry.last_use = ++dec_cache_tick;
+
+            ggml_backend_sched_t dsched = entry.sched.get();
+            llm_graph_result   * dres   = entry.res.get();
+            if (use_lanes) {
+                const bool small_eager = ggml_env_flag("LLAMA_LANES_SMALL_EAGER", !has_remote_backend);
+                ggml_backend_sched_set_eager_copies(dsched, small_eager);
+                ggml_backend_sched_set_remote_fetch(dsched, prefill_pipeline && small_eager && remote_fetch_enabled);
+            }
+            ggml_backend_sched_set_local_sync(dsched, false);
+
+            auto gparams = graph_params(dres, ubatch, mctx.get(), gtype, 0);
+            gparams.sched = dsched;
+
+            static const int prep_debug_lvl = (int) ggml_env_int("LLAMA_LANES_DEBUG", 0);
+            const int64_t tp1 = prep_debug_lvl >= 2 ? ggml_time_us() : 0;
+            int64_t tp2 = tp1, tp3 = tp1, tp4 = tp1;
+            bool reused = false;
+            bool fallback_main = false;
+
+            if (dres->can_reuse(gparams)) {
+                n_reused++;
+                reused = true;
+            } else {
+                dres->reset();
+                ggml_backend_sched_reset(dsched);
+                ggml_backend_sched_set_eval_callback(dsched, cparams.cb_eval, cparams.cb_eval_user_data);
+
+                sched_build = dsched;
+                auto * gf = model.build_graph(gparams);
+                sched_build = nullptr;
+                tp2 = prep_debug_lvl >= 2 ? ggml_time_us() : 0;
+
+                if (!gf) {
+                    LLAMA_LOG_ERROR("%s: failed to initialize decode-cache graph\n", __func__);
+                    return handle_failure({&ubatch}, GGML_STATUS_FAILED);
+                }
+
+                ggml_backend_sched_set_overlap_cut(dsched, true);
+                if (!ggml_backend_sched_alloc_graph(dsched, gf)) {
+                    // tight VRAM: drop this decode-cache slot and fall back cleanly to the main scheduler
+                    LLAMA_LOG_WARN("%s: decode-cache alloc failed for n_tokens=%u; falling back to main scheduler\n",
+                            __func__, ubatch.n_tokens);
+                    dec_cache.erase(dec_cache.begin() + (ptrdiff_t) slot_idx);
+                    dec_cache_slots = (uint32_t) dec_cache.size();
+                    fallback_main = true;
+                } else {
+                    tp3 = prep_debug_lvl >= 2 ? ggml_time_us() : 0;
+                    if (slot_new && prep_debug_lvl >= 1) {
+                        for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+                            const size_t sz = ggml_backend_sched_get_buffer_size(dsched, backend_ptrs[bi]);
+                            if (sz > 1) {
+                                LLAMA_LOG_INFO("%s: dec-cache[%u/%d] %10s compute buffer = %6.2f MiB\n",
+                                        __func__, ubatch.n_tokens, n_outputs_a,
+                                        ggml_backend_buft_name(backend_buft[bi]), sz / 1024.0 / 1024.0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (fallback_main) {
+                // mctx->apply() already ran above; build directly on lane 0's main scheduler
+                auto * mres = lane_res(0).get();
+                ggml_backend_sched_t msched = sched.get();
+                gf_res_prev_active = nullptr;
+                mres->reset();
+                ggml_backend_sched_reset(msched);
+                ggml_backend_sched_set_eval_callback(msched, cparams.cb_eval, cparams.cb_eval_user_data);
+                auto mgparams = graph_params(mres, ubatch, mctx.get(), gtype, 0);
+                sched_build = msched;
+                auto * mgf = model.build_graph(mgparams);
+                sched_build = nullptr;
+                if (!mgf) {
+                    return handle_failure({&ubatch}, GGML_STATUS_FAILED);
+                }
+                ggml_backend_sched_set_overlap_cut(msched, true);
+                if (!ggml_backend_sched_alloc_graph(msched, mgf)) {
+                    return handle_failure({&ubatch}, GGML_STATUS_ALLOC_FAILED);
+                }
+                gf_res_prev_active = mres;
+                if (async_inputs) {
+                    ggml_backend_sched_synchronize(msched);
+                }
+                mres->set_inputs(&ubatch);
+                status = graph_compute(mgf, ubatch.n_tokens > 1);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return handle_failure({&ubatch}, status);
+                }
+                ingest_flush(true);
+                extract_outputs(mres, ubatch, n_outputs_a, msched);
+                more = mctx->next();
+                continue;
+            }
+
+            if (async_inputs) {
+                ggml_backend_sched_synchronize(dsched);
+            }
+            tp4 = prep_debug_lvl >= 2 ? ggml_time_us() : 0;
+            dres->set_inputs(&ubatch);
+
+            if (prep_debug_lvl >= 2) {
+                const int64_t tp5 = ggml_time_us();
+                LLAMA_LOG_INFO("prep-debug-us: %u tokens (dec-cache): %s build %lld, alloc %lld, sync %lld, set_inputs %lld\n",
+                        ubatch.n_tokens, reused ? "reused," : "new,",
+                        (long long) (tp2 - tp1), (long long) (tp3 - tp2), (long long) (tp4 - tp3), (long long) (tp5 - tp4));
+            }
+
+            graph_compute_set_threads(ubatch.n_tokens > 1);
+            status = ggml_backend_sched_graph_compute_async(dsched, dres->get_gf());
+            if (status != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: dec-cache graph_compute_async failed with error %d\n", __func__, status);
+                return handle_failure({&ubatch}, status);
+            }
+            entry.dirty      = true;
+            dec_sync_pending = true;
+
+            ingest_flush(true);
+            extract_outputs(dres, ubatch, n_outputs_a, dsched);
+
+            more = mctx->next();
+            continue;
         }
 
         if (use_lanes && ubatch.n_tokens > 1) {
@@ -3352,6 +3588,7 @@ ggml_cgraph * llama_context::graph_reserve(
             }
         }
         gf_res_prev_active = nullptr;
+        reset_dec_cache(false);
     } else {
         lane_res(lane)->reset();
     }
@@ -3445,6 +3682,7 @@ ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
     graph_compute_set_threads(batched);
+    sync_dec_cache();
 
     // eager copies and async inputs (two-lane prefill) require that the previous graph is done before the
     // next one is submitted on the same scheduler; process_ubatch already synchronizes before set_inputs,
@@ -3476,6 +3714,7 @@ ggml_status llama_context::graph_compute_pair(bool batched) {
     GGML_ASSERT(sched_lane);
 
     graph_compute_set_threads(batched);
+    sync_dec_cache();
 
     auto status = ggml_backend_sched_graph_compute_async_pair(sched.get(), sched_lane.get());
     if (status != GGML_STATUS_SUCCESS) {
@@ -3503,6 +3742,7 @@ ggml_status llama_context::graph_compute_lane(ggml_cgraph * gf, int lane) {
 ggml_status llama_context::graph_compute_head_pair(int lane_a, int lane_b) {
     GGML_ASSERT(lane_sched(lane_a) && lane_sched(lane_b));
     graph_compute_set_threads(true);
+    sync_dec_cache();
     auto status = ggml_backend_sched_graph_compute_async_head_pair(lane_sched(lane_a), lane_sched(lane_b));
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async_head_pair failed with error %d\n", __func__, status);
@@ -3514,6 +3754,7 @@ ggml_status llama_context::graph_compute_head_pair(int lane_a, int lane_b) {
 ggml_status llama_context::graph_compute_head(int lane) {
     GGML_ASSERT(lane_sched(lane));
     graph_compute_set_threads(true);
+    sync_dec_cache();
     auto status = ggml_backend_sched_graph_compute_async_head(lane_sched(lane));
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async_head failed with error %d\n", __func__, status);

@@ -321,6 +321,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        // halo-hybrid: cumulative top-1 probability stopping for MTP drafts (LLAMA_MTP_P_CUM, 0 = off;
+        // LLAMA_MTP_P_CUM_PRE=1 keeps the token that crossed the threshold and stops further drafting)
+        static const float mtp_p_cum     = (float) ggml_env_float("LLAMA_MTP_P_CUM", 0.0);
+        static const bool  mtp_p_cum_pre = ggml_env_flag("LLAMA_MTP_P_CUM_PRE", true);
+        std::vector<float> p_cum(n_seq, 1.0f);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -751,6 +756,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        // halo-hybrid: cumulative top-1 probability stopping for MTP drafts (LLAMA_MTP_P_CUM, 0 = off;
+        // LLAMA_MTP_P_CUM_PRE=1 keeps the token that crossed the threshold and stops further drafting)
+        static const float mtp_p_cum     = (float) ggml_env_float("LLAMA_MTP_P_CUM", 0.0);
+        static const bool  mtp_p_cum_pre = ggml_env_flag("LLAMA_MTP_P_CUM_PRE", true);
+        std::vector<float> p_cum(n_seq, 1.0f);
 
         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
@@ -1827,6 +1837,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        // halo-hybrid: cumulative top-1 probability stopping for MTP drafts (LLAMA_MTP_P_CUM, 0 = off;
+        // LLAMA_MTP_P_CUM_PRE=1 keeps the token that crossed the threshold and stops further drafting)
+        static const float mtp_p_cum     = (float) ggml_env_float("LLAMA_MTP_P_CUM", 0.0);
+        static const bool  mtp_p_cum_pre = ggml_env_flag("LLAMA_MTP_P_CUM_PRE", true);
+        std::vector<float> p_cum(n_seq, 1.0f);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1919,6 +1934,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto & dp = dparams.at(seq_id);
 
+                bool stop_after_push = false;
+                if (mtp_p_cum > 0.0f && cur_p->size > 0) {
+                    float lmax_c = -INFINITY;
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        lmax_c = std::max(lmax_c, cur_p->data[k].logit);
+                    }
+                    double z_c = 0.0;
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        z_c += std::exp((double) (cur_p->data[k].logit - lmax_c));
+                    }
+                    const float p_top1 = z_c > 0.0 ? (float) (1.0 / z_c) : 0.0f;
+                    p_cum[seq_id] *= p_top1;
+                    if (p_cum[seq_id] < mtp_p_cum) {
+                        if (!mtp_p_cum_pre && (int) dp.result->size() >= params.n_min) {
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                        stop_after_push = true;
+                    }
+                }
+
                 // halo-hybrid: lossless speculative sampling - draw the draft token from the head's distribution at
                 // the target's temperature over its top candidates and hand that distribution to the verifier
                 if (dp.temp > 0.0f && dp.result_q != nullptr && cur_p->size > 0) {
@@ -1992,7 +2029,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const int32_t n_max_dp = dp.n_max_neural > 0 ? dp.n_max_neural : dp.n_max;
-                if ((params.n_max <= (int) result.size()) || (n_max_dp > 0 && n_max_dp <= (int) result.size())) {
+                if (stop_after_push || (params.n_max <= (int) result.size()) || (n_max_dp > 0 && n_max_dp <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
