@@ -259,14 +259,10 @@ __launch_bounds__(256) __global__
   // (scale, bias) pair is derived from the raw header word only when the
   // stage is committed, so nothing waits on the loads before the compute.
   uint4 f_codes[kWaveRowTiles];
-  // Paired gate/up tiles reuse the full quantized block over four stages.
-  // Keep its remaining codes in registers alongside the cached header.
-  uint4 code_cache[kWaveRowTiles][4];
   uint4 f_codes_hi[kWaveRowTiles];  ///< Q8_0: the block's second 16 codes
   uint4 f_qh[kWaveRowTiles][2];     ///< Q5_K: the superblock's high bits
   std::uint32_t f_high[kWaveRowTiles];
   std::uint32_t f_dm[kWaveRowTiles];  ///< Q5_1: d | m; Q8_0: d
-  int f_sb32[kWaveRowTiles];          ///< Q4_K: the K block in its superblock
   constexpr int kActFetch = BN <= 64 ? 2 : 4;
   uint4 a_data[kActFetch];
 
@@ -276,7 +272,6 @@ __launch_bounds__(256) __global__
   constexpr int kActChunks = BN * BK * 4;
   static_assert(kActChunks <= kActFetch * 256);
   const __half* a_src[kActFetch];
-  int a_slot[kActFetch];
 #pragma unroll
   for (int i = 0; i < kActFetch; ++i) {
     const int chunk = tid + (i * 256);
@@ -288,8 +283,6 @@ __launch_bounds__(256) __global__
                                  : -1;
     a_src[i] = src >= 0 ? x + (static_cast<std::size_t>(src) * k) + (sub * 8)
                         : nullptr;
-    // s_act[(kb * 4 + quarter) * kActStride + t]
-    a_slot[i] = chunk < kActChunks ? (sub * kActStride) + t : -1;
   }
 
   const auto swizzle = [](int row, int c) {
@@ -330,27 +323,13 @@ __launch_bounds__(256) __global__
         // The K sweep enters a new superblock every eight Q8-sized blocks.
         if (kb0 % 8 == 0) {
           f_header[u] = blk[0];
-          if constexpr (kPair) {
-#pragma unroll
-            for (int group = 0; group < 4; ++group)
-              code_cache[u][group] = blk[kCodeChunk + group * 2 + f_c];
-          }
           if constexpr (kQ5K) {
             f_qh[u][0] = blk[1];
             f_qh[u][1] = blk[2];
           }
         }
         const int sb32 = (kb0 % 8) + f_c;
-        if constexpr (kPair) {
-          const int group = sb32 / 2;
-          f_codes[u] = group == 0   ? code_cache[u][0]
-                       : group == 1 ? code_cache[u][1]
-                       : group == 2 ? code_cache[u][2]
-                                    : code_cache[u][3];
-        } else {
-          f_codes[u] = blk[kCodeChunk + (sb32 / 2) * 2 + f_c];
-        }
-        f_sb32[u] = sb32;
+        f_codes[u] = blk[kCodeChunk + (sb32 / 2) * 2 + f_c];
         if constexpr (kQ5K) {
           // Bit sb32 of the 32 high-bit bytes, packed as the Q5_1 word.
           const std::uint32_t qh[8] = {f_qh[u][0].x, f_qh[u][0].y, f_qh[u][0].z,
@@ -373,7 +352,8 @@ __launch_bounds__(256) __global__
     }
   };
 
-  const auto commit_stage = [&]() {
+  const auto commit_stage = [&](int kb0) {
+    const int sb32 = (kb0 % 8) + f_c;
 #pragma unroll
     for (int u = 0; u < kWaveRowTiles; ++u) {
       const int row = (tid >> 1) + (u * 128);
@@ -398,7 +378,6 @@ __launch_bounds__(256) __global__
         scale_bias =
             __builtin_bit_cast(std::uint32_t, __floats2half2_rn(d, mn));
       } else {
-        const int sb32 = f_sb32[u];
         std::uint32_t sc = 0;
         std::uint32_t mn = 0;
         if (sb32 < 4) {
@@ -422,8 +401,11 @@ __launch_bounds__(256) __global__
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
-      if (a_slot[i] >= 0) {
-        s_act[a_slot[i]] = a_data[i];
+      const int chunk = tid + (i * 256);
+      if (chunk < kActChunks) {
+        const int t = chunk / (BK * 4);
+        const int sub = chunk % (BK * 4);
+        s_act[(sub * kActStride) + t] = a_data[i];
       }
     }
   };
@@ -550,7 +532,7 @@ __launch_bounds__(256) __global__
 
   fetch_stage(0);
   for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
-    commit_stage();
+    commit_stage(kb0);
     __syncthreads();
     if (kb0 + BK < num_kb) {
       fetch_stage(kb0 + BK);
@@ -569,6 +551,7 @@ __launch_bounds__(256) __global__
     static_assert(8 * plane * sizeof(float) <= kLdsBytes);
     float* base = reinterpret_cast<float*>(lds);
     float* scratch = base + wave_id * plane;
+    __shared__ int ep_dst[16];
 #pragma unroll
     for (int j = 0; j < kTokTiles; ++j) {
       if (j >= live_tok_tiles) {
@@ -578,37 +561,39 @@ __launch_bounds__(256) __global__
       for (int l = 0; l < 8; ++l) {
         scratch[sub_lane * stride + 2 * l + half_id] = acc[0][j][l];
       }
+      if (tid < 16) {
+        const int t = t_local + j * 16 + tid;
+        ep_dst[tid] = t < bucket_rows ? (rows_out ? rows_out[bucket_begin + t] : (bucket_begin + t)) : -1;
+      }
       __syncthreads();
 #pragma unroll
       for (int unit = 0; unit < 2; ++unit) {
         const int flat = (unit * 256 + tid) * 2;
-        const int t = t_local + j * 16 + flat / kRows;
+        const int tr = flat / kRows;
         const int r = flat % kRows;
-        if (t < bucket_rows && r_block + r < m_i) {
-          const std::int32_t dst = rows_out ? rows_out[bucket_begin + t] : (bucket_begin + t);
-          if (dst >= 0) {
-            const int idx = (r / 16) * plane + (flat / kRows) * stride + r % 16;
-            // Preserve the separate projection epilogue's F32 evaluation
-            // order before narrowing. Fast-math can otherwise regroup the
-            // products and change an F16 rounding tie.
-            __half values[2];
+        const int dst = ep_dst[tr];
+        if (dst >= 0 && r_block + r < m_i) {
+          const int idx = (r / 16) * plane + tr * stride + r % 16;
+          // Preserve the separate projection epilogue's F32 evaluation
+          // order before narrowing. Fast-math can otherwise regroup the
+          // products and change an F16 rounding tie.
+          __half values[2];
 #pragma unroll
-            for (int v = 0; v < 2; ++v) {
-              float product = base[idx + v + 4 * plane] * base[idx + v];
-              asm volatile("" : "+v"(product));
-              float value = product * SigmoidF(base[idx + v]);
-              asm volatile("" : "+v"(value));
-              values[v] = __float2half(f16_sat(value));
-            }
-            const auto offset = static_cast<std::size_t>(dst) * m + r_block + r;
-            if (m % 2 == 0 && r_block + r + 1 < m_i) {
-              *reinterpret_cast<__half2*>(out_half + offset) =
-                  __halves2half2(values[0], values[1]);
-            } else {
-              out_half[offset] = values[0];
-              if (r_block + r + 1 < m_i)
-                out_half[offset + 1] = values[1];
-            }
+          for (int v = 0; v < 2; ++v) {
+            float product = base[idx + v + 4 * plane] * base[idx + v];
+            asm volatile("" : "+v"(product));
+            float value = product * SigmoidF(base[idx + v]);
+            asm volatile("" : "+v"(value));
+            values[v] = __float2half(f16_sat(value));
+          }
+          const auto offset = static_cast<std::size_t>(dst) * m + r_block + r;
+          if (m % 2 == 0 && r_block + r + 1 < m_i) {
+            *reinterpret_cast<__half2*>(out_half + offset) =
+                __halves2half2(values[0], values[1]);
+          } else {
+            out_half[offset] = values[0];
+            if (r_block + r + 1 < m_i)
+              out_half[offset + 1] = values[1];
           }
         }
       }
@@ -624,6 +609,9 @@ __launch_bounds__(256) __global__
     static_assert(kLdsBytes >= 16 * (BM + 2) * sizeof(float));
     constexpr unsigned stride = BM + 2;
     float* scratch = reinterpret_cast<float*>(lds);
+    __shared__ int   ep_dst[16];
+    __shared__ int   ep_tok[16];
+    __shared__ float ep_rw[16];
 #pragma unroll
     for (int j = 0; j < kTokTiles; ++j) {
       if (j >= live_tok_tiles) {
@@ -636,48 +624,63 @@ __launch_bounds__(256) __global__
           scratch[sub_lane * stride + wave_id * 16 + u * 128 + 2 * l +
                   half_id] = acc[u][j][l];
       }
+      if (tid < 16) {
+        const unsigned t = t_local + j * 16 + tid;
+        int dst = -1, tok = -1;
+        float rw = 0.0f;
+        if (t < unsigned(bucket_rows)) {
+          dst = rows_out ? rows_out[bucket_begin + t] : int(bucket_begin + t);
+          if (reduce_weights != nullptr && dst >= 0) {
+            tok = rows_tok[bucket_begin + t];
+            rw  = reduce_weights[dst];
+          }
+        }
+        ep_dst[tid] = dst;
+        ep_tok[tid] = tok;
+        ep_rw[tid]  = rw;
+      }
       __syncthreads();
       if (out_half != nullptr) {
 #pragma unroll
         for (int round = 0; round < 16 * BM / (256 * 2); ++round) {
           const unsigned flat = (round * 256 + tid) * 2;
           const unsigned tr = flat / BM, row = flat % BM;
-          const unsigned t = t_local + j * 16 + tr, r = r_block + row;
-          if (t < unsigned(bucket_rows) && r < m) {
-            const int dst = rows_out ? rows_out[bucket_begin + t] : int(bucket_begin + t);
-            if (dst >= 0) {
-              float2 v =
-                  *reinterpret_cast<const float2*>(scratch + tr * stride + row);
-              const size_t o = size_t(dst) * m + r;
-              if (swiglu_gate != nullptr) {
-                v.x *= SiluF(swiglu_gate[o]);
-                if (r + 1 < m)
-                  v.y *= SiluF(swiglu_gate[o + 1]);
-              }
-              if (m % 2 == 0 && r + 1 < m)
-                *reinterpret_cast<__half2*>(out_half + o) =
-                    __floats2half2_rn(f16_sat(v.x), f16_sat(v.y));
-              else {
-                out_half[o] = __float2half(f16_sat(v.x));
-                if (r + 1 < m)
-                  out_half[o + 1] = __float2half(f16_sat(v.y));
-              }
+          const unsigned r = r_block + row;
+          const int dst = ep_dst[tr];
+          if (dst >= 0 && r < m) {
+            float2 v =
+                *reinterpret_cast<const float2*>(scratch + tr * stride + row);
+            const size_t o = size_t(dst) * m + r;
+            if (swiglu_gate != nullptr) {
+              v.x *= SiluF(swiglu_gate[o]);
+              if (r + 1 < m)
+                v.y *= SiluF(swiglu_gate[o + 1]);
+            }
+            if (m % 2 == 0 && r + 1 < m)
+              *reinterpret_cast<__half2*>(out_half + o) =
+                  __floats2half2_rn(f16_sat(v.x), f16_sat(v.y));
+            else {
+              out_half[o] = __float2half(f16_sat(v.x));
+              if (r + 1 < m)
+                out_half[o + 1] = __float2half(f16_sat(v.y));
             }
           }
         }
       } else if (reduce_weights != nullptr) {
         // Fused MoE weighted reduction: 32 consecutive lanes atomically accumulate a full 128-byte line of one token
 #pragma unroll
-        for (int round = 0; round < 16 * BM / 256; ++round) {
-          const unsigned flat = round * 256 + tid;
+        for (int round = 0; round < 16 * BM / (256 * 2); ++round) {
+          const unsigned flat = (round * 256 + tid) * 2;
           const unsigned tr = flat / BM, row = flat % BM;
-          const unsigned t = t_local + j * 16 + tr, r = r_block + row;
-          if (t < unsigned(bucket_rows) && r < m) {
-            const int tok = rows_tok[bucket_begin + t];
-            const int dst = rows_out[bucket_begin + t];
-            if (tok >= 0 && dst >= 0) {
-              const float v = scratch[tr * stride + row] * reduce_weights[dst];
-              atomicAdd(out + size_t(tok) * m + r, v);
+          const unsigned r = r_block + row;
+          const int tok = ep_tok[tr];
+          if (tok >= 0 && r < m) {
+            const float rw = ep_rw[tr];
+            const float2 v = *reinterpret_cast<const float2*>(scratch + tr * stride + row);
+            const size_t o = size_t(tok) * m + r;
+            atomicAdd(out + o, v.x * rw);
+            if (r + 1 < m) {
+              atomicAdd(out + o + 1, v.y * rw);
             }
           }
         }
@@ -687,20 +690,18 @@ __launch_bounds__(256) __global__
         for (int round = 0; round < 16 * BM / (256 * 2); ++round) {
           const unsigned flat = (round * 256 + tid) * 2;
           const unsigned tr = flat / BM, row = flat % BM;
-          const unsigned t = t_local + j * 16 + tr, r = r_block + row;
-          if (t < unsigned(bucket_rows) && r < m) {
-            const int dst = rows_out ? rows_out[bucket_begin + t] : int(bucket_begin + t);
-            if (dst >= 0) {
-              const float2 v =
-                  *reinterpret_cast<const float2*>(scratch + tr * stride + row);
-              const size_t o = size_t(dst) * m + r;
-              if (m % 2 == 0 && r + 1 < m) {
-                *reinterpret_cast<float2*>(out + o) = v;
-              } else {
-                out[o] = v.x;
-                if (r + 1 < m) {
-                  out[o + 1] = v.y;
-                }
+          const unsigned r = r_block + row;
+          const int dst = ep_dst[tr];
+          if (dst >= 0 && r < m) {
+            const float2 v =
+                *reinterpret_cast<const float2*>(scratch + tr * stride + row);
+            const size_t o = size_t(dst) * m + r;
+            if (m % 2 == 0 && r + 1 < m) {
+              *reinterpret_cast<float2*>(out + o) = v;
+            } else {
+              out[o] = v.x;
+              if (r + 1 < m) {
+                out[o + 1] = v.y;
               }
             }
           }
@@ -950,20 +951,24 @@ bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src
   ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
       (int) n_experts, (int) n_tokens, (int) n_used, (int) ne11, si1, sis1, /*write_inverse =*/ false, stream);
 
-  // token tile: 48 rows when experts see ~40+ tokens on average (gufo's choice for Q4_K/Q5_K), else 16
   const int64_t mean = n_rows / n_experts;
-  const int bn = mean >= 40 ? 48 : 16;
+  const int bn = mmid_f16_choose_bn(mean);
   const int cap = (int) (n_rows / bn + n_experts);
   ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool(), cap);
-  if (bn == 48) {
-    mmid_f16_tile_list<48><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap);
-  } else {
-    mmid_f16_tile_list<16><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap);
+  switch (bn) {
+    case 112: mmid_f16_tile_list<112><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
+    case  80: mmid_f16_tile_list< 80><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
+    case  48: mmid_f16_tile_list< 48><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
+    default:  mmid_f16_tile_list< 16><<<1, 1024, 0, stream>>>(bounds.get(), (int) n_experts, tiles.get(), cap); break;
   }
   float * out = (float *) dst->data;
 #define MMID_F16_CASE(T) \
-  if (bn == 48) mmid_f16_launch<T, 48>(src0->data, x16p, tiles.get(), cap, bounds.get(), ids_src1.get(), ids_dst.get(), out, m, k, stream); \
-  else          mmid_f16_launch<T, 16>(src0->data, x16p, tiles.get(), cap, bounds.get(), ids_src1.get(), ids_dst.get(), out, m, k, stream);
+  switch (bn) { \
+    case 112: mmid_f16_launch<T, 112>(src0->data, x16p, tiles.get(), cap, bounds.get(), ids_src1.get(), ids_dst.get(), out, m, k, stream); break; \
+    case  80: mmid_f16_launch<T,  80>(src0->data, x16p, tiles.get(), cap, bounds.get(), ids_src1.get(), ids_dst.get(), out, m, k, stream); break; \
+    case  48: mmid_f16_launch<T,  48>(src0->data, x16p, tiles.get(), cap, bounds.get(), ids_src1.get(), ids_dst.get(), out, m, k, stream); break; \
+    default:  mmid_f16_launch<T,  16>(src0->data, x16p, tiles.get(), cap, bounds.get(), ids_src1.get(), ids_dst.get(), out, m, k, stream); break; \
+  }
   switch (type) {
     case WeightType::kQ4_K: MMID_F16_CASE(WeightType::kQ4_K); break;
     case WeightType::kQ5_K: MMID_F16_CASE(WeightType::kQ5_K); break;
