@@ -9,7 +9,7 @@ checklist for the next merge. [HALO-HYBRID.md](HALO-HYBRID.md) describes the cha
 |---|---|
 | Last merge | upstream `ec7630a64` (b11344, 2026-10-01), merged in four stages: `2a829def2`, `cd9ed2a1d`, `e1f188251`, `d8bc069d6` |
 | Fork delta | `git diff ec7630a64 -- <file>` is the authoritative fork change to a file; `halo-hybrid` comments only help reading it |
-| Taken since, ahead of the next merge | `134b2bb75` (CPY to a transposed non-contiguous dst), `51ce9c11a` (per-thread padding memset), `8ae386707` (ggml_acc out of bounds), `65840ed53` (CLAMP non-contiguous), a hand port of `dd266785c` / `fc9ce6b9d` (MMQ src1 padding) |
+| Taken since, ahead of the next merge | `134b2bb75` (CPY to a transposed non-contiguous dst), `51ce9c11a` (per-thread padding memset), `8ae386707` (ggml_acc out of bounds), `65840ed53` (CLAMP non-contiguous), a hand port of `dd266785c` / `fc9ce6b9d` (MMQ src1 padding), `e467e5b5e` (plain KV PARTIAL_ONLY), `08246a28f` (strided CUDA unary ops), `071b553fb` (drop redundant `ggml_cont` before unary), `d0b490f25` (greedy fast-path at temp=0), `ed019cd8b` (skip logits alloc when unused), `436f6f89e` (single recurrent state gather), `fda186661` (norm/rope grid-dim clamping), `a11f57ba9` (DFlash head sharing), `c35b66744` (looped PAD kernel), `b6334e37e` (4 GB CUDA pinned host cap), `61ad80bf9` (SWA reuse off-by-two) |
 
 ## Method
 
@@ -41,6 +41,7 @@ and summarised in a row below. Upstream pull requests are not opened from this t
 | #29184 shared-expert fusion | covered here by the MoE-tail kernel and quantize-once |
 | #30103 | fixed differently (`fattn-mma-f16.cuh`) |
 | #27694 probabilistic draft sampling (after the base) | this tree has its own rejection sampling; decide at the next merge |
+| #30223 static backend sampling graph (`a518119d3`) | not taken; runs `n_slots * n_outputs_max_per_seq` full-vocab sampling chains on every step (+2.5 ms/step decode, +290 ms prefill with `prompt-lookup,draft-mtp`); `LLAMA_DEC_GRAPH_CACHE` keeps per-width graph reuse without dummy sampling work |
 | RPC protocol | fork-local major 107 and command ids from 128; upstream's RPC changes are ported, never merged as-is |
 | `llama_model_params::model_shared` | added in the middle of the struct (the MTP draft shares the target's tensors): this libllama's ABI differs from upstream's, so a program must be built against this tree's `llama.h` |
 | `clip.vision.swiglu_limit` (glm5next vision) | carried beside upstream's `clip.vision.swiglu_clamp` (GLM5V): the same clamp of the gate and up branches under two keys; keep both until one converter writes one |
