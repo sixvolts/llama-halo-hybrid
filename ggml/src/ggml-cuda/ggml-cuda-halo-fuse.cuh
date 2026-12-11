@@ -1775,20 +1775,39 @@ static int ggml_cuda_gdn_state_gather_find(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * src = rows->src[0];
     const ggml_tensor * idx = rows->src[1];
     // one row of a 2D, row-contiguous f32 source by a one-element index that is the whole index tensor
-    // (a view of a longer s_copy means n_rs > n_seqs: the extra-state shuffle then writes other rows)
+    // (a view of a longer s_copy means n_rs > n_seqs: the extra-state shuffle then writes other rows).
+    // After upstream #29856 (436f6f89e), build_rs reads states_all through two views when n_rs == 1:
+    // output_states (1-row identity view) and states_extra (0-element view into a no-op cpy).
+    const int rows_uses = ggml_node_get_use_count(cgraph, i);
     if (rows->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32 ||
             (rows->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_nelements(idx) != 1 ||
             (idx->view_src != nullptr && ggml_nelements(idx->view_src) != 1) ||
             src->ne[2] != 1 || src->ne[3] != 1 || src->nb[0] != sizeof(float) ||
             !ggml_is_contiguous(rows) || rows->ne[0] != src->ne[0] || rows->ne[1] != 1 ||
-            ggml_node_get_use_count(cgraph, i) != 1) {
+            rows_uses < 1 || rows_uses > 2) {
         return -1;
     }
-    const ggml_tensor * cur = rows; // the gathered state, through its reshapes
+    if (rows_uses == 2) {
+        int n_empty = 0;
+        for (int u = i + 1; u < cgraph->n_nodes; ++u) {
+            const ggml_tensor * nu = cgraph->nodes[u];
+            if (nu->op == GGML_OP_VIEW && nu->src[0] == rows && ggml_nelements(nu) == 0 && !(nu->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                ++n_empty;
+            }
+        }
+        if (n_empty != 1) {
+            return -1;
+        }
+    }
+    const ggml_tensor * cur = rows; // the gathered state, through its identity view / reshapes
     const int n_scan = std::min(cgraph->n_nodes, i + 512);
     for (int j = i + 1; j < n_scan; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
-        if (n->op == GGML_OP_RESHAPE && n->src[0] == cur) {
+        if (n->op == GGML_OP_VIEW && n->src[0] == rows && ggml_nelements(n) == 0) {
+            continue; // empty states_extra view when n_rs == n_seqs
+        }
+        if ((n->op == GGML_OP_RESHAPE || (n->op == GGML_OP_VIEW && n->view_offs == 0 && ggml_are_same_shape(n, cur) && ggml_is_contiguous(n))) &&
+                n->src[0] == cur) {
             if (ggml_node_get_use_count(cgraph, j) != 1 || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                 return -1;
             }
