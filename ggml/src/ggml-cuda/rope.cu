@@ -820,7 +820,9 @@ static __global__ void rms_norm_mul_rope_f32(
 
             if constexpr (block_size > WARP_SIZE) {
                 // sync is needed as we reuse s_sum across block_reduce invocations, see #26385
-                __syncthreads();
+                if (channel + gridDim.y < nchannels || sample + gridDim.z < nsamples) {
+                    __syncthreads();
+                }
             }
         }
     }
