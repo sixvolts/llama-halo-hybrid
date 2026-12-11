@@ -4058,11 +4058,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
-static bool ggml_cuda_fusion_disabled() {
-    static const bool disable_fusion = ggml_env_flag("GGML_CUDA_DISABLE_FUSION", false);
-    return disable_fusion;
-}
-
 #include "ggml-cuda/ggml-cuda-halo-fuse.cuh"
 
 // try and fuse nodes and return the number of nodes to skip
