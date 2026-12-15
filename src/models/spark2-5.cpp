@@ -124,7 +124,7 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].ffn_gate, nullptr, nullptr,
                 model.layers[il].ffn_down, nullptr, nullptr,
                 nullptr,
-                LLM_FFN_GELU, LLM_FFN_PAR, il);
+                LLM_FFN_GELU_ERF, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
         cur = ggml_add(ctx0, cur, ffn_inp);
