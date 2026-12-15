@@ -46,6 +46,7 @@ on that line.
 | `LLAMA_MTP_P_CUM=F` | 0 | Cumulative top-1 confidence threshold for early-stopping MTP drafts (`0` = off; e.g. `0.50` stops once `prod(p_top1) < 0.50`). |
 | `LLAMA_MTP_P_CUM_PRE=0` | on | With `LLAMA_MTP_P_CUM`, keep the token that crossed the threshold and stop further drafting (`0` = discard it as well). |
 | `LLAMA_DEC_GRAPH_CACHE=N` | 8 | LRU cache of up to N lightweight decode graph+scheduler slots per `(n_tokens, n_outputs)` for `n_tokens <= 16` so varying speculative verify widths keep graph reuse and HIP/CUDA graph replay (`0` = off). |
+| `LLAMA_MOE_CACHE_DIRECT_IO=0/1` | auto | Override direct I/O (`O_DIRECT`) expert streaming for `--moe-cache-mib` when mmap'd host experts exceed `1.2×` available RAM (`0` = stay on mmap, `1` = force direct I/O; see [docs/moe-cache.md](../docs/moe-cache.md)). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
 
 ## Kill switches
@@ -285,6 +286,7 @@ They log at the library's INFO level, which `llama-server` and `llama-cli` show 
 | `GGML_CUDA_HC_MIX_GEMM_DEBUG=1` | why a hc up projection did not take the fused WMMA mix |
 | `LLAMA_LOOKUP_TRACE=1` | every prompt-lookup copy: position, match length, accepted tokens |
 | `LLAMA_MTP_DV_TRACE=1` | per request, MTP drafts on the draft vocabulary vs the full head |
+| `LLAMA_MOE_CACHE_TRACE=path` | write selected MoE experts per lookup to `path` for offline cache simulation (`scripts/moe-cache-tune.py`) |
 | `GGML_RPC_SEND_TRACE=1` | phase timing of bulk RPC sends (8 MiB and more) |
 
 ## Unsafe diagnostic switches
