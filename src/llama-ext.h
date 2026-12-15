@@ -95,6 +95,16 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
 LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+// the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+// Useful for testing purposes.
+struct llama_test_moe_cache_borrow_info {
+    int32_t  n_layers; // 0 if none
+    uint32_t n_tokens; // the ubatches of up to this many tokens keep them
+    int64_t  n_fill;   // times they were filled
+};
+
+LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).

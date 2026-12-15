@@ -1555,6 +1555,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
+
+        // the MoE cache banks in the compute buffer must be the first tensors of the graph
+        if (moe_cache) {
+            moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+        }
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1626,8 +1631,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         prec_policy->apply(res);
     }
 
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    if (slots != nullptr && cached) {
+        moe_cache->set_matmul_backend(*this, res, w);
     }
 
     if (w_s) {
