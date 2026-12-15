@@ -1395,11 +1395,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
+    // part of the misses may be computed from the host experts, but not with weights before the FFN or LoRAs
     bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
-    for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-        cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
-    }
 
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
