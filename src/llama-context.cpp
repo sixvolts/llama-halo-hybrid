@@ -892,6 +892,7 @@ void llama_context::sched_reserve() {
         async_inputs = true;
         gf_res_prev_lane.reset(new llm_graph_result(max_nodes));
         sched_lane.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(sched_lane.get(), sched_copy_experts, this);
 
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, 1);
         if (!gf) {
@@ -936,6 +937,7 @@ void llama_context::sched_reserve() {
             for (int x = 0; x < 2; ++x) {
                 gf_res_prev_lane_x[x].reset(new llm_graph_result(max_nodes));
                 sched_lane_x[x].reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+                ggml_backend_sched_set_copy_callback(sched_lane_x[x].get(), sched_copy_experts, this);
                 auto * gfx = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, 2 + x);
                 if (!gfx) {
                     throw std::runtime_error("failed to allocate compute buffers for a paired prefill lane");
@@ -2891,6 +2893,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ne.res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
                     ne.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                             gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+                    ggml_backend_sched_set_copy_callback(ne.sched.get(), sched_copy_experts, this);
                     if (async_inputs) {
                         ggml_backend_sched_set_async_inputs(ne.sched.get(), true);
                     }
@@ -3024,6 +3027,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 
             graph_compute_set_threads(ubatch.n_tokens > 1);
+            copy_experts.reset();
             status = ggml_backend_sched_graph_compute_async(dsched, dres->get_gf());
             if (status != GGML_STATUS_SUCCESS) {
                 LLAMA_LOG_ERROR("%s: dec-cache graph_compute_async failed with error %d\n", __func__, status);
@@ -3779,6 +3783,7 @@ ggml_status llama_context::graph_compute_lane(ggml_cgraph * gf, int lane) {
     }
     GGML_ASSERT(lane_sched(lane));
     graph_compute_set_threads(true);
+    copy_experts.reset();
     auto status = ggml_backend_sched_graph_compute_async(lane_sched(lane), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3791,6 +3796,7 @@ ggml_status llama_context::graph_compute_head_pair(int lane_a, int lane_b) {
     GGML_ASSERT(lane_sched(lane_a) && lane_sched(lane_b));
     graph_compute_set_threads(true);
     sync_dec_cache();
+    copy_experts.reset();
     auto status = ggml_backend_sched_graph_compute_async_head_pair(lane_sched(lane_a), lane_sched(lane_b));
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async_head_pair failed with error %d\n", __func__, status);
@@ -3803,6 +3809,7 @@ ggml_status llama_context::graph_compute_head(int lane) {
     GGML_ASSERT(lane_sched(lane));
     graph_compute_set_threads(true);
     sync_dec_cache();
+    copy_experts.reset();
     auto status = ggml_backend_sched_graph_compute_async_head(lane_sched(lane));
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async_head failed with error %d\n", __func__, status);
