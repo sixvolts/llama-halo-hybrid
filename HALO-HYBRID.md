@@ -89,7 +89,9 @@ leaves it on.
 
 Opt-in: `LLAMA_FUSED_TOP_K_MASK=1` builds Hy4 Flash's pooled-indexer mask with one `TOP_K_MASK` op instead of
 fill + gather + scatter + add. It is off by default; the backend probe disables it if the op cannot run on the
-layer's device.
+layer's device. `GGML_CUDA_FA_MLA64=1` takes Hy4 Flash's 576/512 prefill attention to a one-block-per-token
+rocWMMA kernel on RDNA4 that skips fully masked key tiles (the sliding-window layers walk a cache three times
+their window); `GGML_CUDA_FA_MLA64_MIN` (16) keeps decode on the MMA kernel.
 
 ### Gated DeltaNet / KDA
 

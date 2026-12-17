@@ -10241,6 +10241,7 @@ struct test_flash_attn_ext : public test_case {
     const ggml_type type_K;
     const ggml_type type_V;
     std::array<int32_t, 4> permute;
+    const std::array<int32_t, 4> q_permute; // Q alone as the model passes it (a permuted view of [hsk, heads, tokens])
     const bool kv_view; // create K/V as views of a larger buffer (like a KV cache)
     const bool v_is_view_of_k;
     const int64_t n_kv_max;
@@ -10250,7 +10251,8 @@ struct test_flash_attn_ext : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR17(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max)
-            + (qsa_mask ? ",qsa_mask=1" : "") + (mask_off ? ",mask_off=" + std::to_string(mask_off) : "");
+            + (qsa_mask ? ",qsa_mask=1" : "") + (mask_off ? ",mask_off=" + std::to_string(mask_off) : "")
+            + (q_permute != std::array<int32_t, 4>{0, 1, 2, 3} ? ",q_permute" : "");
     }
 
     double max_nmse_err() override {
@@ -10267,19 +10269,21 @@ struct test_flash_attn_ext : public test_case {
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                         ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3},
-                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, bool qsa_mask = false, int64_t mask_off = 0)
+                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, bool qsa_mask = false, int64_t mask_off = 0,
+                        std::array<int32_t, 4> q_permute = {0, 1, 2, 3})
         : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
-          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), qsa_mask(qsa_mask), mask_off(mask_off) {}
+          type_K(type_K), type_V(type_V), permute(permute), q_permute(q_permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), qsa_mask(qsa_mask), mask_off(mask_off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
         const int64_t hsv_padded = GGML_PAD(hsv, ggml_blck_size(type_V));
 
-        auto const &create_permuted = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, bool is_view) -> ggml_tensor * {
+        auto const &create_permuted = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, bool is_view,
+                                           const std::array<int32_t, 4> & pm) -> ggml_tensor * {
             int64_t ne[4] = {ne0, ne1, ne2, ne3};
             int64_t ne_perm[4];
             for (int i = 0; i < 4; ++i) {
-                ne_perm[permute[i]] = ne[i];
+                ne_perm[pm[i]] = ne[i];
             }
             ggml_tensor * t;
             if (is_view) {
@@ -10288,16 +10292,16 @@ struct test_flash_attn_ext : public test_case {
             } else {
                 t = ggml_new_tensor_4d(ctx, type, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3]);
             }
-            if (permute != std::array<int32_t, 4>{0, 1, 2, 3}) {
-                t = ggml_permute(ctx, t, permute[0], permute[1], permute[2], permute[3]);
+            if (pm != std::array<int32_t, 4>{0, 1, 2, 3}) {
+                t = ggml_permute(ctx, t, pm[0], pm[1], pm[2], pm[3]);
             }
             return t;
         };
 
-        ggml_tensor * q = create_permuted(GGML_TYPE_F32, hsk_padded, nb, nh*nr23[0], nr23[1], false);
+        ggml_tensor * q = create_permuted(GGML_TYPE_F32, hsk_padded, nb, nh*nr23[0], nr23[1], false, q_permute);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = create_permuted(type_K,        hsk_padded, kv, nh,         nr23[1], kv_view); // the K tensor is usually a view of the K cache
+        ggml_tensor * k = create_permuted(type_K,        hsk_padded, kv, nh,         nr23[1], kv_view, permute); // the K tensor is usually a view of the K cache
         ggml_set_name(k, "k");
 
         ggml_tensor * v = nullptr;
@@ -10311,7 +10315,7 @@ struct test_flash_attn_ext : public test_case {
 
             v = ggml_view_4d(ctx, k, hsv_padded, kv, nh, nr23[1], k->nb[1], k->nb[2], k->nb[3], 0);
         } else {
-            v = create_permuted(type_V,        hsv_padded, kv, nh,         nr23[1], kv_view); // the V tensor is usually a view of the V cache
+            v = create_permuted(type_V,        hsv_padded, kv, nh,         nr23[1], kv_view, permute); // the V tensor is usually a view of the V cache
         }
         ggml_set_name(v, "v");
 
@@ -11504,6 +11508,8 @@ static const halo_case_set halo_case_sets[] = {
     { "TBO_Q38_F32",           "perf", true,  "Qwen3.8 f32 GEMM shapes" },
     { "TBO_Q38_MOE",           "perf", true,  "Qwen3.8 expert GEMMs and gate+up+SwiGLU" },
     { "TBO_Q38_MOE_DEC",       "both", true,  "Qwen3.8 expert GEMVs and gate+up+SwiGLU at decode/verify widths" },
+    { "TBO_HY4_MOE",           "perf", true,  "Hy4 Flash expert GEMMs (512 experts, 16 used, 1536 x 1536) and gate+up+SwiGLU" },
+    { "TBO_HY4_MOE_EVAL",      "eval", true,  "Hy4 Flash iq4_xs expert GEMMs at the J = 16, 32, 64 and 128 ubatch widths" },
 };
 
 // one line on stderr naming the active case sets of this mode and the number of cases they produced
@@ -11605,6 +11611,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (ggml_type td : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
                 test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_K, td, 512, 10, 640, n, 2560, true, true));
             }
+        }
+        return test_cases;
+    }
+
+    // Hy4 Flash expert GEMMs at prefill widths (TBO_HY4_MOE_EVAL=1): iq4_xs 512 experts x [1536 -> 1536], 16 used,
+    // the broadcast gate/up input and the down input, at the widths that pick the J = 16, 32, 64 and 128 tiles
+    // (the MoE column hint 16 x n / 512) and the register-staged IQ4_XS loader of the RDNA3.5 prefetch path
+    if (getenv("TBO_HY4_MOE_EVAL") != nullptr) {
+        for (int64_t n : {1, 3, 37, 512, 1024, 2048, 4096}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 512, 16, true,  1536, n, 1536));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 512, 16, false, 1536, n, 1536));
+        }
+        for (int64_t n : {1024, 2048}) {
+            test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, 512, 16, 1536, n, 1536));
         }
         return test_cases;
     }
@@ -14673,6 +14693,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         return test_cases;
     }
 
+    // Hy4 Flash prefill expert GEMMs (halo-hybrid): 512 experts, 16 used, gate/up/down all [1536 -> 1536] at the
+    // ubatch widths that pick the J = 16, 32 and 64 MMQ tiles (the MoE column hint: 16 x tokens / 512); q4_K and
+    // q8_0 at the same shape for the loader comparison
+    if (getenv("TBO_HY4_MOE") != nullptr) {
+        for (ggml_type t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+            for (int64_t n_tokens : {512, 1024, 2048}) {
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 512, 16, true,  1536, n_tokens, 1536));   // gate/up, broadcast x
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 512, 16, false, 1536, n_tokens, 1536));   // down
+            }
+        }
+        for (int64_t n_tokens : {512, 1024, 2048}) {
+            test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU, 512, 16, true, 1536, n_tokens, 1536));
+            test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, 512, 16, 1536, n_tokens, 1536));
+        }
+        return test_cases;
+    }
+
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -15339,6 +15376,75 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+// Opt-in gfx12 Hy4 MLA path: 32/64 heads, dense and compact-list masks, both Q layouts (the model passes a
+// token-major permuted view of [576, heads, tokens]) and a selection bound wider than the cache.
+// Run only with GGML_CUDA_FA_MLA64=1 so the default suite keeps testing the MMA kernel.
+static bool run_fa_mla64_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter) {
+    if (getenv("GGML_CUDA_FA_MLA64") == nullptr || !op_names_filter_selects(op_names_filter, "FLASH_ATTN_EXT")) {
+        return true;
+    }
+    printf("Running FLASH_ATTN_EXT MLA64 slice\n");
+    struct shape_t { int heads, kv, n_kv_max; bool sinks; std::array<int32_t, 4> q_permute; };
+    const shape_t shapes[] = {
+        { 32,  512,   0, true,  {0, 1, 2, 3} }, { 32, 4096, 128, false, {0, 1, 2, 3} },
+        { 64,  512,   0, true,  {0, 1, 2, 3} }, { 64, 4096, 128, true,  {0, 1, 2, 3} },
+        { 64,  512,   0, true,  {0, 2, 1, 3} }, { 32,  512, 128, false, {0, 2, 1, 3} },
+        { 64,  512, 128, true,  {0, 2, 1, 3} }, { 32, 4096, 128, false, {0, 2, 1, 3} },
+    };
+    int n_run = 0, n_fail = 0;
+    for (auto s : shapes) {
+        test_flash_attn_ext tc(576, 512, 1, { s.heads, 1 }, s.kv, 16,
+            /*mask=*/true, s.sinks, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+            /*permute=*/{0, 1, 2, 3}, /*kv_view=*/true, /*v_is_view_of_k=*/true, s.n_kv_max, /*qsa_mask=*/false, /*mask_off=*/0, s.q_permute);
+        const auto st = tc.eval(backend, backend_cpu, "FLASH_ATTN_EXT", nullptr);
+        if (st == test_status_t::FAIL) {
+            printf("  FAIL mla64: heads=%d kv=%d n_kv_max=%d sinks=%d q_permute=%d%d%d%d\n", s.heads, s.kv, s.n_kv_max, (int) s.sinks,
+                s.q_permute[0], s.q_permute[1], s.q_permute[2], s.q_permute[3]);
+            n_fail++;
+        }
+        n_run++;
+    }
+    printf("  mla64 slice: %d cases run, %d failed\n", n_run, n_fail);
+    return n_fail == 0;
+}
+
+// Opt-in timing of the 576/512 attention dispatch per query count (GGML_FA_MLA64_PERF=1, with and without
+// GGML_CUDA_FA_MLA64 to compare the one-block-per-token kernel with the MMA kernel): the model's Q layout, a
+// window-bounded 64-head walk and a 32-head walk over a full list, as decode and prefill see them.
+static void run_fa_mla64_perf(ggml_backend_t backend) {
+    if (getenv("GGML_FA_MLA64_PERF") == nullptr) {
+        return;
+    }
+    const ggml_init_params params = { ggml_tensor_overhead()*256 + ggml_graph_overhead(), nullptr, true };
+    const char * mla64_env = getenv("GGML_CUDA_FA_MLA64");
+    printf("  576/512 attention, us per call (GGML_CUDA_FA_MLA64=%s):\n", mla64_env && strcmp(mla64_env, "0") != 0 ? "on" : "off");
+    for (int heads : {64, 32}) {
+        for (int n_q : {1, 2, 4, 8, 16, 32, 64, 128, 512}) {
+            const int kv       = heads == 64 ? 1024 : 1280;   // the model pads n_kv to 256 cells
+            const int n_kv_max = heads == 32 ? kv : 0;
+            test_flash_attn_ext tc(576, 512, 1, { heads, 1 }, kv, n_q, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, n_kv_max, false, 0, {0, 2, 1, 3});
+            ggml_context_ptr ctx(ggml_init(params));
+            GGML_ASSERT(ctx);
+            tc.gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(tc.gf, tc.build_graph(ctx.get()));
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+            GGML_ASSERT(buf);
+            tc.initialize_tensors(ctx.get());
+            ggml_cgraph * gf = tc.gf;
+            auto run = [&] { GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS); };
+            for (int i = 0; i < 3; ++i) { run(); }
+            ggml_backend_synchronize(backend);
+            const auto t0 = std::chrono::steady_clock::now();
+            const int iters = 20;
+            for (int i = 0; i < iters; ++i) { run(); }
+            ggml_backend_synchronize(backend);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+            printf("    n_q=%4d heads=%d kv=%d n_kv_max=%d: %9.1f us\n", n_q, heads, kv, n_kv_max, us);
+        }
+    }
+}
+
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers) {
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
@@ -15477,7 +15583,9 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         output_printer->print_summary(test_summary_info(n_ok, tests_run, false));
         output_printer->print_failed_tests(failed_tests);
 
-        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+        run_fa_mla64_perf(backend);
+        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter) &&
+            run_fa_mla64_slice(backend, backend_cpu.get(), op_names_filter);
 
         return n_ok == tests_run && slice_ok;
     }

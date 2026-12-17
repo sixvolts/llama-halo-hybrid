@@ -196,6 +196,11 @@ struct server_batch {
     }
 };
 
+// a top_k of 1 leaves the sampler chain one candidate whatever its temperature: the request samples greedily
+static bool sampling_is_greedy(const common_params_sampling & s) {
+    return s.temp <= 0.0f || s.top_k == 1;
+}
+
 struct server_slot {
     int id;
 
@@ -483,7 +488,7 @@ struct server_slot {
         // (MTP drafts only: measured with the draft-mtp head and rejection sampling; other draft types keep their n-max)
         const bool spec_mtp = task && std::find(task->params.speculative.types.begin(), task->params.speculative.types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task->params.speculative.types.end();
-        if (neural && task && spec_mtp && task->params.sampling.temp > 0.0f) {
+        if (neural && task && spec_mtp && !sampling_is_greedy(task->params.sampling)) {
             const int nmax_sampled = task->params.speculative.draft.n_max_sampled;
             if (nmax_sampled > 0) {
                 // never below the draft's n_min: a shorter draft would be discarded entirely
@@ -3417,10 +3422,9 @@ private:
                         slot.spec_draft_q.clear();
                         {
                             static const bool spec_rs = ggml_env_flag("LLAMA_SPEC_RS", true);
-                            const float temp = slot.task->params.sampling.temp;
-                            if (spec_rs && temp > 0.0f) {
+                            if (spec_rs && !sampling_is_greedy(slot.task->params.sampling)) {
                                 auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
-                                dp.temp     = temp;
+                                dp.temp     = slot.task->params.sampling.temp;
                                 dp.result_q = &slot.spec_draft_q;
                                 dp.rs_seed  = common_sampler_get_seed(slot.smpl.get()) * 2654435761u + 0x6A09E667u;
                                 if (dp.rs_seed == 0) { dp.rs_seed = 1; }

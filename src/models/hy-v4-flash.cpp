@@ -4,7 +4,12 @@
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 
+#include "llama-impl.h"
+#include "ple-prefetch.h"
+
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 // hy_v4 iHC, gated MLA and sinks, plus: sparse and sliding-window layers over one MLA geometry,
 // sandwich norms, and routed experts at n_expert_latent instead of n_embd
@@ -27,6 +32,15 @@ static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * 
 // IMROPE rotates the last pairs with the 4th position, the reference uses t there
 static ggml_tensor * hy_v4_flash_pos(ggml_context * ctx, ggml_tensor * pos, int64_t n_tokens) {
     return ggml_concat(ctx, ggml_view_1d(ctx, pos, 3*n_tokens, 0), ggml_view_1d(ctx, pos, n_tokens, 0), 0);
+}
+
+// the entries a per-layer list declares: a scalar stands for every layer, a draft-only export may list the trunk alone
+static uint32_t hy_v4_flash_layer_count(const llama_model_loader & ml, enum llm_kv kid, uint32_t n_all) {
+    const int id = gguf_find_key(ml.metadata, ml.llm_kv(kid).c_str());
+    if (id < 0 || gguf_get_kv_type(ml.metadata, id) != GGUF_TYPE_ARRAY) {
+        return n_all;
+    }
+    return (uint32_t) gguf_get_arr_n(ml.metadata, id);
 }
 
 static size_t hy_v4_flash_elem_offset(const ggml_tensor * t, int64_t i) {
@@ -56,7 +70,19 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent,      false);
 
     // routed experts only; the shared and dense FFNs are not clamped
-    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_clamp_exp, hparams.n_layer_all, false);
+    // the Maya MTP file lists the clamp for the trunk alone: its block takes the last trunk value
+    {
+        const uint32_t n_trunk = hparams.n_layer();
+        const uint32_t n_clamp = hy_v4_flash_layer_count(ml, LLM_KV_SWIGLU_CLAMP_EXP, hparams.n_layer_all);
+        if (n_clamp != hparams.n_layer_all && (n_clamp != n_trunk || n_clamp == 0)) {
+            throw std::runtime_error(format("hy_v4_flash: %s lists %u layers, expected %u or %u",
+                        ml.llm_kv(LLM_KV_SWIGLU_CLAMP_EXP).c_str(), n_clamp, n_trunk, hparams.n_layer_all));
+        }
+        ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_clamp_exp, n_clamp, false);
+        if (n_clamp == n_trunk) {
+            std::fill(hparams.swiglu_clamp_exp.begin() + n_clamp, hparams.swiglu_clamp_exp.end(), hparams.swiglu_clamp_exp[n_clamp - 1]);
+        }
+    }
 
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,     hparams.dsv4_hc_mult);
     ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,   hparams.dsv4_hc_eps);
@@ -84,7 +110,9 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
         ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
         ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
-        ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
+        // the draft block always owns an indexer whatever the list says, so a file may list the trunk or the whole stack
+        ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl,
+                hy_v4_flash_layer_count(ml, LLM_KV_ATTENTION_INDEXER_TYPES, hparams.n_layer()), false);
 
         // indexer.types says which layers own an indexer, none means no indexer
         bool any = false;
@@ -200,7 +228,7 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader &) {
+void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_embd_head_k_mla   = hparams.n_embd_head_k_mla();
@@ -216,13 +244,18 @@ void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader &) {
     const int64_t hc              = hparams.dsv4_hc_mult;
     const int64_t n_embd_latent   = hparams.n_expert_latent ? hparams.n_expert_latent : n_embd;
 
+    // a draft-only export declares the full block count but ships the MTP block alone: the trunk is described and
+    // absent, and token_embd / output / output_norm come from the target model (nextn_shared_target_tensors)
+    hparams.mtp_only = (hparams.n_layer_nextn > 0) && (ml.get_weight("blk.0.attn_norm.weight") == nullptr);
+    const int trunk_flags = hparams.mtp_only ? TENSOR_NOT_REQUIRED : 0;
+
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
-    hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc * n_embd, hc}, 0);
-    hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc}, 0);
-    hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
+    hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc * n_embd, hc}, trunk_flags);
+    hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc}, trunk_flags);
+    hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, trunk_flags);
 
     const int64_t ple_n_heads = hparams.ple_n_heads;
     const int64_t ple_head_dim = hparams.ple_head_dim;
@@ -233,16 +266,16 @@ void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader &) {
             n_rows = std::max(n_rows, (int64_t) hparams.ple_head_offsets[c] + hparams.ple_head_vocab_sizes[c]);
         }
         // 118 GiB at the full size: read lazily, so only the rows a batch hashes to are faulted in
-        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {ple_head_dim, n_rows}, TENSOR_READ_LAZY);
+        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {ple_head_dim, n_rows}, TENSOR_READ_LAZY | trunk_flags);
     }
 
-    // the MTP block is a sparse layer after the trunk, without hyper-connections
+    // the MTP block is a sparse layer after the trunk, without hyper-connections or Engram: a draft head's tensors,
+    // loaded only when one was asked for
     for (int i = 0; i < (int) hparams.n_layer_all; ++i) {
         auto & layer = layers[i];
         const bool is_nextn = i >= n_layer;
 
-        // the MTP block is not supported yet, its tensors are skipped
-        const int flags = is_nextn ? TENSOR_SKIP | TENSOR_NOT_REQUIRED : 0;
+        const int flags = is_nextn ? (ml.load_mtp ? 0 : TENSOR_SKIP) : trunk_flags;
 
         // the sliding-window layers carry more heads over the same latent geometry
         const int64_t n_head_l = hparams.n_head(i);
@@ -273,7 +306,10 @@ void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader &) {
             layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
             layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, flags);
             layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2 * n_embd, n_embd}, flags);
-            layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, flags);
+            layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED | flags);
+            layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED | flags);
+            // the block's trailing norm before the shared head; the trunk's output_norm stands in when absent
+            layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, TENSOR_NOT_REQUIRED | flags);
         }
 
         layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, flags);
@@ -390,7 +426,88 @@ void llama_model_hy_v4_flash::engram_hash(int e, const llama_ubatch & ubatch,
     }
 }
 
-// the row ids and their validity are host-side, so they are graph inputs rather than computed
+static void hy_v4_flash_engram_ids(const llama_model_hy_v4_flash & model,
+        const llama_ubatch & ubatch, const std::vector<llama_token> & prev,
+        std::vector<std::vector<int32_t>> & ids, std::vector<std::vector<float>> & valid,
+        llama_ple::rows_t & flat);
+
+llama_model_hy_v4_flash::~llama_model_hy_v4_flash() {
+    llama_ple::drop(this);
+}
+
+static bool hy_v4_flash_prefetchable(const llama_model_hy_v4_flash & model, const llama_ubatch & ubatch) {
+    if (!llama_ple::enabled() || model.hparams.ple_n_heads == 0 || ubatch.n_tokens < 64 ||
+            !ubatch.token || !llama_ple::host_gather(model)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1) {
+            return false;   // set_input resolves a shared token from its first sequence
+        }
+    }
+    return true;
+}
+
+void llama_model_hy_v4_flash::engram_prefetch_start(const llama_ubatch & ubatch,
+        const std::vector<llama_token> & prev) const {
+    std::vector<std::vector<int32_t>> ids;
+    std::vector<std::vector<float>>   valid;
+    llama_ple::rows_t flat;
+    hy_v4_flash_engram_ids(*this, ubatch, prev, ids, valid, flat);
+    if (llama_ple::debug_trace()) {
+        LLAMA_LOG_INFO("hy4 engram prefetch: start %u tokens at pos %d\n", ubatch.n_tokens, ubatch.pos[0]);
+    }
+    llama_ple::start(this, per_layer_tok_embd, hparams.ple_head_dim, flat);
+}
+
+void llama_model_hy_v4_flash::prefetch_inputs(const llama_ubatch & ubatch,
+        const llama_memory_context_i * mctx, bool pending) const {
+    if (mctx == nullptr || !hy_v4_flash_prefetchable(*this, ubatch)) {
+        return;
+    }
+    const auto * ctx = dynamic_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
+    if (ctx == nullptr) {
+        return;
+    }
+    const auto * kv = ctx->get_dsa()->get_mla();
+    std::vector<llama_token> prev;
+    if (pending) {
+        if (!kv->get_prev_tokens_pending(ubatch, hparams.ple_ngram_size - 1, prev)) {
+            return;
+        }
+    } else {
+        kv->get_prev_tokens(ubatch, hparams.ple_ngram_size - 1, prev);
+    }
+    engram_prefetch_start(ubatch, prev);
+}
+
+void llama_model_hy_v4_flash::prefetch_hint(const llama_ubatch & ubatch, uint32_t n_lead,
+        const llama_memory_i * mem) const {
+    const auto * hyb = dynamic_cast<const llama_kv_cache_dsa_iswa *>(mem);
+    const uint32_t n_prev = hparams.ple_ngram_size - 1;
+    // the cache can only see positions before the lead, and the lead must cover every predecessor in the batch
+    if (hyb == nullptr || ubatch.n_tokens <= n_lead || (n_lead < n_prev && ubatch.pos[0] > 0)) {
+        return;
+    }
+    llama_ubatch ub = ubatch;
+    ub.n_tokens     -= n_lead;
+    ub.n_seq_tokens -= n_lead;
+    ub.token        += n_lead;
+    ub.pos          += n_lead;
+    ub.n_seq_id     += n_lead;
+    ub.seq_id       += n_lead;
+    if (!hy_v4_flash_prefetchable(*this, ub)) {
+        return;
+    }
+    std::vector<llama_token> prev;
+    if (!hyb->get_dsa()->get_mla()->get_prev_tokens_pending(ubatch, n_prev, prev)) {
+        return;
+    }
+    prev.erase(prev.begin(), prev.begin() + (size_t) n_lead*n_prev);
+    engram_prefetch_start(ub, prev);
+}
+
+// the validity and, when the table stays on the host, the gathered rows are graph inputs
 class llm_graph_input_hy_v4_flash : public llm_graph_input_i {
 public:
     llm_graph_input_hy_v4_flash(const llama_model_hy_v4_flash & model,
@@ -399,15 +516,39 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
-    std::vector<ggml_tensor *> engram_ids;
+    std::vector<ggml_tensor *> engram_ids;    // only when the table cannot be gathered on the host
     std::vector<ggml_tensor *> engram_valid;
+    std::vector<ggml_tensor *> row_inputs;    // F32 [head_dim, n_cols, n_tokens] per module
 
     const llama_model_hy_v4_flash & model;
     const llama_kv_cache_context * mctx;
 };
 
+// rows are grouped by token, with every module's columns inside a group, so a prefetch can be reused across ubatches
+static void hy_v4_flash_engram_ids(const llama_model_hy_v4_flash & model,
+        const llama_ubatch & ubatch, const std::vector<llama_token> & prev,
+        std::vector<std::vector<int32_t>> & ids, std::vector<std::vector<float>> & valid,
+        llama_ple::rows_t & flat) {
+    const size_t n_mod  = model.hparams.ple_n_modules;
+    const int64_t n_cols = model.hparams.ple_n_heads;
+
+    ids.resize(n_mod);
+    valid.resize(n_mod);
+    for (size_t e = 0; e < n_mod; ++e) {
+        model.engram_hash((int) e, ubatch, prev, ids[e], valid[e]);
+    }
+
+    flat.resize((size_t) ubatch.n_tokens*n_mod*n_cols);
+    for (int64_t t = 0; t < ubatch.n_tokens; ++t) {
+        for (size_t e = 0; e < n_mod; ++e) {
+            std::copy(ids[e].begin() + t*n_cols, ids[e].begin() + (t + 1)*n_cols,
+                    flat.begin() + (t*n_mod + e)*n_cols);
+        }
+    }
+}
+
 void llm_graph_input_hy_v4_flash::set_input(const llama_ubatch * ubatch) {
-    if (engram_ids.empty()) {
+    if (engram_ids.empty() && row_inputs.empty()) {
         return;
     }
 
@@ -415,23 +556,70 @@ void llm_graph_input_hy_v4_flash::set_input(const llama_ubatch * ubatch) {
     std::vector<llama_token> prev;
     mctx->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
 
-    // hash every module before the first gather, so a lazily read table gets one batched readahead
-    std::vector<std::vector<int32_t>> ids(engram_ids.size());
-    std::vector<std::vector<float>>   valid(engram_ids.size());
-    std::vector<int32_t> all;
-    for (size_t e = 0; e < engram_ids.size(); ++e) {
-        model.engram_hash((int) e, *ubatch, prev, ids[e], valid[e]);
-        all.insert(all.end(), ids[e].begin(), ids[e].end());
+    std::vector<std::vector<int32_t>> ids;
+    std::vector<std::vector<float>>   valid;
+    llama_ple::rows_t flat;
+    hy_v4_flash_engram_ids(model, *ubatch, prev, ids, valid, flat);
+
+    for (size_t e = 0; e < engram_valid.size(); ++e) {
+        if (engram_valid[e]->buffer) {
+            ggml_backend_tensor_set(engram_valid[e], valid[e].data(), 0, valid[e].size()*sizeof(float));
+        }
     }
-    if (model.can_prefetch.count(model.per_layer_tok_embd)) {
-        llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
+
+    if (!row_inputs.empty()) {
+        const int64_t hd    = model.hparams.ple_head_dim;
+        const int64_t n_col = model.hparams.ple_n_heads;
+        const int64_t n_mod = model.hparams.ple_n_modules;
+        const int64_t g     = n_mod*n_col;
+        const int64_t gr    = g*hd;
+
+        int n_stale = 0;
+        std::vector<int32_t> missing;
+        auto pf = llama_ple::take(&model, flat, g, hd, &missing, &n_stale);
+        if (llama_ple::debug_trace() && ubatch->n_tokens >= 64) {
+            LLAMA_LOG_INFO("hy4 engram: %u tokens %s (%zu to gather), %d unmatched\n", ubatch->n_tokens,
+                    pf ? (missing.empty() ? "hit" : "partial") : "miss",
+                    pf ? missing.size() : (size_t) ubatch->n_tokens, n_stale);
+        }
+
+        llama_ple::out_t gathered;
+        const llama_ple::out_t * src = nullptr;
+        if (!pf) {
+            llama_ple::gather(model.per_layer_tok_embd, hd, flat, gathered);
+            src = &gathered;
+        } else {
+            if (!missing.empty()) {
+                llama_ple::rows_t sub;
+                sub.reserve(missing.size()*g);
+                for (const int32_t t : missing) {
+                    sub.insert(sub.end(), flat.begin() + t*g, flat.begin() + (t + 1)*g);
+                }
+                llama_ple::out_t got;
+                llama_ple::gather(model.per_layer_tok_embd, hd, sub, got);
+                for (size_t k = 0; k < missing.size(); ++k) {
+                    std::copy(got.begin() + (int64_t) k*gr, got.begin() + (int64_t) (k + 1)*gr,
+                            pf->begin() + (int64_t) missing[k]*gr);
+                }
+            }
+            src = pf.get();
+        }
+
+        // a gather is token-major, while a get_rows node lays each module's [head_dim, n_cols, n_tokens] out as a slab
+        const size_t slab = n_col*hd;
+        std::vector<float> module(slab*ubatch->n_tokens);
+        for (int64_t e = 0; e < n_mod; ++e) {
+            for (int64_t t = 0; t < ubatch->n_tokens; ++t) {
+                memcpy(module.data() + t*slab, src->data() + (t*g + e*n_col)*hd, slab*sizeof(float));
+            }
+            ggml_backend_tensor_set(row_inputs[e], module.data(), 0, module.size()*sizeof(float));
+        }
+        return;
     }
+
     for (size_t e = 0; e < engram_ids.size(); ++e) {
         if (engram_ids[e]->buffer) {
             ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
-        }
-        if (engram_valid[e]->buffer) {
-            ggml_backend_tensor_set(engram_valid[e], valid[e].data(), 0, valid[e].size()*sizeof(float));
         }
     }
 }
@@ -440,6 +628,9 @@ bool llm_graph_input_hy_v4_flash::can_reuse(const llm_graph_params & params) {
     // the memory context is rebuilt for every batch, re-fetch it as deepseek41 does
     mctx = static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa()->get_mla();
 
+    if (!row_inputs.empty()) {
+        return row_inputs[0]->ne[2] == (int64_t) params.ubatch.n_tokens;
+    }
     bool res = true;
     for (auto * t : engram_ids) {
         res &= t->ne[0] == (int64_t) (model.hparams.ple_n_heads*params.ubatch.n_tokens);
@@ -449,7 +640,7 @@ bool llm_graph_input_hy_v4_flash::can_reuse(const llm_graph_params & params) {
 
 std::unique_ptr<llm_graph_context> llama_model_hy_v4_flash::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        throw std::runtime_error("hy_v4_flash: the MTP block is not supported yet");
+        return std::make_unique<graph_mtp>(*this, params);
     }
     return std::make_unique<graph>(*this, params);
 }
@@ -987,25 +1178,33 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
             static_cast<const llama_model_hy_v4_flash &>(model), inp_attn->get_dsa()->mctx->get_mla());
     std::vector<ggml_tensor *> engram_rows;
     std::vector<ggml_tensor *> engram_valid;
+    const bool host_gather = llama_ple::host_gather(model);
     for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
         if (!hparams.is_ple(il)) {
             continue;
         }
-        const int64_t n_cols = hparams.ple_n_heads;
-
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cols*n_tokens);
-        ggml_set_input(ids);
-        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
-        inp_eng->engram_ids.push_back(ids);
-
-        ggml_tensor * valid = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_cols*n_tokens);
+        const int64_t n_col = hparams.ple_n_heads;
+        const int64_t hd    = hparams.ple_head_dim;
+        ggml_tensor * valid = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_col*n_tokens);
         ggml_set_input(valid);
         ggml_set_name(valid, ("engram_valid-" + std::to_string(il)).c_str());
         inp_eng->engram_valid.push_back(valid);
         engram_valid.push_back(valid);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
-        rows = ggml_reshape_3d(ctx0, rows, hparams.ple_head_dim, n_cols, n_tokens);
+        ggml_tensor * rows = nullptr;
+        if (host_gather) {
+            rows = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hd, n_col, n_tokens);
+            ggml_set_input(rows);
+            ggml_set_name(rows, ("engram_rows-" + std::to_string(il)).c_str());
+            inp_eng->row_inputs.push_back(rows);
+        } else {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_col*n_tokens);
+            ggml_set_input(ids);
+            ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+            inp_eng->engram_ids.push_back(ids);
+            rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+            rows = ggml_reshape_3d(ctx0, rows, hd, n_col, n_tokens);
+        }
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
         engram_rows.push_back(rows);
@@ -1061,8 +1260,10 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
         cb(inpL, "l_out", il);
     }
 
-    // prune to the requested output rows once, after all HC streams are done
-    if (inp_out_ids) {
+    // prune to the requested output rows once, after all HC streams are done, unless the draft head needs the
+    // nextn state of every token (it pairs each token with the trunk's state before it)
+    const bool crop_early = inp_out_ids && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+    if (crop_early) {
         ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd * hc, n_tokens);
         flat = ggml_get_rows(ctx0, flat, inp_out_ids);
         inpL = ggml_reshape_3d(ctx0, flat, n_embd, hc, n_outputs);
@@ -1074,8 +1275,14 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
     // the draft block reads this state through its hnorm
-    cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
+    if (cparams.embeddings_nextn) {
+        cb(cur, "h_nextn", -1);
+        res->t_h_nextn = cur;
+    }
+
+    if (inp_out_ids && !crop_early) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
@@ -1087,3 +1294,111 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     ggml_build_forward_expand(gf, cur);
 }
 
+
+// LLM_GRAPH_TYPE_DECODER_MTP draft head: the NextN block of the GGUF, a sparse layer with the trunk's gated MLA,
+// pooled indexer, latent MoE and sandwich norms, but no hyper-connections and no Engram (the reference's mtp_forward):
+//   enorm(token) + hnorm(previous trunk state) -> eh_proj -> attn_norm -> attention -> post_attention_norm ->
+//   residual -> ffn_norm -> latent MoE -> post_ffw_norm -> residual -> shared_head_norm -> the trunk's output head
+// The block reads the trunk's state after output_norm (the trunk graph's t_h_nextn) and chains its own state after
+// shared_head_norm into the next draft step (this graph's t_h_nextn), as hy_v3 and deepseek4 do.
+llama_model_hy_v4_flash::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params) :
+    graph(params) {
+    GGML_ASSERT(hparams.n_layer_nextn > 0 && "hy_v4_flash MTP requires n_layer_nextn > 0");
+    GGML_ASSERT(hparams.n_layer_nextn == 1 && "hy_v4_flash MTP currently only supports a single MTP block");
+    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+            cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
+            "nextn_layer_offset out of range [0, n_layer_nextn)");
+    GGML_ASSERT(ubatch.token && "hy_v4_flash MTP requires token input");
+
+    const int il = hparams.n_layer() + cparams.nextn_layer_offset;
+    const auto & layer = model.layers[il];
+
+    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+
+    // the block is one of the trunk's sparse layers: its indexer selects the cells, there is no window to fall back on
+    GGML_ASSERT(!hparams.is_swa(il) && layer.indexer_attn_k && "hy_v4_flash MTP block must be a sparse layer with its indexer");
+
+    auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd);
+
+    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->tokens);
+
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+    ggml_set_input(inp->embd);
+
+    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_set_input(inp->h);
+    ggml_set_name(inp->h, "mtp_h_input");
+
+    ggml_tensor * tok_embd = ggml_get_rows(ctx0, layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd, inp->tokens);
+    cb(tok_embd, "mtp_tok_embd", il);
+
+    ggml_tensor * h_state = inp->h;
+
+    res->add_input(std::move(inp));
+
+    ggml_tensor * inp_pos = build_inp_pos();
+    if (hparams.use_mrope()) {
+        inp_pos = hy_v4_flash_pos(ctx0, inp_pos, n_tokens);
+    }
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    // the block's own caches: the draft context's memory holds this layer alone
+    llm_graph_input_attn_k_dsa_iswa * inp_attn = build_attn_inp_k_dsa_iswa();
+    llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
+
+    ggml_tensor * h_norm = build_norm(h_state, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    cb(h_norm, "mtp_hnorm", il);
+
+    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+    cb(e_norm, "mtp_enorm", il);
+
+    ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, 0);
+    cb(concat, "mtp_concat", il);
+
+    ggml_tensor * inpL = build_lora_mm(layer.nextn.eh_proj, concat);
+    cb(inpL, "mtp_eh_proj", il);
+
+    ggml_tensor * cur = build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "attn_norm", il);
+
+    cur = build_attention(model, inp_attn, inp_pool, cur, inp_pos, il);
+
+    inpL = ggml_add(ctx0, inpL, cur);
+    cb(inpL, "attn_out", il);
+
+    cur = build_norm(inpL, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "ffn_norm", il);
+
+    cur = build_latent_moe(model, cur, il);
+    cur = build_norm(cur, layer.ffn_post_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "ffn_post_norm", il);
+
+    inpL = ggml_add(ctx0, inpL, cur);
+    cb(inpL, "ffn_out", il);
+
+    ggml_tensor * head_norm_w = layer.nextn.shared_head_norm ? layer.nextn.shared_head_norm : model.output_norm;
+    GGML_ASSERT(head_norm_w && "hy_v4_flash MTP missing shared_head_norm");
+
+    // the next draft step reads this state through hnorm: the reference chains the block's normed output
+    cur = build_norm(inpL, head_norm_w, nullptr, LLM_NORM_RMS, -1);
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+    GGML_ASSERT(head_w && "hy_v4_flash MTP missing the output head");
+    cur = build_lora_mm(head_w, cur);
+    cb(cur, "result_output", -1);
+
+    res->t_logits = cur;
+    ggml_build_forward_expand(gf, cur);
+}

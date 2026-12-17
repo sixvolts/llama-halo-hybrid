@@ -5285,6 +5285,106 @@ static std::string ggml_cuda_optimer_key(const ggml_tensor * node, int n_fused) 
     return k;
 }
 
+// GGML_CUDA_TIME_SPLITS=<n>: an event pair around every graph compute (both prefill lanes share the
+// backend's stream, so the window holds the device's true stream order) and a report per device every n computes:
+// busy ms inside computes, gap ms between consecutive ones (copies, other streams, or idle) and the largest gaps with
+// the names of the graphs on both sides. A negative n also lists every compute in stream order. Event-based like the
+// optimer (no per-op sync): stream time, not host time. Single-threaded callers only, like the optimer.
+struct ggml_cuda_splitimer {
+    struct entry {   // node names copied: the graph arena is reused before the report
+        cudaEvent_t start = nullptr, end = nullptr;
+        char first[GGML_MAX_NAME], last[GGML_MAX_NAME];
+        int n_nodes = 0;
+        bool timed = false;
+    };
+    std::vector<entry> window;
+    uint64_t n_computes = 0;
+
+    static int every() { return (int) ggml_env_int("GGML_CUDA_TIME_SPLITS", 0); }
+
+    void begin(cudaStream_t st, const bool timed) {
+        if (every() == 0) { return; }
+        window.push_back({});
+        if (timed) {
+            CUDA_CHECK(ggml_cuda_optimer_create(&window.back().start));
+            CUDA_CHECK(cudaEventRecord(window.back().start, st));
+        }
+    }
+
+    void end(cudaStream_t st, const ggml_cgraph * cg, const bool timed) {
+        const int ev = every();
+        if (ev == 0) { return; }
+        entry & e = window.back();
+        e.n_nodes = cg->n_nodes;
+        e.timed = timed;
+        snprintf(e.first, sizeof(e.first), "%s", cg->n_nodes > 0 ? cg->nodes[0]->name : "-");
+        snprintf(e.last,  sizeof(e.last),  "%s", cg->n_nodes > 0 ? cg->nodes[cg->n_nodes - 1]->name : "-");
+        if (timed) {
+            CUDA_CHECK(ggml_cuda_optimer_create(&e.end));
+            CUDA_CHECK(cudaEventRecord(e.end, st));
+        }
+        if (++n_computes % (uint64_t) std::abs(ev) != 0) {
+            return;
+        }
+        const int d = ggml_cuda_get_device();
+        size_t first = window.size(), last = 0;
+        for (size_t i = 0; i < window.size(); ++i) {
+            if (window[i].timed) {
+                first = std::min(first, i);
+                last = i;
+            }
+        }
+        std::vector<float> per(window.size(), 0.0f);
+        std::vector<std::pair<float, size_t>> gaps;   // (ms, index of the compute after the gap)
+        double busy = 0, gap = 0;
+        auto prev_timed = [&](size_t i) { while (!window[--i].timed) {} return i; };
+        if (last > first) {
+            CUDA_CHECK(cudaEventSynchronize(window[last].end));
+        }
+        for (size_t i = first; i <= last; ++i) {
+            if (!window[i].timed) { continue; }
+            CUDA_CHECK(ggml_cuda_optimer_elapsed(&per[i], window[i].start, window[i].end));
+            busy += per[i];
+            if (i > first) {
+                const size_t p = prev_timed(i);
+                float g = 0;
+                CUDA_CHECK(ggml_cuda_optimer_elapsed(&g, window[p].end, window[i].start));
+                gap += g;
+                gaps.push_back({g, i});
+            }
+        }
+        float span = 0;
+        if (last > first) {
+            CUDA_CHECK(ggml_cuda_optimer_elapsed(&span, window[first].start, window[last].end));
+        }
+        if (ev < 0) {   // every compute in stream order: duration, gap before it, first .. last node
+            for (size_t i = first; i <= last; ++i) {
+                if (!window[i].timed) { continue; }
+                float g = 0;
+                if (i > first) { CUDA_CHECK(ggml_cuda_optimer_elapsed(&g, window[prev_timed(i)].end, window[i].start)); }
+                fprintf(stderr, "SPLITS dev %d  #%3zu %8.3f ms after %8.3f ms gap: %4d nodes (%s .. %s)\n", d, i, per[i], g,
+                    window[i].n_nodes, window[i].first, window[i].last);
+            }
+        }
+        for (const entry & x : window) {
+            if (x.start) { CUDA_CHECK(cudaEventDestroy(x.start)); }
+            if (x.end)   { CUDA_CHECK(cudaEventDestroy(x.end)); }
+        }
+        std::sort(gaps.rbegin(), gaps.rend());
+        fprintf(stderr, "\n=== SPLITS dev %d: %zu computes, busy %.1f ms, gap %.1f ms, span %.1f ms (window ends at compute %llu, %d nodes last)\n",
+            d, window.size(), busy, gap, span, (unsigned long long) n_computes, cg->n_nodes);
+        for (size_t i = 0; i < gaps.size() && i < 12; ++i) {
+            const size_t p = prev_timed(gaps[i].second);
+            fprintf(stderr, "SPLITS dev %d gap %7.3f ms after %4d nodes (%s .. %s, %6.3f ms) before %4d nodes (%s .. %s)\n", d, gaps[i].first,
+                window[p].n_nodes, window[p].first, window[p].last, per[p],
+                window[gaps[i].second].n_nodes, window[gaps[i].second].first, window[gaps[i].second].last);
+        }
+        fflush(stderr);
+        window.clear();
+    }
+};
+static ggml_cuda_splitimer & ggml_cuda_splitimer_for(int device) { static ggml_cuda_splitimer t[GGML_CUDA_MAX_DEVICES]; return t[device]; }
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -5656,8 +5756,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    // GGML_CUDA_TIME_SPLITS: a capture compute runs no kernels and records no usable events, it is counted, not timed
+    const bool split_timed = ggml_cuda_splitimer::every() != 0 && !(use_cuda_graph && cuda_graph_update_required);
+    ggml_cuda_splitimer & splitim = ggml_cuda_splitimer_for(cuda_ctx->device);
+    splitim.begin(cuda_ctx->stream(), split_timed);
+
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
     cuda_ctx->eval_graph = nullptr;   // the bf16 side copy (ggml_cuda_bf16_side) checks writes within one graph only
+
+    splitim.end(cuda_ctx->stream(), cgraph, split_timed);
 
     return GGML_STATUS_SUCCESS;
 }

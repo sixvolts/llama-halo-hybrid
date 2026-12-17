@@ -220,8 +220,11 @@ static mmq_args ggml_cuda_mmq_moe_prepare(
     int64_t ncols_opt = ggml_cuda_mmq_moe_ncols_hint(ne12, n_expert_used, ne02);
     if (ncols_opt <= 0) {
         ncols_opt = ne12;
+    } else if (GGML_CUDA_CC_IS_RDNA3_5(cc) && src0->type == GGML_TYPE_IQ4_XS && ncols_opt >= 16) {
+        // Narrow IQ4_XS tiles are slower on gfx1151. Ask for J >= 48 from
+        // 512 tokens and J >= 64 from 1024. Smaller batches keep J <= 32.
+        ncols_opt = std::max<int64_t>(ncols_opt, ncols_opt >= 32 ? 64 : 33);
     }
-    GGML_UNUSED(cc);
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     return {

@@ -2655,8 +2655,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             {
                 GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
-                if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
-                    // MTP draft context: plain attention KV cache holding only the nextn layer
+                const bool ctx_mtp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0;
+
+                if (ctx_mtp && arch == LLM_ARCH_DOTS3NOTE) {
+                    // dots3note's draft block attends through the sliding window: plain attention KV cache holding only the nextn layer
                     llama_kv_cache::layer_filter_cb filter =
                         [&](uint32_t il) { return il >= hparams.n_layer(); };
 
@@ -2677,30 +2679,40 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter,
                             nullptr,
                             nullptr);
+                    break;
+                }
+
+                // hy_v4_flash's draft block is a sparse layer with its own indexer, so its context gets the same
+                // DSA iSWA cache as the trunk holding the nextn layer alone (the SWA child then has no layer).
+                // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache
+                llama_kv_cache::layer_filter_cb filter_mla = nullptr;
+                llama_kv_cache::layer_filter_cb filter_lid = nullptr;
+                if (ctx_mtp) {
+                    // the draft block always owns an indexer
+                    filter_mla = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    filter_lid = filter_mla;
                 } else {
-                    // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache
-                    llama_kv_cache::layer_filter_cb filter_mla = nullptr;
                     if (hparams.n_layer_nextn > 0) {
                         filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
                     }
-                    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
-
-                    res = new llama_kv_cache_dsa_iswa(
-                            *this,
-                            params.type_k,
-                            params.type_v,
-                            !cparams.flash_attn,
-                            cparams.offload_kqv,
-                            params.swa_full,
-                            cparams.kv_unified,
-                            cparams.n_ctx_seq,
-                            cparams.n_seq_max,
-                            cparams.n_ubatch,
-                            1,
-                            filter_mla,
-                            filter_lid,
-                            nullptr);
+                    filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
                 }
+
+                res = new llama_kv_cache_dsa_iswa(
+                        *this,
+                        params.type_k,
+                        params.type_v,
+                        !cparams.flash_attn,
+                        cparams.offload_kqv,
+                        params.swa_full,
+                        cparams.kv_unified,
+                        cparams.n_ctx_seq,
+                        cparams.n_seq_max,
+                        cparams.n_ubatch,
+                        1,
+                        filter_mla,
+                        filter_lid,
+                        nullptr);
             } break;
         case LLM_ARCH_DEEPSEEK4:
             {

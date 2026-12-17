@@ -2147,8 +2147,14 @@ struct llama_model_hy_v4 : public llama_model_base {
 // hy_v4 iHC, gated MLA and sinks, with sparse and sliding-window layers, sandwich norms and latent routed experts
 struct llama_model_hy_v4_flash : public llama_model_base {
     llama_model_hy_v4_flash(const struct llama_model_params & params) : llama_model_base(params) {}
+    ~llama_model_hy_v4_flash() override;
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+
+    void prefetch_inputs(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, bool pending) const override;
+    void prefetch_hint(const llama_ubatch & ubatch, uint32_t n_lead, const llama_memory_i * mem) const override;
+    void engram_prefetch_start(const llama_ubatch & ubatch, const std::vector<llama_token> & prev) const;
 
     // -1 when the layer has no Engram module, else its index among the Engram layers
     int engram_index(int il) const;
@@ -2161,6 +2167,9 @@ struct llama_model_hy_v4_flash : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llama_model & model, const llm_graph_params & params);
+
+        // builds nothing: lets graph_mtp reuse the block helpers below without the trunk
+        graph(const llm_graph_params & params) : llm_graph_context(params) {}
 
         struct hc_pre {
             ggml_tensor * cur;
@@ -2226,6 +2235,11 @@ struct llama_model_hy_v4_flash : public llama_model_base {
                 ggml_tensor * rows,
                 ggml_tensor * valid,
                 int il) const;
+    };
+
+    // NextN draft head: the block after the trunk on the draft context's caches, no hyper-connections or Engram
+    struct graph_mtp : public graph {
+        graph_mtp(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

@@ -54,3 +54,37 @@ The short greedy gates are:
 
 - no-think: `9688ba26`
 - predict-table: `c2e25f52`
+
+## Decode and MTP
+
+### MTP draft head
+
+Maya ships the draft block as a separate BF16 GGUF with no vocabulary. Export
+a draft-only file that borrows the target embeddings and output tensors:
+
+```sh
+export BLOCK=/path/to/Hy4-Flash-mtp-BF16.gguf
+export DRAFT=/path/to/Hy4-Flash-mtp-draft-q8_0.gguf
+
+python3 scripts/halo-hybrid/export_mtp.py "$MAYA" "$DRAFT" \
+  --block-from "$BLOCK" --quantize q8_0
+```
+
+Pass the result with `-md`. Without `--spec-type draft-mtp` the draft tensors
+stay skipped and the text-only load is unchanged.
+
+On the 1007-token no-think request, MTP n-max 6 raises decode from
+`26.9` to `61.3` tok/s at acceptance `0.964`, with a byte-identical answer.
+Prompt eval drops from `860` to `842` tok/s because of draft ingest.
+
+Practical details:
+
+- The Hy4 chat template defaults to `reasoning_effort: high`. For greedy gates,
+  send `"chat_template_kwargs": {"reasoning_effort": "no_think"}`.
+- n-max 6 is the sweet spot. Longer windows lose more drafts than they add.
+- Q3_K heads are smaller but reduce acceptance on predictable text. Q4_K is
+  the default.
+- `--spec-draft-vocab 32768` scores only the common and special token ranges.
+  It helps table-like text by about 3% and is inert on Chinese. It changes
+  proposals, so near ties can move; it is opt-in.
+

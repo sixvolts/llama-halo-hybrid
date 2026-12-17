@@ -641,7 +641,11 @@ bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params)
 
 void llm_graph_input_attn_k_dsa_iswa::set_input(const llama_ubatch * ubatch) {
     inp_dsa->set_input(ubatch);
-    inp_swa->set_input(ubatch);
+
+    // a graph with no sliding-window layer (hy_v4_flash's draft head) leaves the SWA input unallocated
+    if (inp_swa->self_k_idxs->buffer) {
+        inp_swa->set_input(ubatch);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params) {

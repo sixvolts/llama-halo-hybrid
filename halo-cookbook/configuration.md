@@ -195,7 +195,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_MLA_V_PERMUTE=1` | the MLA attention tail's GEMV writing the permuted layout directly |
 | `LLAMA_PLE_GET_ROWS=1` | the host-side gather of Qwen3.8's per-layer embeddings (back to a get_rows split) |
 | `LLAMA_PLE_PREFETCH=0` | starting that gather early for the next ubatch |
-| `LLAMA_PLE_WILLNEED=0` | asking the kernel to read the mmapped table's pages ahead |
+| `LLAMA_PLE_ROW_CACHE=0` | caching decoded PLE/Engram rows across modules and ubatches (page-in is done by the dequant threads) |
 
 ### Speculative decoding and the server
 
@@ -217,6 +217,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_KERNEL_COPY_MAX` | 262144 | largest copy (bytes) the batched peer-copy kernel takes |
 | `GGML_CUDA_FA_MMA256_MIN` | 64 | columns from which D=256 attention takes the MMA kernel (-1 = never) |
 | `GGML_CUDA_FA_MMA512_MIN` | 8 | the same for D=512 |
+| `GGML_CUDA_FA_MLA64_MIN` | 16 | queries from which the 576/512 attention takes the one-block-per-token MLA64 kernel on RDNA4 (below it the MMA kernel is up to 2.8x faster) |
 | `GGML_CUDA_FA_SPARSE_MIN_RATIO` | 3 (RDNA4), 5 (other) | cache / selection ratio from which the D=512 sparse walk is used at prefill |
 | `GGML_CUDA_FA_SPARSE_D256_MIN_RATIO` | 4 | the same for D=256 |
 | `GGML_CUDA_FA_SPARSE_HEADS` | 32 | heads of one query per sparse tile (16 = the older tiles) |
@@ -233,6 +234,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_MMID_MMVQ_MAX_RDNA3` | 0 (built-in table) | cap the expert GEMV path at N tokens for the k-quants on RDNA3 (lowering only) |
 | `GGML_CUDA_MMID_MMVQ_MAX_RDNA4` | 0 (built-in table) | the same on RDNA4 |
 | `GGML_CUDA_MMQ_GATEUP_MIN_J` | 24 (RDNA3.5), 8 | smallest column tile of the fused gate+up MMQ kernel |
+| `GGML_CUDA_MMQ_J` | 0 (auto) | force the MMQ output column tile to this width (8..128), overriding the MoE hint (which asks for J = 48 from 512 tokens and J = 64 from 1024 tokens for IQ4_XS on RDNA3.5) |
 | `GGML_CUDA_MMQ_MOE_J_FACTOR` | 1.0 (float) | size the MoE column tile for this many times the expected tokens per expert (0 = the whole ubatch) |
 | `GGML_CUDA_MOE_TAIL_ROWS` | 0 (built-in) | rows per wave of the MoE tail kernel: 1, 2, 4 or 8 |
 | `GGML_CUDA_Q8_WMMA_PREPASS_MIN` | 8388608 | M x K above which the q8_0 WMMA GEMM converts the activations to f16 first |
@@ -260,6 +262,7 @@ Measured, kept for comparison, off by default. They may be removed.
 | `LLAMA_MTP_EH_PROJ_2D=1` | the 2D eh projection for every draft batch |
 | `LLAMA_QSA_ALWAYS_SCORE=1` | compute the QSA block scores even when the window fits the top-k |
 | `LLAMA_PREFILL_LANES_RPC=1` | with a remote device, the older pair schedule instead of the rolling pipeline |
+| `GGML_CUDA_FA_MLA64=1` | the Hy4 Flash 576/512 prefill attention as one rocWMMA block per token on RDNA4 (+37% pp8192, KL 3e-5; one near-tie greedy token flips); a 16-key tile whose mask entries are all -inf is skipped, which cuts the sliding-window layers' walk from the window plus ubatch to the window (+7% pp8192 on top) |
 
 ## Diagnostics
 

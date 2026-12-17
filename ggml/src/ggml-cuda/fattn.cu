@@ -6,6 +6,359 @@
 #include "fattn.cuh"
 #include "fattn-wmma-gqa.cuh"
 
+#if defined(GGML_USE_HIP)
+#include <rocwmma/rocwmma.hpp>
+#endif
+
+#if defined(GGML_USE_HIP)
+namespace {
+
+// Hy4 Flash MLA prefill: one token's 32 or 64 query heads attend to its own
+// keys, with matmul fragments staged through rocWMMA. The gfx12 native wmma
+// fragment layout differs from gfx11's; load_matrix_sync/mma_sync avoid
+// hand-building it. Numerics follow the MMA kernel: Q rounded to f16, scale
+// applied to f16 x f16 -> f32 scores, f32 online softmax with the same FTZ
+// threshold, P rounded to f16 and f16 x f16 -> f32 PV.
+constexpr int kMlaDk = 576;
+constexpr int kMlaDv = 512;
+constexpr int kMlaKeys = 16;
+constexpr int kMlaProbPitch = 16;
+constexpr int kMlaKSteps = 9;   // 144 score dimensions / 16
+constexpr int kMlaVSteps = 8;   // 128 output dimensions / 16
+
+using mla_q_frag = rocwmma::fragment<rocwmma::matrix_a, 16, 16, 16, half, rocwmma::row_major>;
+using mla_v_frag = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, half, rocwmma::row_major>;
+// QK needs K transposed (dims x keys): the staged key tile is column-major in that orientation.
+using mla_k_frag = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, half, rocwmma::col_major>;
+using mla_c_frag = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, float, rocwmma::row_major>;
+
+static __device__ __forceinline__ float mla_exp(float diff) {
+    return diff >= SOFTMAX_FTZ_THRESHOLD ? __expf(diff) : 0.0f;
+}
+
+// Q is [token, head, 576] F32; stage it as [token, head, 576] F16.
+static __global__ void mla_q_to_f16(const float * __restrict__ Q, half * __restrict__ Q16,
+        const float scale, const int heads, const int64_t nbq1, const int64_t nbq2,
+        const int64_t nbo1, const int64_t nbo2) {
+    const int row = blockIdx.x;
+    const int t = row / heads;
+    const int h = row % heads;
+    const float2 * src = reinterpret_cast<const float2 *>(reinterpret_cast<const char *>(Q) + t*nbq1 + h*nbq2);
+    half2 * dst = reinterpret_cast<half2 *>(Q16 + t*nbo1 + h*nbo2);
+    for (int i = threadIdx.x; i < kMlaDk/2; i += blockDim.x) {
+        const float2 v = src[i];
+        dst[i] = make_half2(v.x, v.y);
+    }
+}
+
+// grid (n_q), block (heads*8): 4 waves per 16-head group, each wave owning
+// 144 score dimensions and 128 output dimensions of its 16 heads.
+template <int HEADS>
+static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
+        const half * __restrict__ Q16, const half * __restrict__ K, const half * __restrict__ mask,
+        const int32_t * __restrict__ lists, const float * __restrict__ sinks, float * __restrict__ dst,
+        const float scale, const int n_kv, const int list_stride, const bool sparse,
+        const int64_t nbk1, const int64_t nb31, const int64_t nbd1, const int64_t nbd2) {
+    constexpr int kThreads = HEADS*8;
+    __shared__ __align__(16) half kt[kMlaKeys*kMlaDk];
+    __shared__ __align__(16) half probs[HEADS][kMlaProbPitch];
+    __shared__ float part[4][HEADS][kMlaKeys];
+    __shared__ int32_t rows[kMlaKeys];
+    __shared__ half mval[kMlaKeys];   // the mask entry of each key of the tile
+    __shared__ float m_s[HEADS], l_s[HEADS], alpha_s[HEADS];
+
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+    const int wave = tid / 32;
+    const int row = lane % 16;
+    const int half_id = lane / 16;
+    const int qg = (wave / 4) * 16;
+    const int sub = wave % 4;
+    const int t = blockIdx.x;
+
+    const int32_t * list = lists != nullptr ? lists + int64_t(t)*list_stride : nullptr;
+    const int count = sparse ? std::min(list[0], n_kv) : n_kv;
+    const half * mask_row = mask + int64_t(t)*nb31;
+
+    mla_q_frag qa[kMlaKSteps];
+#pragma unroll
+    for (int s = 0; s < kMlaKSteps; ++s) {
+        rocwmma::load_matrix_sync(qa[s], Q16 + (int64_t(t)*HEADS + qg)*kMlaDk
+                                  + sub*(kMlaDk/4) + s*16, kMlaDk);
+    }
+    if (tid < HEADS) {
+        m_s[tid] = sinks ? sinks[tid] : -FLT_MAX/2.0f;
+        l_s[tid] = sinks ? 1.0f : 0.0f;
+        alpha_s[tid] = 1.0f;
+    }
+    mla_c_frag acc[kMlaVSteps];
+#pragma unroll
+    for (int c = 0; c < kMlaVSteps; ++c) {
+        rocwmma::fill_fragment(acc[c], 0.0f);
+    }
+
+    for (int j0 = 0; j0 < count; j0 += kMlaKeys) {
+        if (tid < kMlaKeys) {
+            int32_t k = -1;
+            if (sparse) {
+                if (j0 + tid < count) {
+                    k = list[1 + j0 + tid];
+                }
+            } else if (j0 + tid < n_kv) {
+                k = j0 + tid;
+            }
+            rows[tid] = k;
+            mval[tid] = k >= 0 ? mask_row[k] : __float2half(-INFINITY);
+        }
+        __syncthreads();
+
+        // The sliding-window layers walk a cache three times their window. A tile whose mask entries are all -inf
+        // has probabilities of exactly zero and rescales nothing, so it is not staged. The barrier keeps the next
+        // tile's mval writes behind every thread's reads.
+        bool live = false;
+#pragma unroll
+        for (int i = 0; i < kMlaKeys; ++i) {
+            live = live || isfinite(__half2float(mval[i]));
+        }
+        if (!live) {
+            __syncthreads();
+            continue;
+        }
+
+        // Stage 16 keys x 576 halves, one aligned 16-byte group per load.
+        constexpr int kVecLoads = kMlaKeys * (kMlaDk/8);
+#pragma unroll
+        for (int i = tid; i < kVecLoads; i += kThreads) {
+            const int r = i / (kMlaDk/8);
+            const int c = (i % (kMlaDk/8)) * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (rows[r] >= 0) {
+                v = *reinterpret_cast<const uint4 *>(K + int64_t(rows[r])*nbk1 + c);
+            }
+            *reinterpret_cast<uint4 *>(&kt[r*kMlaDk + c]) = v;
+        }
+        __syncthreads();
+
+        // Q times this wave's 144-dimensional slice of the staged keys.
+        mla_c_frag sc;
+        rocwmma::fill_fragment(sc, 0.0f);
+        mla_k_frag kb;
+#pragma unroll
+        for (int s = 0; s < kMlaKSteps; ++s) {
+            rocwmma::load_matrix_sync(kb, (const half *) kt + sub*(kMlaDk/4) + s*16, kMlaDk);
+            rocwmma::mma_sync(sc, qa[s], kb, sc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            part[sub][qg + i + 8*half_id][row] = sc[i];
+        }
+        __syncthreads();
+
+        // 8 lanes per head, 2 keys each.
+        if (tid < HEADS*8) {
+            const int h = tid / 8;
+            const int kl = tid % 8;
+            float x[2];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int kidx = kl*2 + kk;
+                float v = -FLT_MAX/2.0f;
+                if (rows[kidx] >= 0) {
+                    const int mcol = sparse ? rows[kidx] : j0 + kidx;
+                    const float bias = __half2float(mask_row[mcol]);
+                    if (isfinite(bias)) {
+                        v = (part[0][h][kidx] + part[1][h][kidx] +
+                            part[2][h][kidx] + part[3][h][kidx])*scale + bias;
+                    }
+                }
+                x[kk] = v;
+            }
+            float mx = m_s[h];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                mx = fmaxf(mx, x[kk]);
+            }
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, off));
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const float e = mla_exp(x[kk] - mx);
+                sum += e;
+                ((half *) probs)[h*kMlaProbPitch + kl*2 + kk] = (__half)e;
+            }
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                sum += __shfl_xor(sum, off);
+            }
+            if (kl == 0) {
+                const float alpha = mla_exp(m_s[h] - mx);
+                l_s[h] = l_s[h]*alpha + sum;
+                m_s[h] = mx;
+                alpha_s[h] = alpha;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int c = 0; c < kMlaVSteps; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[c][i] *= alpha_s[qg + i + 8*half_id];
+            }
+        }
+        mla_q_frag pa;
+        rocwmma::load_matrix_sync(pa, (const half *) probs + qg*kMlaProbPitch, kMlaProbPitch);
+        mla_v_frag vb;
+#pragma unroll
+        for (int c = 0; c < kMlaVSteps; ++c) {
+            rocwmma::load_matrix_sync(vb, (const half *) kt + sub*(kMlaDv/4) + c*16, kMlaDk);
+            rocwmma::mma_sync(acc[c], pa, vb, acc[c]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int c = 0; c < kMlaVSteps; ++c) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int head = qg + i + 8*half_id;
+            const float inv = l_s[head] > 0.0f ? 1.0f/l_s[head] : 0.0f;
+            dst[int64_t(t)*nbd2 + int64_t(head)*nbd1 + sub*(kMlaDv/4) + c*16 + row] = acc[c][i]*inv;
+        }
+    }
+}
+
+} // namespace
+
+static bool fa_mla64_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    static const bool enabled = ggml_env_flag("GGML_CUDA_FA_MLA64", false);
+    static const bool debug_mla = ggml_env_flag("GGML_CUDA_FA_MLA64_DEBUG", false);
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    auto reject = [&](const char * why) -> bool {
+        if (debug_mla) { GGML_LOG_WARN("mla64 reject: %s\n", why); }
+        return false;
+    };
+    if (!enabled) {
+        return reject("disabled");
+    }
+    if (!GGML_CUDA_CC_IS_RDNA4(cc)) {
+        return reject("not rdna4");
+    }
+    // one block per query walks the whole cache serially (a ~265 us floor on the R9700), so the MMA kernel
+    // wins below ~16 queries: 94 vs 265 us at one query, even at 16, 1.9x for the MLA64 kernel at 64
+    static const int min_q = (int) ggml_env_int("GGML_CUDA_FA_MLA64_MIN", 16);
+    if (dst->src[0]->ne[1] < min_q) {
+        return reject("few queries");
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) { return reject("bias/softcap"); }
+    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
+            dst->type != GGML_TYPE_F32 || mask == nullptr || mask->type != GGML_TYPE_F16 ||
+            Q->ne[0] != kMlaDk || K->ne[0] != kMlaDk || V->ne[0] != kMlaDv ||
+            (Q->ne[2] != 32 && Q->ne[2] != 64) || K->ne[2] != 1 || V->ne[2] != 1 ||
+            Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || K->ne[1] == 0 ||
+            (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2]))) {
+        if (debug_mla) {
+            GGML_LOG_WARN("mla64 shape: Q %dx%dx%dx%d type %d nb %lld/%lld, K %dx%dx%dx%d type %d nb %lld, V %dx%d nb %lld ptr %p/%p, M %dx%dx%dx%d, dst %dx%dx%d sinks %d\n",
+                (int) Q->ne[0], (int) Q->ne[1], (int) Q->ne[2], (int) Q->ne[3], (int) Q->type,
+                (long long) Q->nb[1], (long long) Q->nb[2],
+                (int) K->ne[0], (int) K->ne[1], (int) K->ne[2], (int) K->ne[3], (int) K->type,
+                (long long) K->nb[1], (int) V->ne[0], (int) V->ne[1], (long long) V->nb[1],
+                V->data, K->data, (int) mask->ne[0], (int) mask->ne[1], (int) mask->ne[2], (int) mask->ne[3],
+                (int) dst->ne[0], (int) dst->ne[1], (int) dst->ne[2], sinks ? (int) sinks->ne[0] : -1);
+        }
+        return reject("shape/type");
+    }
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max < 0) {
+        return reject("n_kv_max");
+    }
+    // V must share K's rows: PV reads the first 512 halves of the staged key row.
+    const bool v_is_k = V->data == K->data && (V->view_src == nullptr || V->view_src == K->view_src || V->view_src == K);
+    if (!v_is_k || V->nb[1] != K->nb[1]) { return reject("V not K view"); }
+    // Q is either a contiguous [576, tokens, heads] tensor (head-major) or the model's permuted view of
+    // [576, heads, tokens] (token-major); the staging kernel takes both strides
+    const bool q_layout_ok = Q->nb[0] == sizeof(float) &&
+        ((Q->nb[2] == kMlaDk*sizeof(float) && Q->nb[1] == (int64_t) Q->ne[2]*Q->nb[2]) ||
+         (Q->nb[1] == kMlaDk*sizeof(float) && Q->nb[2] == (int64_t) Q->ne[1]*Q->nb[1]));
+    const bool final_ok = q_layout_ok && K->nb[0] == sizeof(half) && V->nb[0] == sizeof(half) &&
+        K->nb[1] == kMlaDk*sizeof(half) && mask->nb[0] == sizeof(half) &&
+        dst->nb[0] == sizeof(float) && dst->nb[1] == kMlaDv*sizeof(float) &&
+        dst->ne[0] == kMlaDv && dst->ne[1] == Q->ne[2] && dst->ne[2] == Q->ne[1] &&
+        (uintptr_t) Q->data % 16 == 0 && (uintptr_t) K->data % 16 == 0 &&
+        (uintptr_t) mask->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0;
+    if (!final_ok && debug_mla) {
+        GGML_LOG_WARN("mla64 final: Qne %dx%d Qnb %lld/%lld Knb %lld dstnb %lld/%lld dstne %dx%dx%d align %d/%d/%d/%d\n",
+            (int) Q->ne[1], (int) Q->ne[2], (long long) Q->nb[1], (long long) Q->nb[2], (long long) K->nb[1],
+            (long long) dst->nb[1], (long long) dst->nb[2], (int) dst->ne[0], (int) dst->ne[1], (int) dst->ne[2],
+            (int) ((uintptr_t) Q->data % 16), (int) ((uintptr_t) K->data % 16),
+            (int) ((uintptr_t) mask->data % 16), (int) ((uintptr_t) dst->data % 16));
+    }
+    return final_ok;
+}
+
+static bool ggml_cuda_flash_attn_ext_mla64(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!fa_mla64_fits(ctx, dst)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const float scale = *(const float *) dst->op_params;
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const bool sparse = n_kv_max > 0;
+    const int n_q = (int) Q->ne[1];
+    const int heads = (int) Q->ne[2];
+    static const bool debug_mla = ggml_env_flag("GGML_CUDA_FA_MLA64_DEBUG", false);
+    if (debug_mla) { GGML_LOG_WARN("mla64 launch: heads=%d n_q=%d n_kv=%d sparse=%d scale=%f Qnb %lld/%lld\n", heads, n_q, (int) K->ne[1], (int) sparse, scale,
+        (long long) Q->nb[1], (long long) Q->nb[2]); }
+
+    ggml_cuda_pool_alloc<half> q16(ctx.pool(), size_t(n_q)*heads*kMlaDk);
+    const dim3 q_blocks(n_q*heads, 1, 1);
+    const auto q_launch = ggml_cuda_kernel_launch_params(q_blocks, dim3(128, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(mla_q_to_f16, q_launch, (const float *) Q->data, q16.ptr, scale, heads,
+        Q->nb[1], Q->nb[2], (int64_t) heads*kMlaDk, (int64_t) kMlaDk);
+
+    // a list never holds more entries than the cache has rows
+    const int list_cap = (int) std::min<int64_t>(n_kv_max, K->ne[1]);
+    ggml_cuda_pool_alloc<int32_t> lists(ctx.pool());
+    if (sparse) {
+        lists.alloc(size_t(n_q)*(list_cap + 1));
+        ggml_cuda_flash_attn_ext_compact_mask(mask, lists.ptr, list_cap, 1, ctx.stream());
+    }
+
+    const auto launch = ggml_cuda_kernel_launch_params(dim3(n_q, 1, 1), dim3(heads*8, 1, 1), 0, ctx.stream());
+    const int64_t nb31 = mask->nb[1]/sizeof(half);
+    if (heads == 64) {
+        ggml_cuda_kernel_launch(flash_attn_mla64<64>, launch, q16.ptr, (const half *) K->data,
+            (const half *) mask->data, lists.ptr, sinks ? (const float *) sinks->data : nullptr,
+            (float *) dst->data, scale, (int) K->ne[1], list_cap + 1, sparse,
+            K->nb[1]/sizeof(half), nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+    } else {
+        ggml_cuda_kernel_launch(flash_attn_mla64<32>, launch, q16.ptr, (const half *) K->data,
+            (const half *) mask->data, lists.ptr, sinks ? (const float *) sinks->data : nullptr,
+            (float *) dst->data, scale, (int) K->ne[1], list_cap + 1, sparse,
+            K->nb[1]/sizeof(half), nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif // defined(GGML_USE_HIP)
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
@@ -969,6 +1322,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_flash_attn_ext_mla64(ctx, dst)) {
+        return;
+    }
+#endif
     if (ggml_cuda_flash_attn_ext_wmma_gqa12(ctx, dst)) {
         return;
     }
