@@ -223,6 +223,21 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_full() {
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(this);
 }
 
+uint32_t llama_kv_cache_dsa_iswa::get_reserve_cap(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_dsa_iswa_context *>(like);
+    return kv_dsa->get_reserve_cap(c ? c->get_dsa() : nullptr);
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_n_kv(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_dsa_iswa_context *>(like);
+    return kv_dsa->get_n_kv(c ? c->get_dsa() : nullptr);
+}
+
+llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_full_capped(uint32_t cap) {
+    // the sliding-window cache is bounded by its window, not by the stream prefix
+    return std::make_unique<llama_kv_cache_dsa_iswa_context>(this, kv_dsa->init_full_capped(cap), kv_swa->init_full());
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(this, lctx, optimize);
 }
@@ -275,6 +290,16 @@ llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
     ctx_dsa(kv->get_dsa()->init_full()),
     ctx_swa(kv->get_swa()->init_full()),
     status(llama_memory_status_combine(ctx_dsa->get_status(), ctx_swa->get_status())) {
+}
+
+llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
+        llama_kv_cache_dsa_iswa * kv,
+        llama_memory_context_ptr ctx_dsa,
+        llama_memory_context_ptr ctx_swa) :
+    ctx_dsa(std::move(ctx_dsa)),
+    ctx_swa(std::move(ctx_swa)),
+    status(llama_memory_status_combine(this->ctx_dsa->get_status(), this->ctx_swa->get_status())) {
+    GGML_UNUSED(kv);
 }
 
 llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(

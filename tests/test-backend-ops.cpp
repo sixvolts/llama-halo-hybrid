@@ -11323,6 +11323,7 @@ struct test_hy4_kv_union : public test_case {
 // GGML_OP_HY4_CELL_MASK, DFly2's tap mask over the picks' cells
 struct test_hy4_cell_mask : public test_case {
     const int64_t n_sel;
+    const int64_t n_out;   // result width; 0 is n_sel
     const int64_t n_top;
     const int64_t n_pool;
     const int64_t n_kv;
@@ -11335,7 +11336,8 @@ struct test_hy4_cell_mask : public test_case {
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HY4_CELL_MASK"; }
     std::string vars() override {
-        return VARS_TO_STR8(n_sel, n_top, n_pool, n_kv, n_tokens, kpool, n_planes, row0) + (tail ? "" : ",tail=0") +
+        return (n_out ? VARS_TO_STR1(n_out) + "," : "") +
+            VARS_TO_STR8(n_sel, n_top, n_pool, n_kv, n_tokens, kpool, n_planes, row0) + (tail ? "" : ",tail=0") +
             (score16 ? ",score=f16" : "");
     }
     double max_err() override { return 0.0; }
@@ -11355,8 +11357,9 @@ struct test_hy4_cell_mask : public test_case {
     }
 
     test_hy4_cell_mask(int64_t n_sel, int64_t n_top, int64_t n_pool, int64_t n_kv, int64_t n_tokens,
-            int64_t kpool, int64_t n_planes = 1, int64_t row0 = 0, bool tail = true, bool score16 = false)
-        : n_sel(n_sel), n_top(n_top), n_pool(n_pool), n_kv(n_kv), n_tokens(n_tokens),
+            int64_t kpool, int64_t n_planes = 1, int64_t row0 = 0, bool tail = true, bool score16 = false,
+            int64_t n_out = 0)
+        : n_sel(n_sel), n_out(n_out), n_top(n_top), n_pool(n_pool), n_kv(n_kv), n_tokens(n_tokens),
           kpool(kpool), n_planes(n_planes), row0(row0), tail(tail), score16(score16) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -11377,7 +11380,7 @@ struct test_hy4_cell_mask : public test_case {
         ggml_set_name(pos_q, "pos_q");
 
         ggml_tensor * out = ggml_hy4_cell_mask(ctx, cells, top_k, score, pool_pos, pos_q,
-                (int32_t) kpool, tail ? 1 : 0, (int32_t) row0);
+                (int32_t) kpool, tail ? 1 : 0, (int32_t) row0, (int32_t) n_out);
         ggml_set_name(out, "out");
         return out;
     }
@@ -13748,6 +13751,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the same ops with the f16 indexer score the Hy4 graph now produces
     test_cases.emplace_back(new test_hy4_cell_list(511, 512, 2048, 3, 4, 4, true, true));
     test_cases.emplace_back(new test_hy4_cell_mask(2048, 511, 2048, 2048, 7, 4, 1, 4, true, true));
+    // the DFly2 taps at a short context: 65 pools give 264 cells, the result is padded to the full pick width
+    test_cases.emplace_back(new test_hy4_cell_mask(264, 64, 65, 256, 3, 4, 1, 0, true, false, 2048));
+    test_cases.emplace_back(new test_hy4_cell_mask(264, 64, 65, 256, 8, 4, 4, 5, true, true, 2048));
     // KV streaming: the union the gather stages, incl. a cap that the union overflows
     test_cases.emplace_back(new test_hy4_kv_union(2048, 8, 2048, 512, 4096));
     test_cases.emplace_back(new test_hy4_kv_union(2048, 8, 2048, 512, 1024));

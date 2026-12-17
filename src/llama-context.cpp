@@ -791,6 +791,30 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+// the graph classes a reservation is kept for
+enum llm_plan_class {
+    LLM_PLAN_DECODE,      // a decode or verify step: at most n_decode_widest rows, every row an output
+    LLM_PLAN_PROMPT,      // a prompt ubatch: a full ubatch wide, its output rows selected
+    LLM_PLAN_PROMPT_TAIL, // the last few tokens of a prompt: decode-sized, its output rows selected
+};
+
+// a reserved (lane, class, widest rows, cache fill)
+static uint64_t plan_key(int lane, llm_plan_class cls, uint32_t rows, uint32_t cap) {
+    return ((uint64_t) cap << 40) | ((uint64_t) rows << 24) | ((uint64_t) cls << 8) | (uint64_t) lane;
+}
+
+static const char * plan_class_name(llm_plan_class cls) {
+    switch (cls) {
+        case LLM_PLAN_DECODE:      return "decode";
+        case LLM_PLAN_PROMPT_TAIL: return "prompt tail";
+        default:                   return "prompt";
+    }
+}
+
+bool llama_context::plan_reserve_enabled() const {
+    return !model.hparams.no_alloc && !cparams.pipeline_parallel && !cparams.training && cparams.cb_eval == nullptr;
+}
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -923,6 +947,8 @@ void llama_context::sched_reserve() {
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+
+    plans_reserved.clear();
 
     synchronize();
 
@@ -1073,6 +1099,23 @@ void llama_context::sched_reserve() {
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+    }
+
+    // every lane now holds the widest prompt graph of the whole cache; without a drafter the tg graph is the
+    // widest decode step
+    if (plan_reserve_enabled()) {
+        plans_reserved.push_back(plan_key(0, LLM_PLAN_PROMPT, 0, 0));
+        if (sched_lane) {
+            plans_reserved.push_back(plan_key(1, LLM_PLAN_PROMPT, 0, 0));
+        }
+        for (int x = 0; x < 2; ++x) {
+            if (sched_lane_x[x]) {
+                plans_reserved.push_back(plan_key(2 + x, LLM_PLAN_PROMPT, 0, 0));
+            }
+        }
+        if (!spec_decode_batching()) {
+            plans_reserved.push_back(plan_key(0, LLM_PLAN_DECODE, n_decode_widest(), 0));
         }
     }
 
@@ -1800,8 +1843,16 @@ void llama_context::set_embeddings(bool value) {
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
+    if (cparams.embeddings_nextn == value && cparams.embeddings_nextn_masked == masked) {
+        return;
+    }
+
     cparams.embeddings_nextn        = value;
     cparams.embeddings_nextn_masked = masked;
+
+    // the hidden states of every row move the crop to the output rows behind the head, so the prompt graphs no
+    // longer have the shape sched_reserve reserved (see plans_reserved)
+    plans_reserved.clear();
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -2028,6 +2079,99 @@ llm_graph_result_ptr & llama_context::lane_res(int lane) {
     }
 }
 
+// whether a drafter's verify batches are narrower than a batch: the decode class is then the verify batch of
+// n_outputs_max_per_seq rows (see n_decode_widest)
+bool llama_context::spec_decode_batching() const {
+    const uint32_t n_verify = cparams.n_outputs_max_per_seq;
+    // n_outputs_max_per_seq is n_batch when the caller does not batch sampled outputs (no speculative decoding)
+    return n_verify > 1 && n_verify < cparams.n_batch && cparams.n_ubatch >= n_verify;
+}
+
+uint32_t llama_context::n_decode_widest() const {
+    return spec_decode_batching() ? cparams.n_outputs_max_per_seq : cparams.n_seq_max;
+}
+
+// widest prompt graph, as sched_reserve reserves it, on a context shaped like the batch at hand. The prompt ubatches
+// of one context share their wiring whatever rows the batch marks as outputs: a drafter that reads every row's
+// hidden state only moves the crop to the output rows behind the head (crop_early in the graph builders).
+ggml_cgraph * llama_context::reserve_prompt_plan(const llama_memory_context_i * like, int lane) {
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    return graph_reserve(n_tokens, cparams.n_seq_max, std::min(n_tokens, cparams.n_outputs_max), like, false, nullptr, lane);
+}
+
+// widest decode step: `rows` rows of one sequence, every row an output (one sequence holding every row when the
+// batch is narrower than one token per sequence)
+ggml_cgraph * llama_context::reserve_decode_plan(const llama_memory_context_i * like, uint32_t rows) {
+    return graph_reserve(rows, std::min(cparams.n_seq_max, rows), rows, like);
+}
+
+// widest prompt tail: `rows` rows of one sequence with one output row
+ggml_cgraph * llama_context::reserve_tail_plan(const llama_memory_context_i * like, uint32_t rows) {
+    return graph_reserve(rows, 1, 1, like);
+}
+
+bool llama_context::ensure_lane_plan(int lane, const llama_ubatch & ubatch, const llama_memory_context_i * like,
+        const std::function<ggml_status()> & flush, ggml_status & ret) {
+    if (!plan_reserve_enabled() || memory == nullptr || like == nullptr) {
+        return true;
+    }
+
+    // a decode step is at most n_decode_widest rows with every row an output, a prompt tail as many rows with
+    // only the batch's output rows; this member carries the ubatch's output count (decode sets it before
+    // preparing the ubatch)
+    const bool small = ubatch.n_tokens <= n_decode_widest();
+    const llm_plan_class cls = !small ? LLM_PLAN_PROMPT
+        : (int64_t) n_outputs == (int64_t) ubatch.n_tokens ? LLM_PLAN_DECODE : LLM_PLAN_PROMPT_TAIL;
+
+    // the widest graph of the class: a full ubatch, else the widest decode step that has the shape of this one
+    const uint32_t n_dec = n_decode_widest();
+    const uint32_t rows = cls == LLM_PLAN_PROMPT ? std::min(cparams.n_ctx, cparams.n_ubatch)
+        : model.decode_shape_rows(cparams, cls == LLM_PLAN_DECODE ? ubatch.n_tokens : n_dec, n_dec);
+
+    // the cache fills the reservation covers: up to the memory's own boundary (a streamed cache's card prefix),
+    // and short of a fill at which the model's graph changes shape above the one at hand; the reservation is
+    // built at that fill, so it has the shape of the batches it covers
+    uint32_t cap = memory->get_reserve_cap(like);
+    if (const uint32_t bound = model.kv_shape_bound(cparams, rows, memory->get_n_kv(like)); bound > 0) {
+        cap = std::min<uint32_t>(cap > 0 ? cap : bound - 1, bound - 1);
+    }
+    const uint64_t key    = plan_key(lane, cls, rows, cap);
+
+    if (std::find(plans_reserved.begin(), plans_reserved.end(), key) != plans_reserved.end()) {
+        return true;
+    }
+
+    if (flush && flush() != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to finish the pending graphs before a reservation\n", __func__);
+        ret = GGML_STATUS_FAILED;
+        return false;
+    }
+
+    const auto mctx_res = memory->init_full_capped(cap);
+    if (!mctx_res) {
+        LLAMA_LOG_ERROR("%s: failed to initialize the memory context for a reservation\n", __func__);
+        ret = GGML_STATUS_FAILED;
+        return false;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+    ggml_cgraph * gf = cls == LLM_PLAN_DECODE      ? reserve_decode_plan(mctx_res.get(), rows)
+        : cls == LLM_PLAN_PROMPT_TAIL ? reserve_tail_plan(mctx_res.get(), rows)
+                                      : reserve_prompt_plan(mctx_res.get(), lane);
+    if (!gf) {
+        // not fatal: the ubatch is then allocated the old way, by re-reserving with its own shape
+        LLAMA_LOG_WARN("%s: failed to reserve the widest %s graph (%u rows, cache fill %u)\n", __func__,
+                plan_class_name(cls), rows, cap);
+        return true;
+    }
+    plans_reserved.push_back(key);
+
+    LLAMA_LOG_INFO("%s: reserved the widest %s graph (%u rows) for lane %d at cache fill %u in %.1f ms\n", __func__,
+            plan_class_name(cls), rows, lane, cap, (ggml_time_us() - t_start_us) / 1000.0);
+
+    return true;
+}
+
 llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, int lane) {
     GGML_ASSERT(lane_sched(lane) != nullptr);
 
@@ -2056,6 +2200,12 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
     const int64_t tp1 = prep_debug ? ggml_time_us() : 0;
     int64_t tp2 = tp1, tp3 = tp1, tp4 = tp1;
     bool reused = false;
+
+    // the widest graph of this ubatch's shape class, reserved once per cache state and lane: what follows then
+    // finds a plan it fits instead of re-reserving with this batch's own shape (see plans_reserved)
+    if (!ensure_lane_plan(lane, ubatch, mctx, flush_before_reserve, ret)) {
+        return nullptr;
+    }
 
     auto * res = lane_res(lane).get();
     auto * gf  = res->get_gf();
@@ -2608,35 +2758,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
-    // halo-hybrid: a speculative verify batch changes its row count from step to step (the drafter's confidence
-    // rule) and every size grows the ggml-alloc plan: a re-plan moves the split input copies, so the HIP graph of
-    // every hot split no longer matches its node properties and the step falls back to per-node launches (measured
-    // ~9-20 ms of host submit against ~2-4 ms when the graphs replay). Reserve the widest verify batch once after
-    // each prompt so every row count fits the same plan. LLAMA_SPEC_VERIFY_RESERVE=0 restores the old behaviour.
-    {
-        static const bool enabled = ggml_env_flag("LLAMA_SPEC_VERIFY_RESERVE", true);
-        const uint32_t n_verify = cparams.n_outputs_max_per_seq;
-        // n_outputs_max_per_seq is n_batch when the caller does not batch sampled outputs (no speculative decoding)
-        const bool spec = enabled && n_verify > 1 && n_verify < cparams.n_batch && cparams.n_ubatch >= n_verify && mctx;
-        if (spec && n_tokens_all > n_verify) {
-            verify_reserved = false;   // a prompt batch re-planned the allocation
-        } else if (spec && !verify_reserved) {
-            verify_reserved = true;
-            const uint32_t n_seqs = std::min<uint32_t>(cparams.n_seq_max, n_verify);
-            // a full-cache context: the graph is built only to size the allocation, and the batch's own context is
-            // not valid for a ubatch it did not plan
-            const auto mctx_full = memory->init_full();
-            const int64_t t_res_0 = ggml_time_us();
-            auto * gf = mctx_full ? graph_reserve(n_verify, n_seqs, n_verify, mctx_full.get()) : nullptr;
-            const double t_res_ms = (ggml_time_us() - t_res_0) / 1000.0;
-            if (!gf) {
-                LLAMA_LOG_WARN("%s: failed to reserve the widest verify graph (%u rows)\n", __func__, n_verify);
-            } else {
-                LLAMA_LOG_DEBUG("%s: reserved verify graph with %u rows in %.1f ms\n", __func__, n_verify, t_res_ms);
-            }
-        }
-    }
-
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
@@ -2983,6 +3104,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // ensure any prior async decode-cache compute finished before overwriting output/input buffers
     sync_dec_cache();
+
+    // a reservation made while ubatches are in flight (ensure_lane_plan) must come after their tails were submitted
+    flush_before_reserve = [&]() -> ggml_status {
+        ggml_status st = GGML_STATUS_SUCCESS;
+        if (pg.pending) {
+            st = pair_flush();
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+        }
+        if (pipe_pending) {
+            st = pipe_flush();
+        }
+        return st;
+    };
+    struct flush_guard {
+        std::function<ggml_status()> & slot;
+        ~flush_guard() { slot = nullptr; }
+    } flush_guard_{ flush_before_reserve };
 
     bool more = true;
 
@@ -4130,6 +4270,13 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
         lctx->n_reallocs_diff++;
     } else {
         lctx->n_reallocs_same++;
+    }
+
+    // the graph has the wiring of the plan before it but outgrew it: no reserved widest graph covers its class (one
+    // that was never reserved for, or a cache state that changed shape). Forget the reservations, so the next ubatch
+    // of every class reserves its widest graph again for the cache state at hand instead of growing a narrow one.
+    if (!backend_ids_changed) {
+        lctx->plans_reserved.clear();
     }
 
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d, splits = %d, n_same = %d, n_diff = %d\n",

@@ -2156,6 +2156,9 @@ struct llama_model_hy_v4_flash : public llama_model_base {
     void prefetch_hint(const llama_ubatch & ubatch, uint32_t n_lead, const llama_memory_i * mem) const override;
     void engram_prefetch_start(const llama_ubatch & ubatch, const std::vector<llama_token> & prev) const;
 
+    uint32_t kv_shape_bound(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_kv) const override;
+    uint32_t decode_shape_rows(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_max_rows) const override;
+
     // -1 when the layer has no Engram module, else its index among the Engram layers
     int engram_index(int il) const;
 

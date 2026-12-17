@@ -177,6 +177,21 @@ llama_memory_context_ptr llama_kv_cache_dsa::init_full() {
     return std::make_unique<llama_kv_cache_dsa_context>(this);
 }
 
+uint32_t llama_kv_cache_dsa::get_reserve_cap(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_dsa_context *>(like);
+    return kv_mla->get_reserve_cap(c ? c->get_mla() : nullptr);
+}
+
+uint32_t llama_kv_cache_dsa::get_n_kv(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_dsa_context *>(like);
+    return kv_mla->get_n_kv(c ? c->get_mla() : nullptr);
+}
+
+llama_memory_context_ptr llama_kv_cache_dsa::init_full_capped(uint32_t cap) {
+    // the indexer cache follows the main cache: the pools are built over the same cells
+    return std::make_unique<llama_kv_cache_dsa_context>(this, kv_mla->init_full_capped(cap), kv_lid->init_full_capped(cap));
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_kv_cache_dsa_context>(this, lctx, optimize);
 }
@@ -229,6 +244,16 @@ llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(
     ctx_mla(kv->get_mla()->init_full()),
     ctx_lid(kv->get_lid()->init_full()),
     status(llama_memory_status_combine(ctx_mla->get_status(), ctx_lid->get_status())) {
+}
+
+llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(
+        llama_kv_cache_dsa *     kv,
+        llama_memory_context_ptr ctx_mla,
+        llama_memory_context_ptr ctx_lid) :
+    ctx_mla(std::move(ctx_mla)),
+    ctx_lid(std::move(ctx_lid)),
+    status(llama_memory_status_combine(this->ctx_mla->get_status(), this->ctx_lid->get_status())) {
+    GGML_UNUSED(kv);
 }
 
 llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(

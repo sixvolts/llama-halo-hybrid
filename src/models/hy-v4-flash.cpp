@@ -966,6 +966,37 @@ static bool hy_v4_flash_sparse_list(const llama_cparams & cparams, const llama_h
     return (int) n_tokens >= gate.sparse_min && n_kv >= (int64_t) gate.sparse_rt*n_kv_max;
 }
 
+// the first cache fill at which a graph of n_tokens rows changes its shape above the fill n_kv (0: none), so a
+// reservation stays in the regime of the batch it covers. Decode-width graphs take the DSA cell list only from
+// sparse_rt * top_k cells on (the sparse gate above); wider graphs take it at any fill.
+static uint32_t hy_v4_flash_kv_shape_bound(const llama_cparams & cparams, const llama_hparams & hparams,
+        uint32_t n_tokens, uint32_t n_kv) {
+    if (!cparams.hy4_attn_list || n_tokens > 8 || hparams.indexer_top_k <= 0) {
+        return 0;
+    }
+    const auto gate = hy_v4_flash_gate(cparams);
+    const uint32_t bound = (uint32_t) ((int64_t) gate.sparse_rt * hparams.indexer_top_k);
+    return gate.sparse_rt > 0 && (int) n_tokens >= gate.sparse_min && n_kv < bound ? bound : 0;
+}
+
+// the widest row count whose graph has the shape of an n_tokens-row decode step: rows below sparse_min keep the
+// dense masks at every fill, the others share one shape
+static uint32_t hy_v4_flash_decode_shape_rows(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_max_rows) {
+    const auto gate = hy_v4_flash_gate(cparams);
+    if (!cparams.hy4_attn_list || gate.sparse_rt <= 0 || (int) n_tokens >= gate.sparse_min) {
+        return n_max_rows;
+    }
+    return std::min<uint32_t>(n_max_rows, (uint32_t) (gate.sparse_min - 1));
+}
+
+uint32_t llama_model_hy_v4_flash::kv_shape_bound(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_kv) const {
+    return hy_v4_flash_kv_shape_bound(cparams, hparams, n_tokens, n_kv);
+}
+
+uint32_t llama_model_hy_v4_flash::decode_shape_rows(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_max_rows) const {
+    return hy_v4_flash_decode_shape_rows(cparams, n_tokens, n_max_rows);
+}
+
 // true when every DSA attention call of this graph takes the MLA64 compact-list kernel, so the dense [n_kv, n_tokens]
 // masks have no consumer and are not built. Mirrors fa_mla64_fits in the CUDA backend: the list rides the
 // GGML_CUDA_FA_MLA64 flag because that kernel is the only list consumer.
@@ -1287,9 +1318,10 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
             ggml_tensor * picks = ggml_clamp(ctx0, ggml_cast(ctx0,
                     ggml_view_2d(ctx0, cells, n_gather, n_rows, cells->nb[1], row0 * cells->nb[1]), GGML_TYPE_F32),
                     0.0f, (float) k->ne[2] - 1.0f);
-            if (n_gather < n_full) {
-                picks = ggml_pad(ctx0, picks, n_full - n_gather, 0, 0, 0);
-            }
+            // both tap outputs are padded to the full pick width at every cache length (zero is cell 0, a dead
+            // pick behind a -inf mask column): the graph then has one shape for every fill, which keeps its
+            // allocation plannable and its device graphs replayable
+            picks = ggml_pad(ctx0, picks, n_full - n_gather, 0, 0, 0);
             picks = ggml_cast(ctx0, picks, GGML_TYPE_I32);
             cb(picks, "dfly2_picks", il);
 
@@ -1297,12 +1329,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
             // pool starts after the query (all position planes), and a cell is kept once per row
             ggml_tensor * mask = ggml_hy4_cell_mask(ctx0, cells, top_k, score,
                     inp_pool->pool_pos, inp_pos, (int32_t) hparams.indexer_kpool,
-                    hparams.indexer_kpool_select_tail ? 1 : 0, (int32_t) row0);
-            cb(mask, "dfly2_cell_mask", il);
-            if (n_gather < n_full) {
-                mask = ggml_concat(ctx0, mask,
-                        ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_full - n_gather, n_rows), -INFINITY), 0);
-            }
+                    hparams.indexer_kpool_select_tail ? 1 : 0, (int32_t) row0, (int32_t) n_full);
             cb(mask, "dfly2_sel_mask", il);
 
             if (res->t_dfly2_picks.size() <= (size_t) il) {

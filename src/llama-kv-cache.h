@@ -132,6 +132,11 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    llama_memory_context_ptr init_full_capped(uint32_t cap) override;
+
+    uint32_t get_reserve_cap(const llama_memory_context_i * like) const override;
+    uint32_t get_n_kv(const llama_memory_context_i * like) const override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
@@ -165,6 +170,7 @@ public:
     // KV streaming
     bool     get_stream() const;
     uint32_t get_stream_cells() const;   // cells kept on the card
+    uint32_t get_n_pad() const;
     uint32_t get_stream_first() const;   // cells below this are valid on the card; 0 means every row is on the host
     const void * get_stream_host(int32_t il) const;
     size_t       get_stream_stride() const;
@@ -479,6 +485,11 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv);
 
+    // ... of the first n_kv cells
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            uint32_t         n_kv);
+
     // used to create an update context
     llama_kv_cache_context(
             llama_kv_cache * kv,
@@ -619,6 +630,9 @@ private:
 
     // see llama_kv_cache::get_kv_window()
     uint32_t kv_lo = 0;
+
+    // a context capped at the stream prefix stands for the card-resident batches below it (see init_full_capped)
+    bool card_write = false;
 
     // see llama_kv_cache::get_seq_spans()
     std::vector<llama_kv_cache::seq_span> seq_spans;

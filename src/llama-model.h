@@ -863,6 +863,22 @@ struct llama_model {
         GGML_UNUSED(ubatch); GGML_UNUSED(mctx); GGML_UNUSED(pending);
     }
 
+    // a reservation for the widest graph of a class (llama_context::ensure_lane_plan) has to know
+    // where the graph shape changes with the cache fill and the row count. Both default to nowhere.
+
+    // the first cache fill in cells at which the graph of a batch with n_tokens rows changes its shape above the
+    // fill n_kv of the batch at hand; 0 when there is none up to the reservation's range
+    virtual uint32_t kv_shape_bound(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_kv) const {
+        GGML_UNUSED(cparams); GGML_UNUSED(n_tokens); GGML_UNUSED(n_kv);
+        return 0;
+    }
+
+    // the widest row count whose graph has the shape of an n_tokens-row decode step (at most n_max_rows)
+    virtual uint32_t decode_shape_rows(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_max_rows) const {
+        GGML_UNUSED(cparams); GGML_UNUSED(n_tokens);
+        return n_max_rows;
+    }
+
     // halo-hybrid: the same for a ubatch the caller expects to submit after the current batch (llama_prefetch_hint).
     // ubatch: n_lead tokens that precede it (the end of the current batch, not applied to `mem` yet), then the ubatch
     // itself; predecessors before the lead come from `mem`. Default: none

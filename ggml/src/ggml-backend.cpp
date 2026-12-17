@@ -2012,7 +2012,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    // with several plans the match against a plan requires the graph's buffer assignments, so a changed assignment
+    // is covered; with a single plan any change re-reserves (upstream)
+    const bool single_plan = ggml_gallocr_get_max_plans(sched->galloc) <= 1;
+    if ((single_plan && backend_ids_changed) || !ggml_gallocr_alloc_graph_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -2059,7 +2062,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
-        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (!ggml_gallocr_alloc_graph_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
@@ -3036,6 +3039,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+
+    // keep a layout per graph shape in the compute buffers (see ggml_gallocr_set_max_plans): the prompt ubatches, the
+    // decode steps of a speculative verifier and the draft's own graphs then stop re-reserving each other and each
+    // shape keeps its addresses, so captured device graphs stay valid in between.
+    ggml_gallocr_set_max_plans(sched->galloc, 16);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);

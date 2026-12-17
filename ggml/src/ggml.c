@@ -7014,8 +7014,10 @@ struct ggml_tensor * ggml_hy4_cell_mask(
         struct ggml_tensor  * pos_q,
                      int32_t   kpool,
                      int32_t   tail,
-                     int32_t   row0) {
+                     int32_t   row0,
+                     int32_t   n_out) {
     GGML_ASSERT(kpool > 0 && row0 >= 0);
+    GGML_ASSERT(n_out >= 0);
     GGML_ASSERT(cells->type == GGML_TYPE_I32 && cells->ne[2] == 1 && cells->ne[3] == 1);
     GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->ne[1] == cells->ne[1] && top_k->ne[2] == 1 && top_k->ne[3] == 1);
     GGML_ASSERT((score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16) &&
@@ -7025,7 +7027,7 @@ struct ggml_tensor * ggml_hy4_cell_mask(
     GGML_ASSERT(pos_q->ne[0] / cells->ne[1] == pool_pos->ne[0] / score->ne[0]);
     GGML_ASSERT(row0 < cells->ne[1]);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cells->ne[0], cells->ne[1] - row0);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_out > 0 ? n_out : cells->ne[0], cells->ne[1] - row0);
 
     result->op     = GGML_OP_HY4_CELL_MASK;
     result->src[0] = cells;
@@ -7036,6 +7038,7 @@ struct ggml_tensor * ggml_hy4_cell_mask(
     ggml_set_op_params_i32(result, 0, kpool);
     ggml_set_op_params_i32(result, 1, tail);
     ggml_set_op_params_i32(result, 2, row0);
+    ggml_set_op_params_i32(result, 3, result->ne[0]);
 
     return result;
 }

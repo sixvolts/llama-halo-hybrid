@@ -67,9 +67,26 @@ GGML_API bool ggml_gallocr_reserve_n(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids);
 
+// as ggml_gallocr_alloc_graph, with the buffer assignments the caller gives the graph's nodes and leafs: a plan is
+// used only if it has the same ones (NULL = not checked, as ggml_gallocr_alloc_graph)
+GGML_API bool ggml_gallocr_alloc_graph_n(
+        ggml_gallocr_t galloc,
+        struct ggml_cgraph * graph,
+        const int * node_buffer_ids,
+        const int * leaf_buffer_ids);
+
 // automatic reallocation if the topology changes when using a single buffer
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
+
+// keep the layouts of up to max_plans differently shaped graphs in the same buffers (most recently used first):
+// a reserve adds a layout, or refreshes the one of the same graph, and a graph is allocated from the first layout
+// reserved for a graph with the same wiring (ops, types, source positions) that has its buffer assignments and room
+// for it, so graphs that alternate shapes do not re-reserve each other and keep their addresses. The buffers grow to
+// the largest size any layout needs. With the default of 1 a reserve replaces the previous layout.
+// Call after ggml_gallocr_new, before the first reserve.
+GGML_API void ggml_gallocr_set_max_plans(ggml_gallocr_t galloc, int max_plans);
+GGML_API int  ggml_gallocr_get_max_plans(ggml_gallocr_t galloc);
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 

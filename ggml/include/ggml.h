@@ -2936,8 +2936,9 @@ extern "C" {
     //   score:    [n_pool, n_tokens]    f32, -inf hides a pick
     //   pool_pos: [n_pool*n_planes]     i32, each pool's first-member position, plane-major
     //   pos_q:    [n_tokens*n_planes]   i32, each query's position, plane-major
-    //   result:   [n_sel, n_rows]       f32, 0 for a live, unique, visible cell, -inf otherwise; row r is
-    //             token row0 + r (the drafter's last rows). kpool and tail are op params.
+    //   result:   [n_out, n_rows]       f32, 0 for a live, unique, visible cell, -inf otherwise; row r is
+    //             token row0 + r (the drafter's last rows). kpool and tail are op params. n_out (0: n_sel) widens
+    //             the result with -inf columns, for a reader that takes a fixed number of picks.
     GGML_API struct ggml_tensor * ggml_hy4_cell_mask(
             struct ggml_context * ctx,
             struct ggml_tensor  * cells,
@@ -2947,7 +2948,8 @@ extern "C" {
             struct ggml_tensor  * pos_q,
             int32_t               kpool,
             int32_t               tail,
-            int32_t               row0);
+            int32_t               row0,
+            int32_t               n_out);
 
     // KV streaming, host-resident cache:
     //   k_cur:   [n_embd, n_tokens] f16, contiguous rows (the ubatch's new K rows)

@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <functional>
 #include <vector>
 
 struct llama_model;
@@ -308,6 +309,20 @@ public:
     ggml_status graph_compute_head(int lane);
     ggml_status graph_compute_head_pair(int lane_a, int lane_b);
     ggml_backend_sched_t   lane_sched(int lane) const;
+
+    // reserve the widest graph of the ubatch's class on a lane that has no reservation for the cache
+    // state it meets (see plans_reserved). `flush` lets decode() finish whatever it still has in flight on the
+    // lanes first, because the reservation drops the cached graphs; `like` is the ubatch's own memory context.
+    // Fails only through ret.
+    bool ensure_lane_plan(int lane, const llama_ubatch & ubatch, const llama_memory_context_i * like,
+            const std::function<ggml_status()> & flush, ggml_status & ret);
+    ggml_cgraph * reserve_prompt_plan(const llama_memory_context_i * like, int lane);
+    ggml_cgraph * reserve_decode_plan(const llama_memory_context_i * like, uint32_t rows);
+    ggml_cgraph * reserve_tail_plan(const llama_memory_context_i * like, uint32_t rows);
+    // rows of the widest decode step: the verify batch with a drafter, else one token per sequence (the tg graph)
+    uint32_t n_decode_widest() const;
+    bool spec_decode_batching() const;
+    bool plan_reserve_enabled() const;
     llm_graph_result_ptr & lane_res(int lane);
     ggml_status graph_compute_tail(int lane);
 
@@ -486,8 +501,15 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
-    // halo-hybrid: the widest speculative verify batch is reserved once per generation phase (see decode())
-    bool verify_reserved = false;
+    // the compute buffers of each lane hold one reservation per graph shape (ggml_gallocr_set_max_plans).
+    // These are the widest graphs already reserved, as keys of lane, class (prompt ubatch, prompt tail or decode
+    // step), its widest row count and the cache fill it covers (0: the whole cache). A key is added when a
+    // batch of that class first meets that fill, so every later one fits a reserved plan instead of re-reserving
+    // with its own shape and losing the wider ones.
+    // Cleared when the graph shapes change without a new reservation (set_embeddings_nextn) and when a graph
+    // outgrows the plan it was matched to, i.e. no widest graph covers its class (sched_graph_realloc).
+    std::vector<uint64_t> plans_reserved;
+    std::function<ggml_status()> flush_before_reserve;   // set by decode() while ubatches are in flight
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

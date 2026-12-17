@@ -12079,6 +12079,7 @@ void ggml_compute_forward_hy4_cell_mask(
     const int64_t tail     = ggml_get_op_params_i32(dst, 1);
     const int64_t row0     = ggml_get_op_params_i32(dst, 2);
     const int64_t n_sel    = cells->ne[0];
+    const int64_t n_out    = dst->ne[0];
     const int64_t n_tokens = cells->ne[1];
     const int64_t n_rows   = dst->ne[1];
     const int64_t n_top    = top_k->ne[0];
@@ -12090,7 +12091,7 @@ void ggml_compute_forward_hy4_cell_mask(
     const size_t  sb1      = score->nb[1]/ggml_type_size(score->type);
     const size_t  db1      = dst->nb[1]/sizeof(float);
 
-    GGML_ASSERT(n_rows == n_tokens - row0 && n_sel >= n_hist && (tail || n_sel == n_hist));
+    GGML_ASSERT(n_rows == n_tokens - row0 && n_sel >= n_hist && (tail || n_sel == n_hist) && n_out >= n_sel);
 
     std::unordered_set<int32_t> seen;
 
@@ -12102,9 +12103,9 @@ void ggml_compute_forward_hy4_cell_mask(
         float         * drow = (float         *) dst->data   + r*db1;
 
         seen.clear();
-        for (int64_t j = 0; j < n_sel; ++j) {
-            bool live = true;
-            if (j < n_hist) {
+        for (int64_t j = 0; j < n_out; ++j) {
+            bool live = j < n_sel;
+            if (live && j < n_hist) {
                 const int32_t pool = ((const int32_t *) top_k->data)[t*tb1 + j/kpool];
                 const char * sp = (const char *) score->data + (t*sb1 + pool)*score->nb[0];
                 const float sv = score->type == GGML_TYPE_F16

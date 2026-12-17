@@ -793,6 +793,25 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
     return std::make_unique<llama_kv_cache_context>(this);
 }
 
+uint32_t llama_kv_cache::get_reserve_cap(const llama_memory_context_i * like) const {
+    // a streamed cache changes the graph shape once n_kv passes the card prefix: below it the rows are read from the
+    // card, above it through the host gather. The prefix freezes at the first batch that does not fit it.
+    if (!get_stream()) {
+        return 0;
+    }
+    const auto * c = dynamic_cast<const llama_kv_cache_context *>(like);
+    return c && c->get_n_kv() <= get_stream_first() ? get_stream_first() : 0;
+}
+
+uint32_t llama_kv_cache::get_n_kv(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_context *>(like);
+    return c ? c->get_n_kv() : 0;
+}
+
+llama_memory_context_ptr llama_kv_cache::init_full_capped(uint32_t n_kv) {
+    return std::make_unique<llama_kv_cache_context>(this, n_kv);
+}
+
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
 
@@ -1631,6 +1650,10 @@ bool llama_kv_cache::get_stream() const {
 
 uint32_t llama_kv_cache::get_stream_cells() const {
     return n_card;
+}
+
+uint32_t llama_kv_cache::get_n_pad() const {
+    return n_pad;
 }
 
 uint32_t llama_kv_cache::get_stream_first() const {
@@ -3726,8 +3749,18 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+        llama_kv_cache * kv) : llama_kv_cache_context(kv, 0) {}
+
+llama_kv_cache_context::llama_kv_cache_context(
+        llama_kv_cache * kv, uint32_t n_kv_max) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+    // a capped context takes the largest padded fill below the cap: batches report n_kv in multiples of the padding
+    // (see get_n_kv), and graph shapes and kernel gates such as the attention mask's row stride follow it
+    n_kv = n_kv_max > 0 ? std::min(n_kv_max, kv->get_size()) : kv->get_size();
+    if (n_kv_max > 0) {
+        const uint32_t pad = std::max(kv->get_n_pad(), 256u);
+        n_kv = std::max<uint32_t>(n_kv / pad, 1) * pad;
+    }
+    card_write = n_kv_max > 0 && kv->get_stream();
 
     const uint32_t n_stream = kv->get_n_stream();
 
@@ -3867,6 +3900,9 @@ uint32_t llama_kv_cache_context::get_stream_first() const {
 }
 
 bool llama_kv_cache_context::get_stream_card_write() const {
+    if (card_write) {
+        return true;
+    }
     // a full-cache context (the reserve graph) has no ubatch: shapes only, no card rows
     if (!kv->get_stream() || i_cur >= ubatches.size() || i_cur >= sinfos.size() || sinfos[i_cur].empty()) {
         return false;

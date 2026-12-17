@@ -300,8 +300,8 @@ void ggml_cuda_op_hy4_cell_list(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
 
 
-// One block per drafter tap row. The columns are the picks' cells; a column is 0 when its pick is live and its cell
-// is visible and not already kept in this row, -inf otherwise. This is the visibility the DFly2 taps used to read
+// One block per drafter tap row. The columns are the picks' cells, then dead columns up to the result width; a
+// column is 0 when its pick is live and its cell is visible and not already kept in this row, -inf otherwise. This is the visibility the DFly2 taps used to read
 // from the dense [n_kv, n_tokens] DSA mask, computed from the picks and positions.
 template<bool SCORE16>
 static __global__ void __launch_bounds__(HY4_CELL_NTHR) hy4_cell_mask_kernel(
@@ -311,7 +311,7 @@ static __global__ void __launch_bounds__(HY4_CELL_NTHR) hy4_cell_mask_kernel(
         const int32_t * __restrict__ pool_pos,
         const int32_t * __restrict__ pos_q,
         float         * __restrict__ dst,      const int64_t db1,
-        const int n_sel, const int n_top, const int n_pool, const int n_planes,
+        const int n_sel, const int n_out, const int n_top, const int n_pool, const int n_planes,
         const int n_tokens, const int kpool, const int tail, const int row0) {
     __shared__ int seen[HY4_CELL_TABLE];
     const int tid = threadIdx.x;
@@ -333,9 +333,10 @@ static __global__ void __launch_bounds__(HY4_CELL_NTHR) hy4_cell_mask_kernel(
     GGML_UNUSED(tail);
 
     const int32_t qt = qpos[0];
-    for (int j = tid; j < n_sel; j += HY4_CELL_NTHR) {
-        bool live = true;
-        if (j < n_hist) {
+    // the columns past the cells belong to no pick: dead, like a pick that scored -inf
+    for (int j = tid; j < n_out; j += HY4_CELL_NTHR) {
+        bool live = j < n_sel;
+        if (live && j < n_hist) {
             const int32_t pool = krow[j/kpool];
             live = pool >= 0 && pool < n_pool && hy4_score_at<SCORE16>(srow + pool*ss0) > -INFINITY;
             if (live) {
@@ -382,7 +383,7 @@ void ggml_cuda_op_hy4_cell_mask(ggml_backend_cuda_context & ctx, ggml_tensor * d
             (const int32_t *) pool_pos->data,
             (const int32_t *) pos_q->data,
             (float         *) dst->data,      dst->nb[1]/sizeof(float),
-            (int) dst->ne[0], (int) top_k->ne[0], (int) score->ne[0],
+            (int) cells->ne[0], (int) dst->ne[0], (int) top_k->ne[0], (int) score->ne[0],
             (int) (pool_pos->ne[0] / score->ne[0]), (int) cells->ne[1],
             ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1), ggml_get_op_params_i32(dst, 2));
     };
