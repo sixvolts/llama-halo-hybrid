@@ -62,10 +62,6 @@ struct row_cache {
 row_cache cache;
 constexpr size_t cache_max_bytes = 64ull * 1024 * 1024;
 
-bool cache_enabled() {
-    return ggml_env_flag("LLAMA_PLE_ROW_CACHE", true);
-}
-
 // called with cache.mu held
 void cache_evict() {
     while (cache.bytes > cache_max_bytes && !cache.order.empty()) {
@@ -150,10 +146,9 @@ void gather(const ggml_tensor * w, int64_t hd, const rows_t & idx, out_t & out) 
         slot[r] = ins.first->second;
     }
 
-    const bool use_cache = cache_enabled();
     std::vector<size_t> missing;   // indices into unique
     missing.reserve(unique.size());
-    if (use_cache) {
+    {
         std::lock_guard<std::mutex> lock(cache.mu);
         for (size_t u = 0; u < unique.size(); ++u) {
             const auto it = cache.rows.find({w, unique[u].id, hd});
@@ -163,17 +158,16 @@ void gather(const ggml_tensor * w, int64_t hd, const rows_t & idx, out_t & out) 
                 memcpy(out.data() + unique[u].first*d, it->second->data(), d*sizeof(float));
             }
         }
-    } else {
-        for (size_t u = 0; u < unique.size(); ++u) {
-            missing.push_back(u);
-        }
     }
 
     if (!missing.empty()) {
         const auto * tt = ggml_get_type_traits(w->type);   // same dequant the CPU get_rows uses
         const char * base = (const char *) w->data;
         static const int n_thr_env = (int) ggml_env_int("LLAMA_PLE_THREADS", 8);
-        const int n_thr = (int) std::max<int64_t>(1, std::min<int64_t>(n_thr_env, (int64_t) missing.size() / 256));
+        // a decode step's few hundred rows are page faults into the table (a page-cache miss is a disk read, and
+        // the APU's GTT leaves little page cache on this host), so they are read concurrently as soon as there
+        // are a few per thread; prefill-sized gathers run at the full width as before
+        const int n_thr = (int) std::max<int64_t>(1, std::min<int64_t>(n_thr_env, (int64_t) (missing.size() + 15)/16));
         auto work = [&](int t) {
             const size_t r0 = missing.size() * t / n_thr, r1 = missing.size() * (t + 1) / n_thr;
             for (size_t r = r0; r < r1; ++r) {
@@ -196,7 +190,7 @@ void gather(const ggml_tensor * w, int64_t hd, const rows_t & idx, out_t & out) 
             for (auto & th : thr) { th.join(); }
         }
 
-        if (use_cache) {
+        {
             std::lock_guard<std::mutex> lock(cache.mu);
             for (const size_t u : missing) {
                 const auto & row = unique[u];
@@ -360,6 +354,17 @@ std::shared_ptr<out_t> take(const llama_model * model, const rows_t & idx, int64
                     }
                 }
                 keep.push_back(std::move(e));
+            }
+            pf.swap(keep);
+        } else if (!hit.out) {
+            // a hinted decode batch (fewer than 64 tokens) that this step did not take is never coming: drop it
+            std::deque<prefetch> keep;
+            for (auto & e : pf) {
+                if (e.model == model && e.idx.size() < (size_t) (64*n_heads)) {
+                    dropped.push_back(std::move(e));
+                } else {
+                    keep.push_back(std::move(e));
+                }
             }
             pf.swap(keep);
         }

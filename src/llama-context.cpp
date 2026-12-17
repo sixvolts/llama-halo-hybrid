@@ -11,6 +11,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "models/models.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -279,6 +280,13 @@ llama_context::llama_context(
     // opt-in: the expanded-cells path stays the default until the fused mask is verified on every backend
     cparams.fused_top_k_mask = ggml_env_flag("LLAMA_FUSED_TOP_K_MASK", false);
     cparams.auto_ftkm        = cparams.fused_top_k_mask;
+
+    cparams.fused_hy4_kpool = true;
+    cparams.hy4_kv_union_max = (uint32_t) std::max<int64_t>(1, ggml_env_int("LLAMA_HY4_KV_UNION_MAX", 16384));
+    // the DSA layers' dense [n_kv, n_tokens] masks exist only to be compacted into the MLA list kernel's key
+    // list, so build the list directly while the call is one the kernel takes. The kernel is gated by
+    // GGML_CUDA_FA_MLA64 and is RDNA4-only.
+    cparams.hy4_attn_list = ggml_env_flag("GGML_CUDA_FA_MLA64", false);
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -2495,6 +2503,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         break;
+    }
+
+    // halo-hybrid: a speculative verify batch changes its row count from step to step (the drafter's confidence
+    // rule) and every size grows the ggml-alloc plan: a re-plan moves the split input copies, so the HIP graph of
+    // every hot split no longer matches its node properties and the step falls back to per-node launches (measured
+    // ~9-20 ms of host submit against ~2-4 ms when the graphs replay). Reserve the widest verify batch once after
+    // each prompt so every row count fits the same plan. LLAMA_SPEC_VERIFY_RESERVE=0 restores the old behaviour.
+    {
+        static const bool enabled = ggml_env_flag("LLAMA_SPEC_VERIFY_RESERVE", true);
+        const uint32_t n_verify = cparams.n_outputs_max_per_seq;
+        // n_outputs_max_per_seq is n_batch when the caller does not batch sampled outputs (no speculative decoding)
+        const bool spec = enabled && n_verify > 1 && n_verify < cparams.n_batch && cparams.n_ubatch >= n_verify && mctx;
+        if (spec && n_tokens_all > n_verify) {
+            verify_reserved = false;   // a prompt batch re-planned the allocation
+        } else if (spec && !verify_reserved) {
+            verify_reserved = true;
+            const uint32_t n_seqs = std::min<uint32_t>(cparams.n_seq_max, n_verify);
+            // a full-cache context: the graph is built only to size the allocation, and the batch's own context is
+            // not valid for a ubatch it did not plan
+            const auto mctx_full = memory->init_full();
+            const int64_t t_res_0 = ggml_time_us();
+            auto * gf = mctx_full ? graph_reserve(n_verify, n_seqs, n_verify, mctx_full.get()) : nullptr;
+            const double t_res_ms = (ggml_time_us() - t_res_0) / 1000.0;
+            if (!gf) {
+                LLAMA_LOG_WARN("%s: failed to reserve the widest verify graph (%u rows)\n", __func__, n_verify);
+            } else {
+                LLAMA_LOG_DEBUG("%s: reserved verify graph with %u rows in %.1f ms\n", __func__, n_verify, t_res_ms);
+            }
+        }
     }
 
     // reserve output buffer

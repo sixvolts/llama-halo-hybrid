@@ -5,9 +5,14 @@
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
-template <typename T>
+template <bool SCORE16>
+static __device__ __forceinline__ float top_k_mask_score(const void * score, int64_t i) {
+    return SCORE16 ? __half2float(((const half *) score)[i]) : ((const float *) score)[i];
+}
+
+template <typename T, bool SCORE16>
 static __global__ void top_k_mask_kernel(
-        const T * mask, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        const T * mask, const int32_t * top_k, const void * score, const int32_t * blocks, const int32_t * extra, T * dst,
         const int64_t n_kv, const int64_t ne1, const int64_t ne2,
         const int64_t m1, const int64_t m2, const int64_t m3,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
@@ -65,7 +70,7 @@ static __global__ void top_k_mask_kernel(
         if (p < 0 || p >= n_pick) {
             continue;
         }
-        if (score && !(score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY)) {
+        if (score && !(top_k_mask_score<SCORE16>(score, p*ss0 + i1*ss1 + i2*ss2 + i3*ss3) > -INFINITY)) {
             continue;
         }
         if (!blocks) {
@@ -104,15 +109,17 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
 
     const size_t si = sizeof(int32_t);
-    const size_t sf = sizeof(float);
+    const size_t sf = score ? ggml_type_size(score->type) : sizeof(float);
+    GGML_ASSERT(score == nullptr || score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16);
 
     const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
     const dim3 grid_dims(ggml_nrows(dst), 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(top_k_mask_kernel<T>, launch_params,
+    auto launch = [&](auto kernel) {
+    ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) mask->data, (const int32_t *) top_k->data,
-            score  ? (const float   *) score->data  : nullptr,
+            score  ? (const void    *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
@@ -126,6 +133,13 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
             vec);
+    };
+
+    if (score && score->type == GGML_TYPE_F16) {
+        launch(top_k_mask_kernel<T, true>);
+    } else {
+        launch(top_k_mask_kernel<T, false>);
+    }
 }
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

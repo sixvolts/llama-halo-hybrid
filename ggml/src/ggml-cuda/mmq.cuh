@@ -1742,17 +1742,7 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
-    static const int j_override = (int) ggml_env_int("GGML_CUDA_MMQ_J", 0);
-    bool j_forced = false;
-    if (j_override > 0) {
-        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, j_override, fallback, cc);
-        if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
-            J_best   = j_override;
-            j_forced = true;
-        }
-    }
-
-    for (int J = 8; J <= 128 && !j_forced && ntiles_J_best > 1; J += 8) {
+    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc);
         if (config.type == GGML_TYPE_COUNT) {
             continue;

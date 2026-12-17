@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <unordered_set>
 
 // ggml_compute_forward_dup
 
@@ -8799,13 +8800,17 @@ void ggml_compute_forward_argsort(
 // ggml_compute_forward_top_k
 
 struct cmp_top_k {
-    const float * data;
+    const void * data;
+    bool f16;
+    float at(int32_t i) const {
+        return f16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) data)[i]) : ((const float *) data)[i];
+    }
     bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
+        return at(a) > at(b);
     }
 };
 
-static void ggml_compute_forward_top_k_f32(
+static void ggml_compute_forward_top_k_any(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
 
@@ -8813,7 +8818,7 @@ static void ggml_compute_forward_top_k_f32(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -8825,13 +8830,13 @@ static void ggml_compute_forward_top_k_f32(
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     for (int64_t i = ith; i < nr; i += nth) {
-        const float * src_data = (float *)((char *) src0->data + i*nb01);
+        const void * src_data = (char *) src0->data + i*nb01;
 
         for (int64_t j = 0; j < ne00; j++) {
             tmp[j] = j;
         }
 
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data, src0->type == GGML_TYPE_F16});
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
@@ -8852,8 +8857,9 @@ void ggml_compute_forward_top_k(
 
     switch (src0->type) {
         case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
             {
-                ggml_compute_forward_top_k_f32(params, dst);
+                ggml_compute_forward_top_k_any(params, dst);
             } break;
         default:
             {
@@ -8875,6 +8881,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * list  = dst->src[5];   // a prebuilt [count, entries..., -1] key list
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -8974,6 +8981,20 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         }
 
         const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        // a listed key is visible by construction, so its bias is zero and the mask is not read
+        const int32_t * lrow = list ? (const int32_t *)((char *) list->data + (list->ne[1] == 1 ? 0 : iq1*list->nb[1])) : NULL;
+        const int64_t n_keys = lrow ? std::min<int64_t>(lrow[0], list->ne[0] - 1) : ic_end - ic_start;
+
+        // the rows past the card-resident prefix come from the gathered stream or, on
+        // overflow, straight from the host cache. V shares K's rows.
+        const ggml_tensor * k_stream = dst->src[6];
+        const ggml_tensor * k_lookup = dst->src[7];
+        int32_t k_first = 0;
+        uintptr_t k_host = 0;
+        if (k_stream) {
+            memcpy(&k_first, dst->op_params + 5, sizeof(k_first));
+            memcpy(&k_host,  dst->op_params + 6, sizeof(k_host));
+        }
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -8990,15 +9011,28 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+        for (int64_t jk = 0; jk < n_keys; ++jk) {
+            const int64_t ic = lrow ? lrow[1 + jk] : ic_start + jk;
+            const float mv = lrow ? 0.0f : (mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f);
             if (mv == -INFINITY) {
                 continue;
             }
 
+            const char * k_base = (const char *) k->data;
+            int64_t      k_row  = ic;
+            if (k_stream && ic >= k_first) {
+                const int32_t pos = ((const int32_t *) k_lookup->data)[ic];
+                if (pos >= 0) {
+                    k_base = (const char *) k_stream->data;
+                    k_row  = pos;
+                } else {
+                    k_base = (const char *) k_host;
+                }
+            }
+
             float s; // KQ value
 
-            const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
+            const char * k_data = k_base + ( k_row*nbk1 + ik2*nbk2 + ik3*nbk3);
             kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
 
             s = s*scale; // scale KQ value
@@ -9014,7 +9048,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
             float vs = 1.0f; // post-softmax KQ value, expf(s - M)
 
-            const char * v_data = ((const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3));
+            const bool  k_from_host = k_stream && ic >= k_first;
+            const char * v_data = k_from_host
+                ? k_base + ( k_row*nbv1 + iv2*nbv2 + iv3*nbv3)
+                : (const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3);
 
             if (vkq_f16) {
                 if (s > M) {
@@ -9511,9 +9548,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
+    // a prebuilt key list walks the listed cells on one thread chunk, so neither the KV split nor the
+    // tiled walk (which reads mask tiles) applies
+    const bool has_list = dst->src[5] != nullptr;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool use_split_kv_path = !use_ref && !has_list && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -9570,7 +9610,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !has_list &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -11805,8 +11845,10 @@ void ggml_compute_forward_top_k_mask(
                 continue;
             }
             if (score) {
-                const float s = *(const float *) ((const char *) score->data
-                    + p*score->nb[0] + i1*score->nb[1] + i2*score->nb[2] + i3*score->nb[3]);
+                const char * sp = (const char *) score->data
+                    + p*score->nb[0] + i1*score->nb[1] + i2*score->nb[2] + i3*score->nb[3];
+                const float s = score->type == GGML_TYPE_F16
+                    ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) sp) : *(const float *) sp;
                 if (!(s > -INFINITY)) {
                     continue;
                 }
@@ -11825,6 +11867,245 @@ void ggml_compute_forward_top_k_mask(
             for (int64_t j = 0; j < n_extra; ++j) {
                 keep(*(const int32_t *) (extra_row + j*extra->nb[0]));
             }
+        }
+    }
+}
+
+// the CPU reference for GGML_OP_HY4_KPOOL
+void ggml_compute_forward_hy4_kpool(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * k      = dst->src[0];
+    const ggml_tensor * idx    = dst->src[1];
+    const ggml_tensor * ape    = dst->src[2];
+    const ggml_tensor * norm_w = dst->src[3];
+    const ggml_tensor * pos    = dst->src[4];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
+    GGML_ASSERT(idx->type == GGML_TYPE_I32 && ape->type == GGML_TYPE_F32 && norm_w->type == GGML_TYPE_F32);
+    GGML_ASSERT(!pos || pos->type == GGML_TYPE_I32);
+
+    const float * op_par = (const float *) dst->op_params;
+    const float eps = op_par[0];
+    const int   n_rot = (int) op_par[1];
+    const float freq_base = op_par[2];
+    const float theta_scale = n_rot ? powf(freq_base, -2.0f/n_rot) : 0.0f;
+
+    const int64_t d      = dst->ne[0];
+    const int64_t r      = idx->ne[0];
+    const int64_t n_pool = dst->ne[1];
+    const size_t  kb1    = k->ne[1] == 1 ? k->nb[2] : k->nb[1];
+
+    auto cell = [&](const char * row, int64_t c) {
+        return k->type == GGML_TYPE_F16 ? (float) GGML_FP16_TO_FP32(((const ggml_fp16_t *) row)[c])
+                                        : ((const float *) row)[c];
+    };
+
+    std::vector<float> pooled(d), logits(r);
+    for (int64_t p = params->ith; p < n_pool; p += params->nth) {
+        const int32_t * members = (const int32_t *) idx->data + p*r;
+        for (int64_t c = 0; c < d; ++c) {
+            float mx = -INFINITY;
+            for (int64_t j = 0; j < r; ++j) {
+                const char * row = (const char *) k->data + members[j]*kb1;
+                logits[j] = cell(row, d + c) + ((const float *) ape->data)[c + j*d];
+                mx = std::max(mx, logits[j]);
+            }
+            float sum = 0.0f;
+            for (int64_t j = 0; j < r; ++j) {
+                logits[j] = expf(logits[j] - mx);
+                sum += logits[j];
+            }
+            float acc = 0.0f;
+            for (int64_t j = 0; j < r; ++j) {
+                acc += cell((const char *) k->data + members[j]*kb1, c) * (logits[j]/sum);
+            }
+            pooled[c] = acc;
+        }
+
+        ggml_float ss = 0.0;
+        for (int64_t c = 0; c < d; ++c) {
+            ss += (ggml_float) (pooled[c]*pooled[c]);
+        }
+        const float scale = 1.0f/sqrtf((float) (ss/d) + eps);
+        float * out = (float *) dst->data + p*dst->nb[1]/sizeof(float);
+        const int64_t n_keep = d - n_rot;
+        for (int64_t c = 0; c < n_keep; ++c) {
+            out[c] = pooled[c]*scale*((const float *) norm_w->data)[c];
+        }
+        if (n_rot) {
+            float theta = (float) ((const int32_t *) pos->data)[p];
+            for (int64_t c = n_keep; c < d; c += 2) {
+                const float x0 = pooled[c  ]*scale*((const float *) norm_w->data)[c  ];
+                const float x1 = pooled[c+1]*scale*((const float *) norm_w->data)[c+1];
+                const float cs = cosf(theta);
+                const float sn = sinf(theta);
+                out[c  ] = x0*cs - x1*sn;
+                out[c+1] = x0*sn + x1*cs;
+                theta *= theta_scale;
+            }
+        }
+    }
+}
+
+// the CPU reference for GGML_OP_HY4_CELL_LIST
+// Each pick is a distinct pool of the token's sequence, so its kpool members need no cross-pick dedup; the tail
+// repeats the token's own cell for the members it does not have yet, so only the tail is deduplicated.
+void ggml_compute_forward_hy4_cell_list(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * pool_idxs = dst->src[0];
+    const ggml_tensor * top_k     = dst->src[1];
+    const ggml_tensor * score     = dst->src[2];
+    const ggml_tensor * pool_pos  = dst->src[3];
+    const ggml_tensor * pos_q     = dst->src[4];
+    const ggml_tensor * tail      = dst->src[5];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && pool_idxs->type == GGML_TYPE_I32 && top_k->type == GGML_TYPE_I32 &&
+            (score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16) &&
+            pool_pos->type == GGML_TYPE_I32 && pos_q->type == GGML_TYPE_I32);
+    GGML_ASSERT(tail == nullptr || tail->type == GGML_TYPE_I32);
+
+    const int64_t kpool    = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_top    = top_k->ne[0];
+    const int64_t n_tokens = top_k->ne[1];
+    const int64_t n_pool   = score->ne[0];
+    const int64_t n_planes = pool_pos->ne[0] / n_pool;
+    const int64_t n_sel    = dst->ne[0] - 1;
+    const size_t  pb1      = pool_idxs->nb[1]/sizeof(int32_t);
+    const size_t  tb1      = top_k->nb[1]/sizeof(int32_t);
+    const size_t  xb1      = tail ? tail->nb[1]/sizeof(int32_t) : 0;
+    const size_t  db1      = dst->nb[1]/sizeof(int32_t);
+
+    GGML_ASSERT(n_sel == kpool*n_top + (tail ? kpool : 0));
+
+    std::vector<int32_t> picks(n_top);
+
+    for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
+        const int32_t * krow  = (const int32_t *) top_k->data    + t*tb1;
+        const char    * srow  = (const char    *) score->data    + t*score->nb[1];
+        const int32_t * qpos  = (const int32_t *) pos_q->data    + t;
+        const int32_t * xrow  = tail ? (const int32_t *) tail->data + t*xb1 : nullptr;
+        int32_t       * drow  = (int32_t       *) dst->data      + t*db1;
+
+        // ascending pool id: pools are kpool consecutive ranks of the token's sequence, so this is ascending cell
+        // order, the order the dense compact-list scan produces (the list kernel's softmax depends on it)
+        for (int64_t p = 0; p < n_top; ++p) {
+            picks[p] = krow[p];
+        }
+        std::sort(picks.begin(), picks.end());
+
+        int64_t count = 0;
+        for (int64_t p = 0; p < n_top; ++p) {
+            const int32_t pool = picks[p];
+            if (pool < 0 || pool >= n_pool) {
+                continue;
+            }
+            const char * sp = srow + pool*score->nb[0];
+            const float sv = score->type == GGML_TYPE_F16
+                ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) sp) : *(const float *) sp;
+            if (!(sv > -INFINITY)) {
+                continue;   // the pool is not visible to this token
+            }
+            const int32_t pt = ((const int32_t *) pool_pos->data)[pool];
+            const int32_t qt = qpos[0];
+            if (pt > qt) {
+                continue;
+            }
+            // M-RoPE: a pool at the query's own position must not reach past it in y or x
+            bool vis = true;
+            for (int64_t k = 1; k < n_planes && k < 3 && vis; ++k) {
+                vis = ((const int32_t *) pool_pos->data)[k*n_pool + pool] <= qpos[k*n_tokens];
+            }
+            if (!vis) {
+                continue;
+            }
+            for (int64_t m = 0; m < kpool; ++m) {
+                drow[1 + count++] = ((const int32_t *) pool_idxs->data)[pool*pb1 + m];
+            }
+        }
+
+        for (int64_t m = 0; m < kpool && xrow; ++m) {
+            bool dup = false;
+            for (int64_t j = 0; j < m; ++j) {
+                dup = dup || xrow[j] == xrow[m];
+            }
+            if (!dup) {
+                drow[1 + count++] = xrow[m];
+            }
+        }
+
+        drow[0] = (int32_t) count;
+        for (int64_t i = 1 + count; i <= n_sel; ++i) {
+            drow[i] = -1;
+        }
+    }
+}
+
+// the CPU reference for GGML_OP_HY4_CELL_MASK
+// The tap columns are the picks' cells, so the visibility is the same check the cell-list builder does: a pick is
+// live when its score is finite and its pool starts at or before the query, tail cells are the query's own earlier
+// cells. A cell is kept at most once per row, like the dense selection mask the taps used to read.
+void ggml_compute_forward_hy4_cell_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cells    = dst->src[0];
+    const ggml_tensor * top_k    = dst->src[1];
+    const ggml_tensor * score    = dst->src[2];
+    const ggml_tensor * pool_pos = dst->src[3];
+    const ggml_tensor * pos_q    = dst->src[4];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && cells->type == GGML_TYPE_I32 && top_k->type == GGML_TYPE_I32 &&
+            (score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16) &&
+            pool_pos->type == GGML_TYPE_I32 && pos_q->type == GGML_TYPE_I32);
+
+    const int64_t kpool    = ggml_get_op_params_i32(dst, 0);
+    const int64_t tail     = ggml_get_op_params_i32(dst, 1);
+    const int64_t row0     = ggml_get_op_params_i32(dst, 2);
+    const int64_t n_sel    = cells->ne[0];
+    const int64_t n_tokens = cells->ne[1];
+    const int64_t n_rows   = dst->ne[1];
+    const int64_t n_top    = top_k->ne[0];
+    const int64_t n_pool   = score->ne[0];
+    const int64_t n_planes = pool_pos->ne[0] / n_pool;
+    const int64_t n_hist   = kpool*n_top;
+    const size_t  cb1      = cells->nb[1]/sizeof(int32_t);
+    const size_t  tb1      = top_k->nb[1]/sizeof(int32_t);
+    const size_t  sb1      = score->nb[1]/ggml_type_size(score->type);
+    const size_t  db1      = dst->nb[1]/sizeof(float);
+
+    GGML_ASSERT(n_rows == n_tokens - row0 && n_sel >= n_hist && (tail || n_sel == n_hist));
+
+    std::unordered_set<int32_t> seen;
+
+    for (int64_t r = params->ith; r < n_rows; r += params->nth) {
+        const int64_t t = row0 + r;
+        const int32_t * crow = (const int32_t *) cells->data + t*cb1;
+        // the plane offsets are strided by the full token count
+        const int32_t * qpos = (const int32_t *) pos_q->data + t;
+        float         * drow = (float         *) dst->data   + r*db1;
+
+        seen.clear();
+        for (int64_t j = 0; j < n_sel; ++j) {
+            bool live = true;
+            if (j < n_hist) {
+                const int32_t pool = ((const int32_t *) top_k->data)[t*tb1 + j/kpool];
+                const char * sp = (const char *) score->data + (t*sb1 + pool)*score->nb[0];
+                const float sv = score->type == GGML_TYPE_F16
+                    ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) sp) : *(const float *) sp;
+                live = pool >= 0 && pool < n_pool && sv > -INFINITY;
+                if (live) {
+                    const int32_t pt = ((const int32_t *) pool_pos->data)[pool];
+                    const int32_t qt = qpos[0];
+                    live = pt <= qt;
+                    for (int64_t k = 1; live && k < n_planes && k < 3; ++k) {
+                        live = ((const int32_t *) pool_pos->data)[k*n_pool + pool] <= qpos[k*n_tokens];
+                    }
+                }
+            }
+            const int32_t c = crow[j];
+            drow[j] = live && seen.insert(c).second ? 0.0f : -INFINITY;
         }
     }
 }
@@ -12638,7 +12919,7 @@ void ggml_compute_forward_lightning_indexer(
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
-    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
     GGML_ASSERT(   m->type == GGML_TYPE_F16);
@@ -12687,7 +12968,7 @@ void ggml_compute_forward_lightning_indexer(
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            char              * dst_row =       (char  *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
@@ -12705,7 +12986,12 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                const float val = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (dst->type == GGML_TYPE_F16) {
+                    ((ggml_fp16_t *) dst_row)[ik] = GGML_CPU_FP32_TO_FP16(val);
+                } else {
+                    ((float *) dst_row)[ik] = val;
+                }
             }
         }
     }
@@ -12774,5 +13060,115 @@ void ggml_compute_forward_qsa_head_sum(const ggml_compute_params * params, ggml_
             }
             d[b] = bi ? acc + bi[b] : acc;
         }
+    }
+}
+
+// the CPU reference of GGML_OP_HY4_KV_STORE. The rows go to pinned host memory that the
+// card's zero-copy kernel writes in the real run; the returned node only orders the write.
+void ggml_compute_forward_hy4_kv_store(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * k_cur = dst->src[0];
+    const ggml_tensor * idxs  = dst->src[1];
+
+    uintptr_t ptr = 0;
+    int64_t   dst_stride = 0;
+    memcpy(&ptr,        dst->op_params + 0, sizeof(ptr));
+    memcpy(&dst_stride, dst->op_params + 2, sizeof(dst_stride));
+
+    const int64_t n_embd   = k_cur->ne[0];
+    const int64_t n_tokens = k_cur->ne[1];
+
+    const bool idx64 = idxs->type == GGML_TYPE_I64;
+
+    for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
+        const int64_t cell = idx64 ? ((const int64_t *) idxs->data)[t] : ((const int32_t *) idxs->data)[t];
+        ggml_fp16_t * d = (ggml_fp16_t *) ((char *) ptr + cell*dst_stride);
+        if (k_cur->type == GGML_TYPE_F32) {
+            const float * s = (const float *) ((const char *) k_cur->data + t*k_cur->nb[1]);
+            for (int64_t e = 0; e < n_embd; ++e) {
+                d[e] = GGML_CPU_FP32_TO_FP16(s[e]);
+            }
+        } else {
+            memcpy(d, (const char *) k_cur->data + t*k_cur->nb[1], n_embd*sizeof(ggml_fp16_t));
+        }
+    }
+
+    if (params->ith == 0) {
+        ((float *) dst->data)[0] = 0.0f;
+    }
+}
+
+// the union of the cells below n_first across the batch's compact lists, ascending.
+void ggml_compute_forward_hy4_kv_union(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * cells  = dst->src[0];
+    ggml_tensor       * bitmap = dst->src[1];
+    ggml_tensor       * lookup = dst->src[2];
+
+    const int32_t n_first = ggml_get_op_params_i32(dst, 0);
+    const int32_t n_cap   = ggml_get_op_params_i32(dst, 1);
+
+    const int64_t n_kv     = lookup->ne[0];
+    const int64_t n_words  = bitmap->ne[0];
+    const int64_t n_tokens = cells->ne[1];
+    const size_t  cb1      = cells->nb[1]/sizeof(int32_t);
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    uint32_t * bits = (uint32_t *) bitmap->data;
+    memset(bits, 0, (size_t) n_words*sizeof(uint32_t));
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const int32_t * crow = (const int32_t *) cells->data + t*cb1;
+        const int32_t count = crow[0];
+        for (int32_t j = 1; j <= count; ++j) {
+            const int32_t c = crow[j];
+            if (c < n_first || c >= n_kv) {
+                continue;
+            }
+            bits[c >> 5] |= 1u << (c & 31);
+        }
+    }
+
+    int32_t * out = (int32_t *) dst->data;
+    int64_t n = 0;
+    for (int64_t w = 0; w < n_words; ++w) {
+        uint32_t v = bits[w];
+        for (; v; v &= v - 1) {
+            const int32_t cell = (int32_t) (w*32 + __builtin_ctz(v));
+            if (n < n_cap) {
+                out[1 + n] = cell;
+                ((int32_t *) lookup->data)[cell] = (int32_t) n;
+            } else {
+                ((int32_t *) lookup->data)[cell] = -1;
+            }
+            ++n;
+        }
+    }
+
+    out[0] = (int32_t) std::min<int64_t>(n, n_cap);
+    for (int64_t i = 1 + out[0]; i <= n_cap; ++i) {
+        out[i] = 0;
+    }
+}
+
+// gather the union's rows from the pinned host cache.
+void ggml_compute_forward_hy4_kv_gather(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * union_cells = dst->src[0];
+
+    uintptr_t ptr = 0;
+    int64_t   src_stride = 0;
+    memcpy(&ptr,        dst->op_params + 0, sizeof(ptr));
+    memcpy(&src_stride, dst->op_params + 2, sizeof(src_stride));
+
+    const int64_t n_embd    = dst->ne[0];
+    const int64_t n_cap     = dst->ne[1];
+    const bool    has_count = ggml_get_op_params_i32(dst, 4) != 0;
+    const int64_t count     = has_count ? std::min<int64_t>(((const int32_t *) union_cells->data)[0], n_cap) : n_cap;
+
+    for (int64_t i = params->ith; i < count; i += params->nth) {
+        const int32_t cell = ((const int32_t *) union_cells->data)[i + (has_count ? 1 : 0)];
+        memcpy((char *) dst->data + i*dst->nb[1], (const char *) ptr + (int64_t) cell*src_stride,
+                n_embd*sizeof(ggml_fp16_t));
     }
 }

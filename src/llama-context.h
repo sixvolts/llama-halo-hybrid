@@ -438,6 +438,8 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    // halo-hybrid: the widest speculative verify batch is reserved once per generation phase (see decode())
+    bool verify_reserved = false;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

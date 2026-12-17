@@ -6,12 +6,6 @@
 #include <cstring>
 #include <vector>
 
-#if defined(_WIN32)
-#define PLE_SET_ENV(name, value) _putenv_s(name, value)
-#else
-#define PLE_SET_ENV(name, value) setenv(name, value, 1)
-#endif
-
 static bool same(const llama_ple::out_t & a, const llama_ple::out_t & b) {
     if (a.size() != b.size()) {
         return false;
@@ -49,14 +43,6 @@ int main() {
     bool ok = true;
 
     llama_ple::drop(nullptr);
-    PLE_SET_ENV("LLAMA_PLE_ROW_CACHE", "0");
-    llama_ple::out_t off1, off2;
-    llama_ple::gather(w, hd, idx, off1);
-    llama_ple::gather(w, hd, idx, off2);
-    ok = ok && same(off1, expected) && same(off2, expected);
-
-    PLE_SET_ENV("LLAMA_PLE_ROW_CACHE", "1");
-    llama_ple::drop(nullptr);
     llama_ple::out_t on1, on2;
     llama_ple::gather(w, hd, idx, on1);
     // the table is immutable in a model; changing it here shows that the second gather read the cache
@@ -71,7 +57,7 @@ int main() {
     ggml_free(ctx);
 
     if (!ok) {
-        fprintf(stderr, "ple gather produced different rows with duplicates and cache enabled\n");
+        fprintf(stderr, "ple gather produced different rows with duplicates\n");
         return 1;
     }
     return 0;

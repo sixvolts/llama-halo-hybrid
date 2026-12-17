@@ -612,6 +612,12 @@ extern "C" {
         GGML_OP_QSA_TOP_K,     // block-level top-k of the qwen4exp QSA indexer
         GGML_OP_QSA_HEAD_SUM,  // the QSA indexer's rectified head sum (+ bias) in one pass
         GGML_OP_TOP_K_MASK,    // sparse attention mask from per-row top-k picks (upstream's generalized k-pool mask)
+        GGML_OP_HY4_KPOOL,     // Hy4 Flash's pooled indexer key: gate softmax, weighted value, RMSNorm
+        GGML_OP_HY4_CELL_LIST, // Hy4 Flash's compact cell list for the MLA list kernel: live, unique picked cells
+        GGML_OP_HY4_CELL_MASK, // DFly2 taps: the visibility mask over the picks' cells, without the dense DSA mask
+        GGML_OP_HY4_KV_STORE,  // KV streaming: write a ubatch's K rows into a host-resident cache (pinned, zero-copy)
+        GGML_OP_HY4_KV_UNION,  // KV streaming: the union of a batch's picked cells beyond the card-resident prefix
+        GGML_OP_HY4_KV_GATHER, // KV streaming: gather the union's rows from the host cache into a device buffer
         // halo-hybrid ops: end
 
         GGML_OP_COUNT,
@@ -2531,9 +2537,39 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Hy4 Flash MLA64 list walk gates: dense calls take the kernel from min_q queries, selection-bounded
+    // 2-8-query calls from sparse_min queries once the cache is sparse_ratio times the selection bound.
+    GGML_API void ggml_flash_attn_ext_set_mla64_gate(
+            struct ggml_tensor * a,
+            int32_t              min_q,
+            int32_t              sparse_min,
+            int32_t              sparse_ratio);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    // Pass the compact key list directly instead of a [n_kv, n_tokens] mask (mask may then be NULL):
+    //   list: [cap + 1, n_tokens] i32, row t is [count, entries..., -1 padding], entries are cache cells
+    // Set n_kv_max to the list's cap. Kernels that do not consume lists reject such a call.
+    GGML_API void ggml_flash_attn_ext_set_kq_list(
+            struct ggml_tensor * a,
+            struct ggml_tensor * list);
+
+    // KV streaming: the keys of list entries below n_first live in K (the card-resident prefix); the rest are
+    // staged from the host cache in two halves:
+    //   stream: [n_embd_k, n_cap] f16, rows gathered from the host cache for this batch's union.
+    //           lookup[cell] >= 0 names the stream row; lookup[cell] == -1 means the row did not fit the cap and
+    //           is read straight from host (host_ptr, host_stride bytes per row).
+    //   lookup: [n_kv] i32
+    // A stream replaces the dense mask and requires a prebuilt list.
+    GGML_API void ggml_flash_attn_ext_set_kq_stream(
+            struct ggml_tensor * a,
+            struct ggml_tensor * stream,
+            struct ggml_tensor * lookup,
+            int32_t              n_first,
+            const void         * host_ptr,
+            int64_t              host_stride);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2700,6 +2736,16 @@ extern "C" {
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask);
 
+    // The same op with an explicit result type (F32 or F16). Hy4 Flash takes F16 because the f32 score is the
+    // largest context-linear tensor in its DSA graph and every consumer only compares/selects from it.
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_ex(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        enum ggml_type        dst_type);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.
@@ -2830,6 +2876,100 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Hy4 Flash pooled indexer key, in one pass over the members of every pool:
+    //   pooled[p, c] = rms_norm(sum_j softmax_j(gate[idx[j, p], d + c] + ape[c, j]) * value[idx[j, p], c]) * norm_w[c]
+    //   k:      [2*d, 1, n_kv]      f16 or f32, value then gate in each row
+    //   idx:    [r,   n_pool]       i32
+    //   ape:    [d,   r]            f32
+    //   norm_w: [d]                f32
+    //   pos:    [n_pool]           i32 or NULL; rotate the last n_rot channels at the pool's first position
+    //   result: [d,   n_pool]       f32
+    GGML_API struct ggml_tensor * ggml_hy4_kpool(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * ape,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * pos,
+            float                 eps,
+            int32_t               n_rot,
+            float                 freq_base);
+
+    // Hy4 Flash's compact cell list for the MLA list kernel: the live, unique picked cells as the kernel's
+    // [count, entries..., -1 padding] row instead of a dense [n_kv, n_tokens] mask. Entries are in ascending pool
+    // (cell) order like the dense compact-list scan, which the kernel's running-max softmax is sensitive to.
+    //   pool_idxs: [kpool, n_pool]         i32, the members of every pool
+    //   top_k:     [n_top, n_tokens]       i32, distinct pool picks
+    //   score:     [n_pool, n_tokens]      f32, -inf hides a pick
+    //   pool_pos:  [n_pool*n_planes]       i32, each pool's first-member position, plane-major
+    //   pos_q:     [n_tokens*n_planes]     i32, each query's position, plane-major
+    //   tail_idxs: [kpool, n_tokens]       i32, the token's own earlier cells, appended after the picks (may be NULL)
+    //   result:    [kpool*(n_top + tail) + 1, n_tokens] i32
+    // A pick is live when its score is finite and its pool starts at or before the query (all position planes);
+    // tail cells are the query's own sequence and causally before it by construction.
+    GGML_API struct ggml_tensor * ggml_hy4_cell_list(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * pool_pos,
+            struct ggml_tensor  * pos_q,
+            struct ggml_tensor  * tail_idxs,
+            int32_t               kpool);
+
+    // DFly2's tap mask over the picks' cells, from the picks and positions instead of the dense DSA mask:
+    //   cells:    [n_sel, n_tokens]     i32, the expanded picks followed by the token's tail cells
+    //   top_k:    [n_top, n_tokens]     i32, distinct pool picks
+    //   score:    [n_pool, n_tokens]    f32, -inf hides a pick
+    //   pool_pos: [n_pool*n_planes]     i32, each pool's first-member position, plane-major
+    //   pos_q:    [n_tokens*n_planes]   i32, each query's position, plane-major
+    //   result:   [n_sel, n_rows]       f32, 0 for a live, unique, visible cell, -inf otherwise; row r is
+    //             token row0 + r (the drafter's last rows). kpool and tail are op params.
+    GGML_API struct ggml_tensor * ggml_hy4_cell_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cells,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * pool_pos,
+            struct ggml_tensor  * pos_q,
+            int32_t               kpool,
+            int32_t               tail,
+            int32_t               row0);
+
+    // KV streaming, host-resident cache:
+    //   k_cur:   [n_embd, n_tokens] f16, contiguous rows (the ubatch's new K rows)
+    //   idxs:    [n_tokens]         i32, absolute cell ids
+    //   result:  [1] f32, an ordering token; the rows are written to dst (pinned host memory, dst_stride bytes per row)
+    GGML_API struct ggml_tensor * ggml_hy4_kv_store(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_cur,
+            struct ggml_tensor  * idxs,
+            void                 * dst,
+            int64_t                dst_stride);
+
+    //   cells:   [carry + 1, n_tokens] i32, the compact cell list (count at [0])
+    //   bitmap:  [ceil(n_kv/32)]       i32, cleared by the op, then one bit per picked cell >= n_first
+    //   lookup:  [n_kv]                i32, written only for the marked cells
+    //   result:  [cap + 1]             i32, [count, cells ascending, 0 padding], count <= cap
+    GGML_API struct ggml_tensor * ggml_hy4_kv_union(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cells,
+            struct ggml_tensor  * bitmap,
+            struct ggml_tensor  * lookup,
+            int32_t               n_first,
+            int32_t               n_cap);
+
+    //   union_cells: [cap + 1] i32, [count, cells...]; or [cap] i32, a plain cell list (all rows read)
+    //   result:      [n_embd, cap] f16, row i is the host cache's row of entry i (rows past count are stale)
+    GGML_API struct ggml_tensor * ggml_hy4_kv_gather(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * union_cells,
+            const void         * src,
+            int64_t              src_stride,
+            int64_t              n_embd,
+            int64_t              n_cap);
+
 
     // custom operators
 

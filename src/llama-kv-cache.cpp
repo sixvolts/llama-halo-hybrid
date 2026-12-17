@@ -83,7 +83,8 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-             const char *   name_tag) :
+             const char *   name_tag,
+                 uint32_t   stream_cells) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -102,6 +103,29 @@ llama_kv_cache::llama_kv_cache(
     }
 
     GGML_ASSERT(kv_size % n_pad == 0);
+
+    // KV streaming needs one stream (the card prefix's rows are one block per cell), the MLA layout (no V tensor)
+    // and the device's pinned host buffer, which the backend kernels address directly
+    if (stream_cells > 0) {
+        if (n_stream != 1 || other != nullptr || !hparams.is_mla() || !offload || hparams.no_alloc || stream_cells >= kv_size) {
+            LLAMA_LOG_WARN("%s: KV streaming disabled (n_stream %u, offload %d, kv_size %u, stream_cells %u)\n",
+                    __func__, n_stream, offload, kv_size, stream_cells);
+            stream_cells = 0;
+        }
+    }
+    if (stream_cells > 0) {
+        ggml_backend_dev_t dev = model.dev_layer(0);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (host_buft == nullptr) {
+            LLAMA_LOG_WARN("%s: KV streaming disabled: device %s has no pinned host buffer\n",
+                    __func__, ggml_backend_dev_name(dev));
+            stream_cells = 0;
+        }
+    }
+    n_card   = stream_cells;
+    n_first  = 0;
+    stream_started = false;
+    kv_first_cur = n_card;
 
     const uint32_t n_layer = hparams.n_layer_all;
 
@@ -234,8 +258,26 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        // KV streaming: the card holds the resident prefix, the whole cache mirrors to pinned host memory
+        const uint32_t n_card_rows = n_card > 0 ? n_card : kv_size;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_card_rows, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+
+        ggml_tensor * k_host = nullptr;
+        std::vector<ggml_tensor *> k_host_stream;
+        if (n_card > 0) {
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(model.dev_layer(il));
+            ggml_context * ctx_host = ctx_for_buft(host_buft);
+            if (!ctx_host) {
+                throw std::runtime_error("failed to create ggml context for the host KV cache");
+            }
+            k_host = ggml_new_tensor_3d(ctx_host, type_k, n_embd_k_gqa, kv_size, n_stream);
+            ggml_format_name(k_host, "cache_%skh_l%d", name_tag, il);
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_host_stream.push_back(ggml_view_2d(ctx_host, k_host, n_embd_k_gqa, kv_size, k_host->nb[1], s*k_host->nb[2]));
+            }
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -244,13 +286,13 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, n_card_rows, k->nb[1], s*k->nb[2]) : nullptr);
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, k_stream, v_stream, });
+        layers.push_back({ il, k, v, k_stream, v_stream, k_host, k_host_stream, });
     }
 
     if (reuse) {
@@ -915,6 +957,12 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             updated = true;
         }
 
+        if (n_card > 0) {
+            // the shift rotated the host mirror; the card prefix is stale, so read every row from the host
+            stream_started = true;
+            n_first = 0;
+        }
+
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto & cells = v_cells[s];
 
@@ -1348,10 +1396,19 @@ void llama_kv_cache::move_rows(const cell_move & m) {
     const uint32_t d    = m.dst > m.src ? m.dst - m.src : m.src - m.dst;
     const uint32_t step = std::min(d, m.n);
 
+    // KV streaming: the whole cache moves in the host mirror; the card prefix only when the move stays inside it
+    const bool card_move = n_card == 0 || (m.src + m.n <= n_first && m.dst + m.n <= n_first);
+    if (n_card > 0 && !card_move && (m.src < n_first || m.dst < n_first)) {
+        n_first = std::min(n_first, std::min(m.src, m.dst));
+    }
+
     for (const auto & layer : layers) {
         for (ggml_tensor * t : { layer.k, layer.v }) {
             if (t == nullptr) {
                 continue;
+            }
+            if (t == layer.k && n_card > 0) {
+                continue;   // the card prefix moves below, behind the host copy
             }
 
             const size_t rb = t->nb[1];
@@ -1376,6 +1433,61 @@ void llama_kv_cache::move_rows(const cell_move & m) {
                 ggml_backend_tensor_copy(vs, vd);
             }
         }
+
+        if (n_card > 0) {
+            for (ggml_tensor * t : { layer.k_host }) {
+                if (t == nullptr) {
+                    continue;
+                }
+                const size_t rb = t->nb[1];
+                GGML_ASSERT(rb == ggml_row_size(t->type, t->ne[0]));
+
+                for (uint32_t k = 0; k < m.n; k += step) {
+                    const uint32_t c = std::min(step, m.n - k);
+                    const uint32_t o = m.dst > m.src ? m.n - k - c : k;
+
+                    ggml_init_params params = {
+                        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                        /*.mem_buffer =*/ NULL,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr ctx { ggml_init(params) };
+
+                    ggml_tensor * vs = ggml_view_1d(ctx.get(), t, c*t->ne[0], (size_t) (m.src + o)*rb);
+                    ggml_tensor * vd = ggml_view_1d(ctx.get(), t, c*t->ne[0], (size_t) (m.dst + o)*rb);
+                    GGML_ASSERT(ggml_backend_view_init(vs) == GGML_STATUS_SUCCESS);
+                    GGML_ASSERT(ggml_backend_view_init(vd) == GGML_STATUS_SUCCESS);
+
+                    ggml_backend_tensor_copy(vs, vd);
+                }
+            }
+
+            if (card_move) {
+                const uint32_t cc = m.src + m.n <= n_card ? m.n : (n_card > m.src ? n_card - m.src : 0);
+                if (cc > 0) {
+                    ggml_tensor * t = layer.k;
+                    const size_t rb = t->nb[1];
+                    for (uint32_t k = 0; k < cc; k += step) {
+                        const uint32_t c = std::min(step, cc - k);
+                        const uint32_t o = m.dst > m.src ? m.n - k - c : k;
+
+                        ggml_init_params params = {
+                            /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                            /*.mem_buffer =*/ NULL,
+                            /*.no_alloc   =*/ true,
+                        };
+                        ggml_context_ptr ctx { ggml_init(params) };
+
+                        ggml_tensor * vs = ggml_view_1d(ctx.get(), t, c*t->ne[0], (size_t) (m.src + o)*rb);
+                        ggml_tensor * vd = ggml_view_1d(ctx.get(), t, c*t->ne[0], (size_t) (m.dst + o)*rb);
+                        GGML_ASSERT(ggml_backend_view_init(vs) == GGML_STATUS_SUCCESS);
+                        GGML_ASSERT(ggml_backend_view_init(vd) == GGML_STATUS_SUCCESS);
+
+                        ggml_backend_tensor_copy(vs, vd);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1383,6 +1495,24 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
+    }
+
+    // KV streaming: a ubatch is card-resident while its whole placement fits the card prefix. The first one that
+    // does not freezes the prefix; the graph built right after this reads n_first.
+    if (n_card > 0 && !sinfo.empty() && !sinfo.idxs.empty() && !sinfo.idxs[0].empty()) {
+        const uint32_t head = sinfo.head();
+        const uint32_t end  = head + ubatch.n_tokens;
+        if (!stream_started) {
+            if (!sinfo.is_contiguous() || end > n_card) {
+                stream_started = true;
+                n_first = sinfo.is_contiguous() ? head : 0;
+            }
+        }
+        if (stream_started && end > n_first && head < n_first) {
+            // a ubatch that straddles the frozen prefix cannot write the card rows it does not own
+            n_first = head;
+        }
+        kv_first_cur = stream_started ? n_first : n_card;
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
@@ -1493,6 +1623,31 @@ uint32_t llama_kv_cache::get_n_seq_max() const {
 
 uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
+}
+
+bool llama_kv_cache::get_stream() const {
+    return n_card > 0;
+}
+
+uint32_t llama_kv_cache::get_stream_cells() const {
+    return n_card;
+}
+
+uint32_t llama_kv_cache::get_stream_first() const {
+    return kv_first_cur;
+}
+
+const void * llama_kv_cache::get_stream_host(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    ggml_tensor * k_host = layers[it->second].k_host;
+    return k_host ? k_host->data : nullptr;
+}
+
+size_t llama_kv_cache::get_stream_stride() const {
+    return n_card > 0 && !layers.empty() ? ggml_row_size(layers[0].k->type, layers[0].k->ne[0]) : 0;
 }
 
 bool llama_kv_cache::get_has_shift() const {
@@ -1701,6 +1856,17 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
+    if (n_card > 0) {
+        // KV streaming: the graph addresses rows of the card prefix; the attention op maps entries past
+        // get_stream_first() to the host gather stream. The padded n_kv can exceed the prefix after a trim.
+        GGML_ASSERT(n_stream == 1 && ns == 1 && lo == 0);
+        return ggml_view_4d(ctx, k,
+                hparams.n_embd_head_k(il), hparams.n_head_kv(il), std::min<uint32_t>(n_kv, n_card), ns,
+                ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+                ggml_row_size(k->type, n_embd_k_gqa),
+                k->nb[2], 0);
+    }
+
     GGML_ASSERT(lo + n_kv <= kv_size);
 
     return ggml_view_4d(ctx, k,
@@ -1778,6 +1944,35 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     // store the current K values into the cache
     return ggml_set_rows(ctx, k, k_cur, k_idxs);
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::cpy_k_stream(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs,
+        int32_t il, bool card) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+
+    const int64_t n_embd_head = k_cur->ne[0];
+    const int64_t n_head      = k_cur->ne[1];
+    const int64_t n_tokens    = k_cur->ne[2];
+    const int64_t n_embd_gqa  = n_embd_head*n_head;
+
+    GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_head) == k_cur->nb[1]);
+    GGML_ASSERT(layer.k_host != nullptr && n_card > 0);
+
+    k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+
+    std::vector<ggml_tensor *> res;
+
+    // the host mirror is authoritative and gets every row; the card write is only for a fully resident ubatch
+    res.push_back(ggml_hy4_kv_store(ctx, k_cur, k_idxs, layer.k_host->data,
+            (int64_t) ggml_row_size(layer.k_host->type, n_embd_gqa)));
+
+    if (card) {
+        ggml_tensor * k = ggml_reshape_2d(ctx, layer.k, n_embd_gqa, n_card*n_stream);
+        res.push_back(ggml_set_rows(ctx, k, k_cur, k_idxs));
+    }
+
+    return res;
 }
 
 ggml_tensor * llama_kv_cache::cpy_k_part(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il,
@@ -2630,6 +2825,9 @@ size_t llama_kv_cache::size_k_bytes() const {
 
     for (const auto & layer : layers) {
         size_k_bytes += ggml_nbytes(layer.k);
+        if (layer.k_host) {
+            size_k_bytes += ggml_nbytes(layer.k_host);
+        }
     }
 
     return size_k_bytes;
@@ -2759,12 +2957,14 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
         ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
 
+        ggml_tensor * k_src = n_card > 0 ? layer.k_host : layer.k;
+
         ggml_tensor * k =
-            ggml_view_3d(ctx, layer.k,
+            ggml_view_3d(ctx, k_src,
                 n_rot, n_head_kv, get_size()*n_stream,
-                ggml_row_size(layer.k->type, n_embd_head_k),
-                ggml_row_size(layer.k->type, n_embd_k_gqa),
-                ggml_row_size(layer.k->type, n_embd_nope));
+                ggml_row_size(k_src->type, n_embd_head_k),
+                ggml_row_size(k_src->type, n_embd_k_gqa),
+                ggml_row_size(k_src->type, n_embd_nope));
 
         ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
 
@@ -2924,6 +3124,12 @@ const slot_info_vec_t *   sinfos_in) {
             (*sinfos_out)[s] = sinfo;
         }
     }
+
+    if (n_card > 0) {
+        // a restore refilled the host mirror at new cells; the card prefix is not valid for them
+        stream_started = true;
+        n_first = 0;
+    }
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
@@ -2975,7 +3181,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[cr.strm];
+        auto * k = n_card > 0 ? layer.k_host_stream[cr.strm] : layer.k_stream[cr.strm];
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -3284,7 +3490,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = n_card > 0 ? layer.k_host_stream[strm] : layer.k_stream[strm];
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -3640,6 +3846,35 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
+}
+
+bool llama_kv_cache_context::get_stream() const {
+    return kv->get_stream();
+}
+
+uint32_t llama_kv_cache_context::get_stream_first() const {
+    return kv->get_stream_first();
+}
+
+bool llama_kv_cache_context::get_stream_card_write() const {
+    // a full-cache context (the reserve graph) has no ubatch: shapes only, no card rows
+    if (!kv->get_stream() || i_cur >= ubatches.size() || i_cur >= sinfos.size() || sinfos[i_cur].empty()) {
+        return false;
+    }
+    return sinfos[i_cur].is_contiguous() &&
+        sinfos[i_cur].head() + ubatches[i_cur].n_tokens <= kv->get_stream_first();
+}
+
+const void * llama_kv_cache_context::get_stream_host(int32_t il) const {
+    return kv->get_stream_host(il);
+}
+
+size_t llama_kv_cache_context::get_stream_stride() const {
+    return kv->get_stream_stride();
+}
+
+std::vector<ggml_tensor *> llama_kv_cache_context::cpy_k_stream(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
+    return kv->cpy_k_stream(ctx, k_cur, k_idxs, il, get_stream_card_write());
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k_part(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il,

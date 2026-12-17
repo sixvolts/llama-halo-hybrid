@@ -4,6 +4,8 @@
 #include "llama-batch.h"
 #include "llama-model.h"
 
+#include "ggml-env.h"
+
 #include <algorithm>
 #include <cassert>
 
@@ -28,12 +30,27 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     const  layer_reuse_cb & reuse) :
     hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max) {
 
+    // the trunk's MLA cache keeps a card-resident prefix and mirrors every row to pinned
+    // host memory. Opt-in; the MTP head's cache and the other MLA architectures keep the card layout.
+    uint32_t stream_cells = 0;
+    if (ggml_env_flag("LLAMA_HY4_KV_STREAM", false)) {
+        // the streamed cache has no dense fallback: its rows past the card prefix are only reachable through the
+        // MLA64 list kernel's gather
+        if (model.arch != LLM_ARCH_HY_V4_FLASH || model.hparams.mtp_only ||
+                !ggml_env_flag("GGML_CUDA_FA_MLA64", false)) {
+            LLAMA_LOG_WARN("%s: KV streaming needs LLAMA_HY4_KV_STREAM=1 with GGML_CUDA_FA_MLA64=1 and the "
+                    "hy_v4_flash trunk: keeping the card cache\n", __func__);
+        } else {
+            stream_cells = (uint32_t) ggml_env_int("LLAMA_HY4_KV_CARD", 524288);
+        }
+    }
+
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
 
     kv_mla = std::make_unique<llama_kv_cache>(
             model, model.hparams, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max, n_pad,
-            n_swa, swa_type, nullptr, filter_mla, reuse, nullptr);
+            n_swa, swa_type, nullptr, filter_mla, reuse, nullptr, "", stream_cells);
 
     // we use llama_kv_cache for caching indexer keys
     // by hand-tweaking some hparams we fool it to create

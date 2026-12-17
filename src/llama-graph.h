@@ -12,6 +12,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <string>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -1165,7 +1166,11 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+             ggml_tensor * weights_override = nullptr,
+             ggml_tensor * weights_mask = nullptr,
+             ggml_tensor ** out_selected = nullptr,
+             ggml_tensor ** out_weights = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1191,7 +1196,11 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+             ggml_tensor * weights_override = nullptr,
+             ggml_tensor * weights_mask = nullptr,
+             ggml_tensor ** out_selected = nullptr,
+             ggml_tensor ** out_weights = nullptr) const;
 
     //
     // inputs
@@ -1240,7 +1249,15 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kq_list = nullptr,  // a prebuilt [count, cells...] list, kq_mask may be NULL
+            // entries past kq_first live in the gathered stream (kq_lookup), or in the
+            // host cache (kq_host) when they did not fit the stream's cap
+            ggml_tensor * kq_stream = nullptr,
+            ggml_tensor * kq_lookup = nullptr,
+              int32_t       kq_first  = 0,
+            const void    * kq_host   = nullptr,
+              int64_t       kq_stride = 0) const;
 
     // ggml_top_k_mask with top_k, score and extra viewed in the row layout of kq_mask, see ggml.h
     ggml_tensor * build_fused_top_k_mask(
@@ -1313,7 +1330,8 @@ struct llm_graph_context {
 
     llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
 
-    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa() const;
+    // use_dsa_mask == false skips the dense [n_kv, n_tokens] MLA mask; the caller then builds only compact key lists
+    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa(bool use_dsa_mask = true) const;
 
     llm_graph_input_attn_kv_msa * build_attn_inp_kv_msa(bool msa_enabled) const;
 

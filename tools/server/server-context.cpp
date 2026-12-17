@@ -475,6 +475,9 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
+        const bool spec_mtp_ctx = task && std::find(task->params.speculative.types.begin(), task->params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task->params.speculative.types.end();
+
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
@@ -486,9 +489,7 @@ struct server_slot {
         //     59.3 / 56.4 tok/s against 55.5 / 54.6 at n-max 3, while greedy gains 64.5 -> 74.4 on the Spark bench
         //     from n-max 3. Launch with --spec-draft-n-max 3 to get both.
         // (MTP drafts only: measured with the draft-mtp head and rejection sampling; other draft types keep their n-max)
-        const bool spec_mtp = task && std::find(task->params.speculative.types.begin(), task->params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task->params.speculative.types.end();
-        if (neural && task && spec_mtp && !sampling_is_greedy(task->params.sampling)) {
+        if (neural && task && spec_mtp_ctx && !sampling_is_greedy(task->params.sampling)) {
             const int nmax_sampled = task->params.speculative.draft.n_max_sampled;
             if (nmax_sampled > 0) {
                 // never below the draft's n_min: a shorter draft would be discarded entirely
@@ -3443,6 +3444,25 @@ private:
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
+                // the verify batch is [sampled, draft...], so its host-side input rows (Hy4's Engram
+                // n-grams: disk reads on a page-cache miss) can be gathered while the checkpoint is saved and the
+                // verify graph is built; the hint is the two tokens before `sampled` as the lead (LLAMA_PREFETCH_HINT=0
+                // turns it off with the prompt hints)
+                iterate(drafting, [&](server_slot & slot) {
+                    const auto & pr = slot.prompt.tokens;
+                    if (slot.spec_draft.empty() || pr.has_mtmd || pr.size() < 2) {
+                        return;
+                    }
+                    const size_t n = pr.size();
+                    llama_tokens toks;
+                    toks.reserve(3 + slot.spec_draft.size());
+                    toks.push_back(pr[n - 2]);
+                    toks.push_back(pr[n - 1]);
+                    toks.push_back(slot.sampled);
+                    toks.insert(toks.end(), slot.spec_draft.begin(), slot.spec_draft.end());
+                    llama_prefetch_hint(ctx_tgt, toks.data(), (int32_t) toks.size(), 2,
+                                        pr.pos_next() - 2, slot.id);
+                });
             });
         }
 

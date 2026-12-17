@@ -57,6 +57,9 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask (halo-hybrid opt-in)
     bool auto_ftkm;
+    bool fused_hy4_kpool;    // fused Hy4 pooled indexer key (softmax + weighted value + RMSNorm)
+    uint32_t hy4_kv_union_max; // KV streaming: rows a batch's picked-cell gather can stage on the card
+    bool hy4_attn_list;      // build the compact cell list instead of the dense DSA masks when the call takes the list kernel
     bool no_perf;
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;

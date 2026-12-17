@@ -75,6 +75,8 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/kq-mask.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/hy4-kpool.cuh"
+#include "ggml-cuda/hy4-kv.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -2739,6 +2741,24 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
+        case GGML_OP_HY4_KPOOL:
+            ggml_cuda_op_hy4_kpool(ctx, dst);
+            break;
+        case GGML_OP_HY4_CELL_LIST:
+            ggml_cuda_op_hy4_cell_list(ctx, dst);
+            break;
+        case GGML_OP_HY4_CELL_MASK:
+            ggml_cuda_op_hy4_cell_mask(ctx, dst);
+            break;
+        case GGML_OP_HY4_KV_STORE:
+            ggml_cuda_op_hy4_kv_store(ctx, dst);
+            break;
+        case GGML_OP_HY4_KV_UNION:
+            ggml_cuda_op_hy4_kv_union(ctx, dst);
+            break;
+        case GGML_OP_HY4_KV_GATHER:
+            ggml_cuda_op_hy4_kv_gather(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -3160,7 +3180,13 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 // dimension, which is what changes when a verify batch changes size. a shape this does not
 // separate just shares an entry and re-captures, exactly as before, so it can only help.
 static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    uint64_t key = (uint64_t) (uintptr_t) cgraph->nodes[0];
+    // the split is identified by its first and last node's op and name and by the shapes of all of
+    // its nodes rather than by the address of nodes[0]. A verify batch rebuilds its graph whenever its row count
+    // changes, and the graph arena hands the same split a different tensor object each time: an address-keyed
+    // entry is never looked up twice, so every hot split executes node by node instead of replaying. The node
+    // properties are still compared before an instance is used, so two structurally identical splits that land on
+    // one entry (a target and a draft context on one device) cannot replay each other's graph.
+    uint64_t key = 0xcbf29ce484222325ull;
 
     auto mix = [&key](uint64_t v) {
         key = (key ^ v) * 0x100000001b3ull;
@@ -3172,18 +3198,16 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 
     mix(cgraph->n_nodes);
 
-    for (int d = 0; d < GGML_MAX_DIMS; d++) {
-        mix(cgraph->nodes[0]->ne[d]);
-        mix(cgraph->nodes[cgraph->n_nodes - 1]->ne[d]);
+    // the first and last node alone do not carry the batch dimension on the model's trunk splits, so each row
+    // count needs its own entry; mix every node's shape. The per-layer splits are otherwise identical but for the
+    // layer index in their names ("ffn_moe_up-25"), which the first and last node's op and name carry.
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const struct ggml_tensor * t = cgraph->nodes[i];
+        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+            mix(t->ne[d]);
+        }
     }
 
-    // halo-hybrid: the address of nodes[0] does not separate graphs on the rpc-server, which rebuilds every
-    // graph in one persistent per-device arena from offset zero. Structurally identical per-layer splits
-    // (the four-device GLM layouts send ~20 of them per token to one device) then share a key, every call
-    // sees the previous layer's node properties, and the device never leaves warmup: permanent direct
-    // execution instead of graph replay. Node names carry the layer index ("attn_norm-25"), so mixing the
-    // first and last node's op and name separates them. Local backends already had distinct addresses;
-    // for them this is a no-op.
     mix((uint64_t) cgraph->nodes[0]->op);
     mix((uint64_t) cgraph->nodes[cgraph->n_nodes - 1]->op);
     mix_str(cgraph->nodes[0]->name);
@@ -5691,12 +5715,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     uint64_t graph_key = 0;
+    int reason = 0; // why this compute is not a replay (graph-stats)
 
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
+    static const bool reason_log = ggml_env_flag("GGML_CUDA_GRAPH_STATS_REASON", false);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
@@ -5712,6 +5738,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     }
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
+                } else if (reason_log) {
+                    reason = 5;
                 }
                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
             } else {
@@ -5722,12 +5750,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                     }
+                    if (reason_log) { reason = 4; }
                 } else {
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instance == nullptr;
                 }
             }
+        } else if (reason_log) {
+            reason = 2;
         }
+    } else if (reason_log) {
+        reason = 1;
     }
 
     {   // halo-hybrid (rev/decode-profile): GGML_CUDA_GRAPH_STATS=<n> prints, per device every n graph computes, how many
@@ -5735,12 +5768,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         static const int every = (int) ggml_env_int("GGML_CUDA_GRAPH_STATS", 0);
         if (every > 0) {
             static uint64_t n_replay[GGML_CUDA_MAX_DEVICES], n_capture[GGML_CUDA_MAX_DEVICES], n_direct[GGML_CUDA_MAX_DEVICES];
+            static uint64_t n_why[GGML_CUDA_MAX_DEVICES][6];
             const int d = cuda_ctx->device;
-            if (use_cuda_graph && !cuda_graph_update_required) { n_replay[d]++; } else if (use_cuda_graph) { n_capture[d]++; } else { n_direct[d]++; }
+            if (use_cuda_graph && !cuda_graph_update_required) { n_replay[d]++; }
+            else if (use_cuda_graph) { n_capture[d]++; }
+            else { n_direct[d]++; n_why[d][reason]++; }
             const uint64_t tot = n_replay[d] + n_capture[d] + n_direct[d];
             if (tot % every == 0) {
-                GGML_LOG_WARN("graph-stats dev %d: %llu computes: replay %llu capture %llu direct %llu, cache %zu\n", d, (unsigned long long) tot,
-                    (unsigned long long) n_replay[d], (unsigned long long) n_capture[d], (unsigned long long) n_direct[d], cuda_ctx->cuda_graphs.size());
+                char why[128] = "";
+                if (reason_log) {
+                    snprintf(why, sizeof(why), " (not-enabled %llu, incompatible %llu, warmup %llu, reset %llu)",
+                            (unsigned long long) n_why[d][1], (unsigned long long) n_why[d][2],
+                            (unsigned long long) n_why[d][3], (unsigned long long) n_why[d][4]);
+                }
+                GGML_LOG_WARN("graph-stats dev %d: %llu computes: replay %llu capture %llu direct %llu%s, cache %zu\n", d, (unsigned long long) tot,
+                    (unsigned long long) n_replay[d], (unsigned long long) n_capture[d], (unsigned long long) n_direct[d],
+                    why, cuda_ctx->cuda_graphs.size());
             }
         }
     }
@@ -7292,6 +7335,52 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && op->ne[1] <= 65535;
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_HY4_KPOOL:
+            {
+                const ggml_tensor * k   = op->src[0];
+                const ggml_tensor * idx = op->src[1];
+                const int64_t r = idx->ne[0];
+                return op->type == GGML_TYPE_F32 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) &&
+                    k->nb[0] == ggml_type_size(k->type) && k->ne[0] <= 256 &&
+                    idx->type == GGML_TYPE_I32 && (r == 1 || r == 2 || r == 4 || r == 8) &&
+                    op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32;
+            }
+            return op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_I32 &&
+                op->src[1]->type == GGML_TYPE_I32 &&
+                (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16) &&
+                op->src[3]->type == GGML_TYPE_F16 && op->ne[0] <= 4096;
+        case GGML_OP_HY4_CELL_LIST:
+            return op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
+                op->src[1]->type == GGML_TYPE_I32 &&
+                (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16) &&
+                op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I32 &&
+                (op->src[5] == nullptr || op->src[5]->type == GGML_TYPE_I32) && op->ne[0] <= 4096;
+        case GGML_OP_HY4_CELL_MASK:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_I32 &&
+                op->src[1]->type == GGML_TYPE_I32 &&
+                (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16) &&
+                op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I32 && op->ne[0] <= 4096;
+        case GGML_OP_HY4_KV_STORE:
+            return op->type == GGML_TYPE_F32 &&
+                (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                (op->src[1]->type == GGML_TYPE_I32 || op->src[1]->type == GGML_TYPE_I64) &&
+                op->src[0]->ne[0] % 8 == 0;
+        case GGML_OP_HY4_KV_UNION:
+            return op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
+                op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_I32;
+        case GGML_OP_HY4_KV_GATHER:
+            return op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_I32 && op->ne[0] % 8 == 0;
+            {
+                const ggml_tensor * q = op->src[0];
+                const ggml_tensor * k = op->src[1];
+                return op->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 &&
+                    q->ne[0] == 576 && q->ne[1] % 4 == 0 && op->ne[0] == 512 &&
+                    q->nb[1] == 576*sizeof(float) && q->nb[2] == 576*q->ne[1]*sizeof(float) &&
+                    k->type == GGML_TYPE_F16 && k->nb[0] == sizeof(ggml_fp16_t) &&
+                    op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_F32 &&
+                    op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
+                    (op->src[4]->ne[1] == 1 || op->src[4]->ne[1] == q->ne[2]);
+            }
         case GGML_OP_QSA_HEAD_SUM:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) && op->src[0]->ne[1] <= 64 &&
                 op->src[0]->ne[2] <= 65535 && op->src[0]->ne[3] <= 65535 &&

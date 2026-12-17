@@ -114,7 +114,10 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+        // the first stream_cells of the cache stay on the card and every row is mirrored
+        // to a pinned host buffer (0 = the cache lives on the card only)
+                     uint32_t   stream_cells = 0);
 
     ~llama_kv_cache() = default;
 
@@ -158,6 +161,13 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+
+    // KV streaming
+    bool     get_stream() const;
+    uint32_t get_stream_cells() const;   // cells kept on the card
+    uint32_t get_stream_first() const;   // cells below this are valid on the card; 0 means every row is on the host
+    const void * get_stream_host(int32_t il) const;
+    size_t       get_stream_stride() const;
 
     bool get_has_shift() const;
 
@@ -225,6 +235,11 @@ public:
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+
+    // the host mirror is written always, the card rows only when the ubatch is fully
+    // card-resident. returns the nodes the graph has to expand, in order.
+    std::vector<ggml_tensor *> cpy_k_stream(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il,
+            bool card) const;
 
     // writes n_embd elements at element offset i_off, leaving the rest of the row untouched.
     // returns the ggml_set_rows result so a later gather chains off it as a real graph edge
@@ -327,6 +342,10 @@ private:
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
+
+        // KV streaming: the pinned host mirror, whole cache, one row per cell
+        ggml_tensor * k_host = nullptr;
+        std::vector<ggml_tensor *> k_host_stream;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -360,6 +379,16 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // KV streaming (see cpy_k_stream): cells below n_first are valid on the card, the rest on the host
+    uint32_t n_card = 0;
+    uint32_t n_first = 0;
+    bool     stream_started = false;
+    // the current ubatch's first host cell, fixed by apply_ubatch before the graph is built
+    uint32_t kv_first_cur = 0;
+
+    // rows of the host cache to the card after a restore or a K-shift
+    void sync_card_prefix();
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
@@ -501,6 +530,13 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
+    // the graphs' view of the cache split
+    bool         get_stream() const;
+    uint32_t     get_stream_first() const;   // cells below are on the card
+    bool         get_stream_card_write() const;  // this ubatch's rows fit the card prefix
+    const void * get_stream_host(int32_t il) const;
+    size_t       get_stream_stride() const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
     //   - k_cur  [n_embd_head_k, n_head_k, n_tokens]
@@ -508,6 +544,9 @@ public:
     //   - v_cur  [n_embd_head_v, n_head_v, n_tokens]
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
+
+    // host mirror + (when the ubatch is card-resident) card rows; the caller expands every returned node
+    std::vector<ggml_tensor *> cpy_k_stream(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_k_part(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il,
             int64_t n_embd, int64_t i_off) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;

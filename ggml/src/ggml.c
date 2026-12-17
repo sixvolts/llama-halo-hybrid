@@ -1114,10 +1114,16 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QSA_TOP_K",
     "QSA_HEAD_SUM",
     "TOP_K_MASK",
+    "HY4_KPOOL",
+    "HY4_CELL_LIST",
+    "HY4_CELL_MASK",
+    "HY4_KV_STORE",
+    "HY4_KV_UNION",
+    "HY4_KV_GATHER",
     // halo-hybrid ops: end
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1237,10 +1243,16 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qsa_top_k(score, q_pos, n_bid)",
     "qsa_head_sum(x, bias)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "hy4_kpool(k, idx, ape, norm_w)",
+    "hy4_cell_list(pool_idxs, top_k, score, pool_pos, pos_q, tail_idxs)",
+    "hy4_cell_mask(cells, top_k, score, pool_pos, pos_q)",
+    "hy4_kv_store(k_cur, idxs)",
+    "hy4_kv_union(cells, bitmap, lookup)",
+    "hy4_kv_gather(union_cells)",
     // halo-hybrid ops: end
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5606,6 +5618,18 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_mla64_gate(
+        struct ggml_tensor * a,
+        int32_t              min_q,
+        int32_t              sparse_min,
+        int32_t              sparse_ratio) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    ggml_set_op_params_i32(a, 9,  min_q);
+    ggml_set_op_params_i32(a, 10, sparse_min);
+    ggml_set_op_params_i32(a, 11, sparse_ratio);
+}
+
 void ggml_flash_attn_ext_add_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {
@@ -5620,6 +5644,47 @@ void ggml_flash_attn_ext_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+}
+
+void ggml_flash_attn_ext_set_kq_list(
+        struct ggml_tensor * a,
+        struct ggml_tensor * list) {
+    if (!list) {
+        a->src[5] = NULL;
+        return;
+    }
+
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[5] == NULL);
+    GGML_ASSERT(list->type == GGML_TYPE_I32 && list->ne[0] >= 2 && list->ne[2] == 1 && list->ne[3] == 1);
+    GGML_ASSERT(list->ne[1] == 1 || list->ne[1] == a->src[0]->ne[1]);
+    GGML_ASSERT(ggml_get_op_params_i32(a, 4) > 0);
+
+    a->src[5] = list;
+}
+
+// param 5 = n_first, params 6..7 = the host cache pointer, param 8 = its row stride
+void ggml_flash_attn_ext_set_kq_stream(
+        struct ggml_tensor * a,
+        struct ggml_tensor * stream,
+        struct ggml_tensor * lookup,
+        int32_t              n_first,
+        const void         * host_ptr,
+        int64_t              host_stride) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL);
+    GGML_ASSERT(a->src[5] != NULL && "a streamed cache needs the compact list");
+    GGML_ASSERT(stream->type == GGML_TYPE_F16 && stream->ne[0] == a->src[1]->ne[0]);
+    GGML_ASSERT(lookup->type == GGML_TYPE_I32 && lookup->ne[2] == 1 && lookup->ne[3] == 1);
+    GGML_ASSERT(n_first >= 0 && host_stride > 0 && host_stride % 2 == 0);
+
+    ggml_set_op_params_i32(a, 5, n_first);
+    const uintptr_t ptr = (uintptr_t) host_ptr;
+    memcpy(a->op_params + 6, &ptr, sizeof(ptr));
+    memcpy(a->op_params + 8, &host_stride, sizeof(host_stride));
+
+    a->src[6] = stream;
+    a->src[7] = lookup;
 }
 
 // ggml_flash_attn_back
@@ -6465,7 +6530,18 @@ struct ggml_tensor * ggml_lightning_indexer(
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask) {
+    return ggml_lightning_indexer_ex(ctx, q, k, weights, mask, GGML_TYPE_F32);
+}
 
+struct ggml_tensor * ggml_lightning_indexer_ex(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        enum ggml_type        dst_type) {
+
+    GGML_ASSERT(dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16);
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
     GGML_ASSERT(    mask->type == GGML_TYPE_F16);
@@ -6482,7 +6558,7 @@ struct ggml_tensor * ggml_lightning_indexer(
     GGML_ASSERT(weights->ne[3] % mask->ne[3] == 0);
 
     int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, dst_type, 4, ne);
 
     result->op   = GGML_OP_LIGHTNING_INDEXER;
     result->src[0] = q;
@@ -6782,7 +6858,7 @@ struct ggml_tensor * ggml_top_k_mask(
     GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
 
     if (score) {
-        GGML_ASSERT(score->type == GGML_TYPE_F32);
+        GGML_ASSERT(score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16);
         GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
     }
 
@@ -6805,6 +6881,187 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hy4_kpool(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * idx,
+        struct ggml_tensor  * ape,
+        struct ggml_tensor  * norm_w,
+        struct ggml_tensor  * pos,
+            float             eps,
+          int32_t             n_rot,
+            float             freq_base) {
+    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->ne[0] % 2 == 0 && k->ne[3] == 1 &&
+        ((k->ne[1] == 1 && k->ne[2] >= 1) || (k->ne[2] == 1 && k->ne[1] >= 1)));
+    GGML_ASSERT(idx->type == GGML_TYPE_I32 && idx->ne[2] == 1 && idx->ne[3] == 1);
+    GGML_ASSERT(ape->type == GGML_TYPE_F32 && ape->ne[0] == k->ne[0]/2 && ape->ne[1] == idx->ne[0]);
+    GGML_ASSERT(norm_w->type == GGML_TYPE_F32 && norm_w->ne[0] == k->ne[0]/2);
+    GGML_ASSERT(eps >= 0.0f && n_rot >= 0 && n_rot <= k->ne[0]/2 && n_rot % 2 == 0);
+    if (pos) {
+        GGML_ASSERT(pos->type == GGML_TYPE_I32 && pos->ne[0] >= idx->ne[1]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k->ne[0]/2, idx->ne[1]);
+
+    result->op     = GGML_OP_HY4_KPOOL;
+    result->src[0] = k;
+    result->src[1] = idx;
+    result->src[2] = ape;
+    result->src[3] = norm_w;
+    result->src[4] = pos;
+    const float params[3] = { eps, (float) n_rot, freq_base };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hy4_cell_list(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * pool_pos,
+        struct ggml_tensor  * pos_q,
+        struct ggml_tensor  * tail_idxs,
+                     int32_t   kpool) {
+    GGML_ASSERT(kpool > 0);
+    GGML_ASSERT(pool_idxs->type == GGML_TYPE_I32 && pool_idxs->ne[0] == kpool && pool_idxs->ne[2] == 1 && pool_idxs->ne[3] == 1);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->ne[1] == score->ne[1] && top_k->ne[2] == 1 && top_k->ne[3] == 1);
+    GGML_ASSERT((score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16) &&
+            score->ne[0] == pool_idxs->ne[1] && score->ne[2] == 1 && score->ne[3] == 1);
+    GGML_ASSERT(pool_pos->type == GGML_TYPE_I32 && pos_q->type == GGML_TYPE_I32);
+    // the position tensors are plane-major: one plane per query and one per pool
+    GGML_ASSERT(pos_q->ne[0] % top_k->ne[1] == 0 && pool_pos->ne[0] % score->ne[0] == 0);
+    GGML_ASSERT(pos_q->ne[0] / top_k->ne[1] == pool_pos->ne[0] / score->ne[0]);
+    GGML_ASSERT(tail_idxs == NULL ||
+            (tail_idxs->type == GGML_TYPE_I32 && tail_idxs->ne[0] == kpool && tail_idxs->ne[1] == top_k->ne[1]));
+
+    const int64_t n_sel = kpool*top_k->ne[0] + (tail_idxs ? kpool : 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_sel + 1, top_k->ne[1]);
+
+    result->op     = GGML_OP_HY4_CELL_LIST;
+    result->src[0] = pool_idxs;
+    result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = pool_pos;
+    result->src[4] = pos_q;
+    result->src[5] = tail_idxs;
+    ggml_set_op_params_i32(result, 0, kpool);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hy4_cell_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cells,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * pool_pos,
+        struct ggml_tensor  * pos_q,
+                     int32_t   kpool,
+                     int32_t   tail,
+                     int32_t   row0) {
+    GGML_ASSERT(kpool > 0 && row0 >= 0);
+    GGML_ASSERT(cells->type == GGML_TYPE_I32 && cells->ne[2] == 1 && cells->ne[3] == 1);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->ne[1] == cells->ne[1] && top_k->ne[2] == 1 && top_k->ne[3] == 1);
+    GGML_ASSERT((score->type == GGML_TYPE_F32 || score->type == GGML_TYPE_F16) &&
+            score->ne[1] == cells->ne[1] && score->ne[2] == 1 && score->ne[3] == 1);
+    GGML_ASSERT(pool_pos->type == GGML_TYPE_I32 && pos_q->type == GGML_TYPE_I32);
+    GGML_ASSERT(pos_q->ne[0] % cells->ne[1] == 0 && pool_pos->ne[0] % score->ne[0] == 0);
+    GGML_ASSERT(pos_q->ne[0] / cells->ne[1] == pool_pos->ne[0] / score->ne[0]);
+    GGML_ASSERT(row0 < cells->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cells->ne[0], cells->ne[1] - row0);
+
+    result->op     = GGML_OP_HY4_CELL_MASK;
+    result->src[0] = cells;
+    result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = pool_pos;
+    result->src[4] = pos_q;
+    ggml_set_op_params_i32(result, 0, kpool);
+    ggml_set_op_params_i32(result, 1, tail);
+    ggml_set_op_params_i32(result, 2, row0);
+
+    return result;
+}
+
+// the DSA layers' MLA cache keeps the first n_card cells on the card and mirrors every
+// row to pinned host memory. The host write runs on the card's stream (a zero-copy store), so a ubatch of the same
+// graph can read its own just-written rows back from the host in the gather.
+struct ggml_tensor * ggml_hy4_kv_store(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_cur,
+        struct ggml_tensor  * idxs,
+        void                 * dst,
+        int64_t                dst_stride) {
+    GGML_ASSERT((k_cur->type == GGML_TYPE_F16 || k_cur->type == GGML_TYPE_F32) && k_cur->ne[2] == 1 && k_cur->ne[3] == 1);
+    GGML_ASSERT((idxs->type == GGML_TYPE_I32 || idxs->type == GGML_TYPE_I64) &&
+            idxs->ne[0] == k_cur->ne[1] && idxs->ne[2] == 1 && idxs->ne[3] == 1);
+    GGML_ASSERT(dst != NULL && dst_stride >= (int64_t) k_cur->ne[0]*sizeof(ggml_fp16_t));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+    result->op     = GGML_OP_HY4_KV_STORE;
+    result->src[0] = k_cur;
+    result->src[1] = idxs;
+    const uintptr_t ptr = (uintptr_t) dst;
+    memcpy(result->op_params + 0, &ptr, sizeof(ptr));
+    memcpy(result->op_params + 2, &dst_stride, sizeof(dst_stride));
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hy4_kv_union(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cells,
+        struct ggml_tensor  * bitmap,
+        struct ggml_tensor  * lookup,
+        int32_t               n_first,
+        int32_t               n_cap) {
+    GGML_ASSERT(cells->type == GGML_TYPE_I32 && cells->ne[2] == 1 && cells->ne[3] == 1);
+    GGML_ASSERT(bitmap->type == GGML_TYPE_I32 && bitmap->ne[1] == 1 && bitmap->ne[2] == 1 && bitmap->ne[3] == 1);
+    GGML_ASSERT(lookup->type == GGML_TYPE_I32 && lookup->ne[1] == 1 && lookup->ne[2] == 1 && lookup->ne[3] == 1);
+    GGML_ASSERT(bitmap->ne[0] == (lookup->ne[0] + 31)/32);
+    GGML_ASSERT(n_first >= 0 && n_cap > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cap + 1);
+
+    result->op     = GGML_OP_HY4_KV_UNION;
+    result->src[0] = cells;
+    result->src[1] = bitmap;
+    result->src[2] = lookup;
+    ggml_set_op_params_i32(result, 0, n_first);
+    ggml_set_op_params_i32(result, 1, n_cap);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hy4_kv_gather(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * union_cells,
+        const void         * src,
+        int64_t              src_stride,
+        int64_t              n_embd,
+        int64_t              n_cap) {
+    GGML_ASSERT(union_cells->type == GGML_TYPE_I32 && (union_cells->ne[0] == n_cap + 1 || union_cells->ne[0] == n_cap));
+    GGML_ASSERT(src != NULL && src_stride >= n_embd*sizeof(ggml_fp16_t));
+    GGML_ASSERT(n_embd > 0 && n_embd % 8 == 0 && n_cap > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, n_cap);
+
+    result->op     = GGML_OP_HY4_KV_GATHER;
+    result->src[0] = union_cells;
+    const uintptr_t ptr = (uintptr_t) src;
+    memcpy(result->op_params + 0, &ptr, sizeof(ptr));
+    memcpy(result->op_params + 2, &src_stride, sizeof(src_stride));
+    ggml_set_op_params_i32(result, 4, union_cells->ne[0] == n_cap + 1 ? 1 : 0);
 
     return result;
 }

@@ -10,9 +10,14 @@
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
 // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
-#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+#if defined(GGML_USE_HIP) || __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
 // returns true only for those quants that benefit from prefetch and false otherwise
 static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
+#if defined(GGML_USE_HIP)
+    // IQ4_XS experts on gfx1151 stream 2.4 GB of weights per decode token; the next K blocks are
+    // needed a few iterations later and the APU has less latency hiding than the card.
+    return type == GGML_TYPE_IQ4_XS;
+#else
     switch (type) {
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q5_0:
@@ -29,10 +34,15 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
         default:
             return false;
     }
+#endif
 }
 
 static __device__ __forceinline__ void mmvq_prefetch_l2(const void * p) {
+#if defined(GGML_USE_HIP)
+    __builtin_prefetch(p, 0, 1);
+#else
     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#endif
 }
 #endif
 
@@ -909,7 +919,7 @@ static __global__ void mul_mat_vec_q(
             // x block quant index when casting the quants to int
             const int kqs = vdr * (tid % (qi/vdr));
 
-#if __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
+#if defined(GGML_USE_HIP) || __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
             // start the next iterations' weight loads early
             if constexpr (mmvq_should_prefetch(type)) {
                 constexpr int pf_dist = 2; // loop iterations, not blocks

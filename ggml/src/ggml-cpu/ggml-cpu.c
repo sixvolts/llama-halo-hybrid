@@ -2139,6 +2139,30 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_HY4_KPOOL:
+            {
+                ggml_compute_forward_hy4_kpool(params, tensor);
+            } break;
+        case GGML_OP_HY4_CELL_LIST:
+            {
+                ggml_compute_forward_hy4_cell_list(params, tensor);
+            } break;
+        case GGML_OP_HY4_CELL_MASK:
+            {
+                ggml_compute_forward_hy4_cell_mask(params, tensor);
+            } break;
+        case GGML_OP_HY4_KV_STORE:
+            {
+                ggml_compute_forward_hy4_kv_store(params, tensor);
+            } break;
+        case GGML_OP_HY4_KV_UNION:
+            {
+                ggml_compute_forward_hy4_kv_union(params, tensor);
+            } break;
+        case GGML_OP_HY4_KV_GATHER:
+            {
+                ggml_compute_forward_hy4_kv_gather(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2327,8 +2351,17 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_QSA_TOP_K:
         case GGML_OP_QSA_HEAD_SUM:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_HY4_KPOOL:
+        case GGML_OP_HY4_CELL_LIST:
+        case GGML_OP_HY4_CELL_MASK:
+        case GGML_OP_HY4_KV_STORE:
+        case GGML_OP_HY4_KV_GATHER:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_HY4_KV_UNION:
+            {
+                n_tasks = 1;
             } break;
         case GGML_OP_REPEAT:
         case GGML_OP_REPEAT_BACK:

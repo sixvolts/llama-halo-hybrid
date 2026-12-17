@@ -2171,6 +2171,9 @@ struct llama_model_hy_v4_flash : public llama_model_base {
         // builds nothing: lets graph_mtp reuse the block helpers below without the trunk
         graph(const llm_graph_params & params) : llm_graph_context(params) {}
 
+        // the DSA attention takes the MLA list kernel, so no dense [n_kv, n_tokens] DSA mask is built
+        bool list_attn = false;
+
         struct hc_pre {
             ggml_tensor * cur;
             ggml_tensor * post;
@@ -2222,7 +2225,10 @@ struct llama_model_hy_v4_flash : public llama_model_base {
                 llm_graph_input_attn_k_dsa_iswa * inp_attn,
                 llm_graph_input_pool * inp_pool,
                 ggml_tensor * kq_mask,
-                int il);
+                int il,
+                ggml_tensor ** cells_out = nullptr,
+                ggml_tensor ** score_out = nullptr,
+                ggml_tensor ** top_k_out = nullptr);
 
         ggml_tensor * build_latent_moe(
                 const llama_model & model,

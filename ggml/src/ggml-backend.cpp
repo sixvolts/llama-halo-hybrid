@@ -1998,6 +1998,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
+        static const bool reserve_log = ggml_env_flag("GGML_SCHED_RESERVE_LOG", false);
+        if (reserve_log) {
+            GGML_LOG_INFO("sched re-reserve: %d nodes, %d splits, backend_ids_changed %d, first '%s' ne[%lld,%lld,%lld]\n",
+                    sched->graph.n_nodes, sched->n_splits, backend_ids_changed,
+                    sched->graph.nodes[0]->name,
+                    (long long) sched->graph.nodes[0]->ne[0], (long long) sched->graph.nodes[0]->ne[1],
+                    (long long) sched->graph.nodes[0]->ne[2]);
+        }
 
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
