@@ -611,6 +611,7 @@ extern "C" {
         GGML_OP_KQ_MASK_BUILD, // attention masks built on the device from per-cell / per-query ints
         GGML_OP_QSA_TOP_K,     // block-level top-k of the qwen4exp QSA indexer
         GGML_OP_QSA_HEAD_SUM,  // the QSA indexer's rectified head sum (+ bias) in one pass
+        GGML_OP_TOP_K_MASK,    // sparse attention mask from per-row top-k picks (upstream's generalized k-pool mask)
         // halo-hybrid ops: end
 
         GGML_OP_COUNT,
@@ -2813,6 +2814,22 @@ extern "C" {
             float                 eps_norm,
             float                 eps_hc,
             int32_t               n_iter);
+
+    // keep the cells of the live picks and the extra cells of each row, set the rest to -inf
+    //   mask:   [n_kv,   m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
+    //   top_k:  [n_top,  m1,  m2,  m3]  i32, picks of each row
+    //   score:  [n_pick, m1,  m2,  m3]  f32 or NULL: a pick is live when its score is above -inf
+    //   blocks: [n_blk,  n_pick]       i32 or NULL: the member cells of each pick, else a pick is a cell
+    //   extra:  [n_extra,m1,  m2,  m3]  i32 or NULL: cells kept without a pick
+    //   result: [n_kv,   m1,  m2,  m3]  same type as mask
+    // picks and cells out of range are skipped
+    GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
 
     // custom operators
 

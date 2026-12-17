@@ -49,6 +49,7 @@ on that line.
 | `LLAMA_MOE_CACHE_DIRECT_IO=0/1` | auto | Override direct I/O (`O_DIRECT`) expert streaming for `--moe-cache-mib` when mmap'd host experts exceed `1.2×` available RAM (`0` = stay on mmap, `1` = force direct I/O; see [docs/moe-cache.md](../docs/moe-cache.md)). |
 | `LLAMA_SHARE_COMPUTE_BUFFERS=0` | on | Share target compute buffers with draft contexts (MTP/DFlash/Eagle3/draft) when both use the same devices and neither uses pipeline parallelism or MoE-cache scratch borrowing (`0` = separate buffers). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
+| `LLAMA_FUSED_TOP_K_MASK=1` | off | Build the sparse-attention mask for Hy4 Flash's pooled indexer in one `TOP_K_MASK` op (a copy of the mask cells of the live picks, instead of `fill` + `get_rows` + `set_rows` + `add`). Falls back to the expanded-cells path if the op lands on a different device than the layer. |
 
 ## Kill switches
 

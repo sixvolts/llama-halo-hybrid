@@ -87,6 +87,10 @@ leaves it on.
 | Fused lightning-indexer scoring for GLM-5.3's DSA layers. | `LLAMA_FUSED_LID_DISABLE=1` |
 | GLM-5.3 DSA indexer pool compressor in one launch. | `GGML_CUDA_NO_KPOOL_COMPRESS=1` |
 
+Opt-in: `LLAMA_FUSED_TOP_K_MASK=1` builds Hy4 Flash's pooled-indexer mask with one `TOP_K_MASK` op instead of
+fill + gather + scatter + add. It is off by default; the backend probe disables it if the op cannot run on the
+layer's device.
+
 ### Gated DeltaNet / KDA
 
 | What | Off switch |

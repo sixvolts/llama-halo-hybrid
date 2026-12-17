@@ -55,6 +55,8 @@ struct llama_cparams {
     bool fused_dsv4_hc_post;
     bool fused_dsv4_hc_mix;    // halo-hybrid: whole prologue (norm + hc_fn + gates + comb + pre) as one op at decode
     bool auto_fhc;
+    bool fused_top_k_mask;   // use fused top-k sparse attention mask (halo-hybrid opt-in)
+    bool auto_ftkm;
     bool no_perf;
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
