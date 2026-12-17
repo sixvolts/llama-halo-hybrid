@@ -1575,40 +1575,46 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
 static constexpr int MMQ_MOE_TILE_LIST_THREADS = 1024;
 static __global__ void mmq_moe_tile_list(const int32_t * __restrict__ expert_bounds, const int n_expert, const int J,
         const int ntx, int32_t * __restrict__ tile_list, const int cap) {
-    __shared__ int scan[MMQ_MOE_TILE_LIST_THREADS];
-    __shared__ int carry;
-    if (threadIdx.x == 0) {
-        carry = 0;
-    }
-    __syncthreads();
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int n_warps   = MMQ_MOE_TILE_LIST_THREADS / warp_size;
+    static_assert(n_warps <= warp_size, "warp_sums scan fits in one warp");
+
+    __shared__ int warp_sums[n_warps];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+
+    int carry = 0;
     for (int e0 = 0; e0 < n_expert; e0 += MMQ_MOE_TILE_LIST_THREADS) {
-        const int e = e0 + threadIdx.x;
+        const int e = e0 + tid;
         int n = 0;
         if (e < n_expert) {
             const int diff = expert_bounds[e + 1] - expert_bounds[e];
             n = min((diff + J - 1) / J, ntx);
         }
-        scan[threadIdx.x] = n;
-        __syncthreads();
-        for (int off = 1; off < MMQ_MOE_TILE_LIST_THREADS; off *= 2) {
-            const int v = threadIdx.x >= off ? scan[threadIdx.x - off] : 0;
-            __syncthreads();
-            scan[threadIdx.x] += v;
-            __syncthreads();
+        const int incl = warp_prefix_inclusive_sum<int, warp_size>(n);
+        if (lane == warp_size - 1) {
+            warp_sums[warp] = incl;
         }
-        const int base = carry + scan[threadIdx.x] - n; // exclusive prefix
+        __syncthreads();
+        if (warp == 0) {
+            const int w = warp_prefix_inclusive_sum<int, warp_size>(lane < n_warps ? warp_sums[lane] : 0);
+            if (lane < n_warps) {
+                warp_sums[lane] = w;
+            }
+        }
+        __syncthreads();
+        const int base = carry + (warp > 0 ? warp_sums[warp - 1] : 0) + incl - n; // exclusive prefix
         for (int t = 0; t < n; ++t) {
             if (base + t < cap) { // never taken: cap bounds the sum, kept as a guard for the launch grid
                 tile_list[base + t] = e | (t << 16);
             }
         }
-        __syncthreads();
-        if (threadIdx.x == MMQ_MOE_TILE_LIST_THREADS - 1) {
-            carry += scan[threadIdx.x];
-        }
+        carry += warp_sums[n_warps - 1];
         __syncthreads();
     }
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         tile_list[cap] = min(carry, cap);
     }
 }
@@ -1667,9 +1673,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         ggml_cuda_pool_alloc<int32_t> tile_list(ctx.pool(id));
         dim3 block_nums = block_nums_xy_tiling;
         if (args.ids_dst && args.nsamples_y == 1 && args.nchannels_y < (1 << 16) && ntx < (1 << 15) && mmq_moe_use_tile_list()) {
-            // sum_e ceil(tokens_e/J) <= ncols_dst/J + n_expert, and never more than the full grid
-            const int64_t cap = std::min<int64_t>((int64_t) ntx * args.nchannels_y,
-                                                  (args.ncols_dst + config.J - 1) / config.J + args.nchannels_y);
+            // sum_e ceil(tokens_e/J) <= min(ntx*n_expert, ceil(ncols_dst/J) + n_expert, ncols_dst)
+            const int64_t cap = std::min<int64_t>({ (int64_t) ntx * args.nchannels_y,
+                                                    (args.ncols_dst + config.J - 1) / config.J + args.nchannels_y,
+                                                    args.ncols_dst });
             tile_list.alloc(cap + 1);
             mmq_moe_tile_list<<<1, MMQ_MOE_TILE_LIST_THREADS, 0, stream>>>
                 (args.expert_bounds, args.nchannels_y, config.J, ntx, tile_list.ptr, cap);

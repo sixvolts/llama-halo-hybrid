@@ -280,8 +280,10 @@ static void launch_mul_mat_q_gate_up(ggml_backend_cuda_context & ctx, const mmq_
     const int nty = (args.nrows_x   + config.I - 1) / config.I;
     const int ntx = (args.ncols_max + config.J - 1) / config.J;
 
-    // sum_e ceil(tokens_e/J) <= ncols_dst/J + n_expert, and never more than the full grid
-    const int64_t cap = std::min<int64_t>((int64_t) ntx * args.nchannels_y, (args.ncols_dst + config.J - 1) / config.J + args.nchannels_y);
+    // sum_e ceil(tokens_e/J) <= min(ntx*n_expert, ceil(ncols_dst/J) + n_expert, ncols_dst)
+    const int64_t cap = std::min<int64_t>({ (int64_t) ntx * args.nchannels_y,
+                                            (args.ncols_dst + config.J - 1) / config.J + args.nchannels_y,
+                                            args.ncols_dst });
     ggml_cuda_pool_alloc<int32_t> tile_list(ctx.pool(id), cap + 1);
     mmq_moe_tile_list<<<1, MMQ_MOE_TILE_LIST_THREADS, 0, stream>>>
         (args.expert_bounds, args.nchannels_y, config.J, ntx, tile_list.ptr, cap);

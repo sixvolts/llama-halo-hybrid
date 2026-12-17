@@ -312,6 +312,74 @@ static __global__ void mm_ids_helper_wide(
     }
 }
 
+// Small-batch sparse variant for high expert counts (e.g. MoE cache banks with > 1024 slots):
+// one block ranks the <= MM_IDS_SMALL_MAX_SLOTS (token, slot) pairs in shared memory and fills
+// expert_bounds[0..n_experts] via binary search, avoiding launching n_experts separate blocks.
+static constexpr int MM_IDS_SMALL_MAX_SLOTS = 512;
+static constexpr int MM_IDS_SMALL_BLOCK     = 512;
+
+__launch_bounds__(MM_IDS_SMALL_BLOCK, 1)
+static __global__ void mm_ids_helper_small(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1,
+        const bool write_inverse) {
+    __shared__ int s_e[MM_IDS_SMALL_MAX_SLOTS];
+    __shared__ int s_sorted_e[MM_IDS_SMALL_MAX_SLOTS];
+    __shared__ int s_n_valid;
+
+    const int tid     = threadIdx.x;
+    const int n_slots = n_tokens * n_expert_used;
+    if (tid == 0) {
+        s_n_valid = 0;
+    }
+
+    int my_it  = 0;
+    int my_iex = 0;
+    int my_e   = INT_MAX;
+    if (tid < n_slots) {
+        my_it  = tid / n_expert_used;
+        my_iex = tid - my_it * n_expert_used;
+        const int e = ids[my_it * si1 + my_iex];
+        if ((unsigned) e < (unsigned) n_experts) {
+            my_e = e;
+        }
+        s_e[tid] = my_e;
+    }
+    __syncthreads();
+
+    if (tid < n_slots && my_e < n_experts) {
+        int r = 0;
+        for (int j = 0; j < n_slots; ++j) {
+            const int ej = s_e[j];
+            r += (ej < my_e) || (ej == my_e && j < tid);
+        }
+        s_sorted_e[r] = my_e;
+        ids_dst[r] = my_it * n_expert_used + my_iex;
+        if (write_inverse) {
+            ids_src1[my_it * n_expert_used + my_iex] = r;
+        } else {
+            ids_src1[r] = my_it * sis1 + my_iex % nchannels_y;
+        }
+        atomicAdd(&s_n_valid, 1);
+    }
+    __syncthreads();
+
+    const int n_valid = s_n_valid;
+    for (int e = tid; e <= n_experts; e += MM_IDS_SMALL_BLOCK) {
+        int lo = 0;
+        int hi = n_valid;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (s_sorted_e[mid] < e) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        expert_bounds[e] = lo;
+    }
+}
+
 static bool mm_ids_helper_use_hist(const int n_experts, const int n_tokens) {
     static const int min_tokens = (int) ggml_env_int("GGML_CUDA_MMID_HIST_MIN", MM_IDS_HIST_MIN_DEFAULT); // 0 disables the histogram kernel
     // the block scan assumes 32-lane warps
@@ -356,6 +424,11 @@ void ggml_cuda_launch_mm_ids_helper(
             default: mm_ids_helper_hist< 0><<<1, MM_IDS_HIST_BLOCK, 0, stream>>>
                 (ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse); break;
         }
+        return;
+    }
+    if (n_experts > MM_IDS_HIST_MAX_EXPERTS && int64_t(n_tokens) * n_expert_used <= MM_IDS_SMALL_MAX_SLOTS) {
+        mm_ids_helper_small<<<1, MM_IDS_SMALL_BLOCK, 0, stream>>>
+            (ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse);
         return;
     }
     if (mm_ids_helper_use_wide(n_tokens)) {
