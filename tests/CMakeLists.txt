@@ -135,6 +135,17 @@ llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35            ARGS ${PROJE
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
+if (LLAMA_BUILD_SERVER)
+    llama_build(test-server-tokenize-cache.cpp)
+    target_include_directories(test-server-tokenize-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-tokenize-cache PRIVATE server-context)
+    llama_test(test-server-tokenize-cache NAME test-server-tokenize-cache ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+    llama_build(test-server-tokenize-cache-bos.cpp)
+    target_include_directories(test-server-tokenize-cache-bos PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-tokenize-cache-bos PRIVATE server-context)
+    llama_test(test-server-tokenize-cache-bos NAME test-server-tokenize-cache-bos ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+endif()
+
 if (NOT WIN32)
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh

@@ -1439,8 +1439,7 @@ private:
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
-            slot.mctx                   = mctx;
-            slot.prompt.tokens.has_mtmd = mctx != nullptr;
+            slot.mctx = mctx;
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
@@ -1943,6 +1942,27 @@ private:
             }
         } else {
             slot.lora = params_base.lora_adapters;
+        }
+
+        // Reuse the selected slot's cached token ids for a prefix whose text matches the
+        // rendered prompt. Re-tokenization alone can pick different ids than the model
+        // generated, which turns the cached prefix into a reprocessed one (issue 16632).
+        if (!task.prompt_text.empty() && !task.tokens.has_mtmd &&
+                task.params.cache_prompt && !slot.prompt.tokens.has_mtmd &&
+                !task.is_parent() && !task.is_child()) {
+            const size_t n_before = task.tokens.size();
+            const llama_tokens cached = slot.prompt.tokens.get_tokens();
+            size_t n_matched = 0;
+            task.tokens = tokenize_with_cache(vocab, task.prompt_text, { cached }, true, true, &n_matched);
+            task.params.message_spans = task.tokens.find_message_spans(task.delimiters);
+            SLT_TRC(slot, "cache tokenization: %zu -> %zu prompt tokens (%zu text chars matched)\n",
+                    n_before, task.tokens.size(), n_matched);
+        }
+
+        // An mmproj alone does not make a prompt multimodal, but a task with media does.
+        // The flag has to survive a prompt_clear() at launch as well as later turns.
+        if (task.tokens.has_mtmd) {
+            slot.prompt.tokens.has_mtmd = true;
         }
 
         // if using alora, make sure it's only a single one requested and active
@@ -2815,6 +2835,37 @@ private:
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    // The prompt checkpoints are saved before the last few prompt tokens, so a turn that
+    // generates a long answer leaves no checkpoint covering it. Save checkpoints every
+    // gen_step tokens and one at the end; otherwise the next turn can only restore the
+    // checkpoint from before the answer and replays the whole answer even when every
+    // generated token is reused by the prompt cache. A checkpoint whose pos_min is too
+    // recent is unusable, so one at the end alone does not help a short follow-up.
+    void checkpoint_generated(server_slot & slot, bool periodic) {
+        static const int gen_step = ggml_env_int("LLAMA_CKPT_GEN_STEP", 512);
+        if (params_base.n_ctx_checkpoints <= 0 || slot.task == nullptr ||
+                slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                !slot.task->params.cache_prompt || slot.stats.n_gen == 0 ||
+                slot.prompt.tokens.empty()) {
+            return;
+        }
+        if (periodic) {
+            if (gen_step <= 0 || slot.stats.n_gen % gen_step != 0) {
+                return;
+            }
+        } else if (slot.stats.n_gen < 64) {
+            return;
+        }
+
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return;
+        }
+
+        create_checkpoint(slot, 0, pos_min, pos_max);
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3757,6 +3808,40 @@ private:
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
+                                const size_t np = (size_t) std::max(0, n_past);
+                                if (np > 4 && np + 20 < slot.prompt.tokens.size() &&
+                                        np + 20 < input_tokens.size()) {
+                                    auto tail = [&](const server_tokens & tokens) {
+                                        llama_tokens out;
+                                        const size_t end = std::min(tokens.size(), np + 40);
+                                        for (size_t i = 0; i < end; ++i) {
+                                            if (tokens[i] != LLAMA_TOKEN_NULL) {
+                                                out.push_back(tokens[i]);
+                                            }
+                                        }
+                                        std::string s = common_detokenize(vocab, out, true);
+                                        return s.size() > 160 ? s.substr(s.size() - 160) : s;
+                                    };
+                                    auto pieces = [&](const server_tokens & tokens) {
+                                        std::ostringstream ss;
+                                        const size_t begin = np > 2 ? np - 2 : 0;
+                                        const size_t end = std::min(tokens.size(), np + 3);
+                                        for (size_t i = begin; i < end; ++i) {
+                                            if (i != begin) ss << ' ';
+                                            if (tokens[i] == LLAMA_TOKEN_NULL) {
+                                                ss << "[mtmd]";
+                                            } else {
+                                                ss << tokens[i] << ":" << common_token_to_piece(vocab, tokens[i], true);
+                                            }
+                                        }
+                                        return ss.str();
+                                    };
+                                    SLT_INF(slot, "cache diverges at %zu/%zu:\n  cache text: %s\n  prompt text: %s\n  cache tokens: %s\n  prompt tokens: %s\n",
+                                            np, slot.prompt.tokens.size(),
+                                            tail(slot.prompt.tokens).c_str(), tail(input_tokens).c_str(),
+                                            pieces(slot.prompt.tokens).c_str(), pieces(input_tokens).c_str());
+                                }
+
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
@@ -4502,6 +4587,7 @@ private:
             const int64_t t_now = ggml_time_us();
 
             slot.stats.n_gen += 1;
+            checkpoint_generated(slot, true);
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -4522,6 +4608,7 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                checkpoint_generated(slot, false);
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -4660,8 +4747,10 @@ private:
                 // TODO: set result.probs
 
                 slot.stats.n_gen += 1;
+                checkpoint_generated(slot, true);
 
                 if (!process_token(result, slot)) {
+                    checkpoint_generated(slot, false);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -4948,7 +5037,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && !files.empty()) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -4969,6 +5058,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            task.prompt_text = prompt.is_string() ? prompt.get<std::string>() : std::string();
+            task.delimiters = delimiters;
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,

@@ -300,6 +300,17 @@ std::vector<server_tokens> tokenize_input_prompts(
                                         bool parse_special,
                                         const mtmd_helper_init_opt & init_opt);
 
+// Tokenize text, reusing cached token ids whose pieces spell its prefix. Re-tokenized
+// prompts otherwise miss the cache when the model generated a token sequence that its
+// tokenizer does not reproduce from the same text (llama.cpp issue 16632).
+server_tokens tokenize_with_cache(
+                                        const llama_vocab * vocab,
+                                        const std::string & text,
+                                        const std::vector<llama_tokens> & cached,
+                                        bool add_special,
+                                        bool parse_special,
+                                        size_t * matched_chars = nullptr);
+
 // tokenize a single prompt, see tokenize_input_prompts() for the supported shapes
 server_tokens tokenize_input_subprompt(
                                         const llama_vocab * vocab,
