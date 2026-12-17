@@ -2998,6 +2998,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
     } else {
+        if (ggml_is_quantized(v->type)) {
+            // non-flash attention materializes the transposed V: dequantize a quantized MLA cache first
+            v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+        }
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 

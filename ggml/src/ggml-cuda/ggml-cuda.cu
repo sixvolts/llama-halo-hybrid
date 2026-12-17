@@ -1002,8 +1002,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    // a clear is a host-visible cache operation that may run while a graph on the backend's own stream is still
+    // in flight (an async decode before a memory reset/restore); order it after that work on every stream
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemset(ctx->dev_ptr, value, buffer->size));
 }
 
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
@@ -7593,15 +7595,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16) &&
                 op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I32 && op->ne[0] <= 4096;
         case GGML_OP_HY4_KV_STORE:
-            return op->type == GGML_TYPE_F32 &&
-                (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
-                (op->src[1]->type == GGML_TYPE_I32 || op->src[1]->type == GGML_TYPE_I64) &&
-                op->src[0]->ne[0] % 8 == 0;
+            {
+                const ggml_type dst_type = (ggml_type) ggml_get_op_params_i32(op, 4);
+                return op->type == GGML_TYPE_F32 &&
+                    (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                    (op->src[1]->type == GGML_TYPE_I32 || op->src[1]->type == GGML_TYPE_I64) &&
+                    (dst_type == GGML_TYPE_F16 || dst_type == GGML_TYPE_Q8_0) &&
+                    op->src[0]->ne[0] % ggml_blck_size(dst_type) == 0;
+            }
         case GGML_OP_HY4_KV_UNION:
             return op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
                 op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_I32;
         case GGML_OP_HY4_KV_GATHER:
-            return op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_I32 && op->ne[0] % 8 == 0;
+            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_Q8_0) &&
+                op->src[0]->type == GGML_TYPE_I32 && op->ne[0] % ggml_blck_size(op->type) == 0;
             {
                 const ggml_tensor * q = op->src[0];
                 const ggml_tensor * k = op->src[1];

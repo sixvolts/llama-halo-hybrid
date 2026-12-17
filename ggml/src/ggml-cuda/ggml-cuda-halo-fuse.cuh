@@ -2982,7 +2982,8 @@ static int ggml_cuda_try_fuse_hy4_mla_kv_prep(ggml_backend_cuda_context * cuda_c
     }
     if (kv_store) {
         if (kv_store->src[0]->ne[0] != 512 + n_rot || kv_store->src[0]->ne[1] != rms->ne[1] ||
-                (kv_store->src[1]->type != GGML_TYPE_I64 && kv_store->src[1]->type != GGML_TYPE_I32)) {
+                (kv_store->src[1]->type != GGML_TYPE_I64 && kv_store->src[1]->type != GGML_TYPE_I32) ||
+                ggml_get_op_params_i32(kv_store, 4) != GGML_TYPE_F16) {
             return 0;
         }
     }

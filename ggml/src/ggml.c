@@ -5674,7 +5674,8 @@ void ggml_flash_attn_ext_set_kq_stream(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL);
     GGML_ASSERT(a->src[5] != NULL && "a streamed cache needs the compact list");
-    GGML_ASSERT(stream->type == GGML_TYPE_F16 && stream->ne[0] == a->src[1]->ne[0]);
+    GGML_ASSERT((stream->type == GGML_TYPE_F16 || stream->type == GGML_TYPE_Q8_0) &&
+            stream->type == a->src[1]->type && stream->ne[0] == a->src[1]->ne[0]);
     GGML_ASSERT(lookup->type == GGML_TYPE_I32 && lookup->ne[2] == 1 && lookup->ne[3] == 1);
     GGML_ASSERT(n_first >= 0 && host_stride > 0 && host_stride % 2 == 0);
 
@@ -7051,11 +7052,14 @@ struct ggml_tensor * ggml_hy4_kv_store(
         struct ggml_tensor  * k_cur,
         struct ggml_tensor  * idxs,
         void                 * dst,
-        int64_t                dst_stride) {
+        int64_t                dst_stride,
+        enum ggml_type         dst_type) {
     GGML_ASSERT((k_cur->type == GGML_TYPE_F16 || k_cur->type == GGML_TYPE_F32) && k_cur->ne[2] == 1 && k_cur->ne[3] == 1);
     GGML_ASSERT((idxs->type == GGML_TYPE_I32 || idxs->type == GGML_TYPE_I64) &&
             idxs->ne[0] == k_cur->ne[1] && idxs->ne[2] == 1 && idxs->ne[3] == 1);
-    GGML_ASSERT(dst != NULL && dst_stride >= (int64_t) k_cur->ne[0]*sizeof(ggml_fp16_t));
+    GGML_ASSERT(dst_type == GGML_TYPE_F16 || dst_type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(k_cur->ne[0] % ggml_blck_size(dst_type) == 0);
+    GGML_ASSERT(dst != NULL && dst_stride >= (int64_t) ggml_row_size(dst_type, k_cur->ne[0]));
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
 
@@ -7065,6 +7069,7 @@ struct ggml_tensor * ggml_hy4_kv_store(
     const uintptr_t ptr = (uintptr_t) dst;
     memcpy(result->op_params + 0, &ptr, sizeof(ptr));
     memcpy(result->op_params + 2, &dst_stride, sizeof(dst_stride));
+    ggml_set_op_params_i32(result, 4, (int32_t) dst_type);
 
     return result;
 }
@@ -7100,12 +7105,14 @@ struct ggml_tensor * ggml_hy4_kv_gather(
         const void         * src,
         int64_t              src_stride,
         int64_t              n_embd,
-        int64_t              n_cap) {
+        int64_t              n_cap,
+        enum ggml_type        dst_type) {
     GGML_ASSERT(union_cells->type == GGML_TYPE_I32 && (union_cells->ne[0] == n_cap + 1 || union_cells->ne[0] == n_cap));
-    GGML_ASSERT(src != NULL && src_stride >= n_embd*sizeof(ggml_fp16_t));
-    GGML_ASSERT(n_embd > 0 && n_embd % 8 == 0 && n_cap > 0);
+    GGML_ASSERT(dst_type == GGML_TYPE_F16 || dst_type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(src != NULL && src_stride >= (int64_t) ggml_row_size(dst_type, n_embd));
+    GGML_ASSERT(n_embd > 0 && n_embd % ggml_blck_size(dst_type) == 0 && n_cap > 0);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, n_cap);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, dst_type, n_embd, n_cap);
 
     result->op     = GGML_OP_HY4_KV_GATHER;
     result->src[0] = union_cells;

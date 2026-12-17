@@ -1998,7 +1998,7 @@ std::vector<ggml_tensor *> llama_kv_cache::cpy_k_stream(ggml_context * ctx, ggml
 
     // the host mirror is authoritative and gets every row; the card write is only for a fully resident ubatch
     res.push_back(ggml_hy4_kv_store(ctx, k_cur, k_idxs, layer.k_host->data,
-            (int64_t) ggml_row_size(layer.k_host->type, n_embd_gqa)));
+            (int64_t) ggml_row_size(layer.k_host->type, n_embd_gqa), layer.k_host->type));
 
     if (card) {
         ggml_tensor * k = ggml_reshape_2d(ctx, layer.k, n_embd_gqa, n_card*n_stream);

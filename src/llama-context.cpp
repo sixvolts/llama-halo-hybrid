@@ -5738,8 +5738,20 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4) && params.type_k != params.type_v) {
+    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4) && params.type_k != params.type_v &&
+            model->arch != LLM_ARCH_HY_V4_FLASH && model->arch != LLM_ARCH_HY_V4_FLASH_DFLY2) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+        return nullptr;
+    }
+
+    if (model->arch == LLM_ARCH_HY_V4_FLASH && ggml_is_quantized(params.type_k) &&
+            params.type_k != GGML_TYPE_Q8_0) {
+        LLAMA_LOG_ERROR("%s: hy_v4_flash supports an f16 or q8_0 MLA K cache, got %s\n", __func__, ggml_type_name(params.type_k));
+        return nullptr;
+    }
+    if (model->arch == LLM_ARCH_HY_V4_FLASH && ggml_is_quantized(params.type_k) &&
+            params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        LLAMA_LOG_ERROR("%s: the hy_v4_flash quantized MLA cache requires flash attention (-fa on)\n", __func__);
         return nullptr;
     }
 
@@ -6126,6 +6138,14 @@ size_t llama_dfly2_target_k_stride(llama_context * ctx) {
     auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
     auto * dsa = iswa ? iswa->get_dsa() : nullptr;
     return dsa && dsa->get_mla() ? dsa->get_mla()->get_stream_stride() : 0;
+}
+
+ggml_type llama_dfly2_target_k_type(llama_context * ctx, int32_t il) {
+    auto * mem = llama_get_memory(ctx);
+    auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
+    auto * dsa = iswa ? iswa->get_dsa() : nullptr;
+    ggml_tensor * k = dsa && dsa->get_mla() ? dsa->get_mla()->get_k_storage(il) : nullptr;
+    return k ? k->type : GGML_TYPE_F16;
 }
 
 bool llama_dfly2_target_streamed(llama_context * ctx) {

@@ -2952,15 +2952,17 @@ extern "C" {
             int32_t               n_out);
 
     // KV streaming, host-resident cache:
-    //   k_cur:   [n_embd, n_tokens] f16, contiguous rows (the ubatch's new K rows)
+    //   k_cur:   [n_embd, n_tokens] f32/f16, contiguous rows (the ubatch's new K rows)
     //   idxs:    [n_tokens]         i32, absolute cell ids
     //   result:  [1] f32, an ordering token; the rows are written to dst (pinned host memory, dst_stride bytes per row)
+    //   dst_type: f16 or q8_0 (the host mirror's row type)
     GGML_API struct ggml_tensor * ggml_hy4_kv_store(
             struct ggml_context * ctx,
             struct ggml_tensor  * k_cur,
             struct ggml_tensor  * idxs,
             void                 * dst,
-            int64_t                dst_stride);
+            int64_t                dst_stride,
+            enum ggml_type         dst_type);
 
     //   cells:   [carry + 1, n_tokens] i32, the compact cell list (count at [0])
     //   bitmap:  [ceil(n_kv/32)]       i32, cleared by the op, then one bit per picked cell >= n_first
@@ -2975,14 +2977,16 @@ extern "C" {
             int32_t               n_cap);
 
     //   union_cells: [cap + 1] i32, [count, cells...]; or [cap] i32, a plain cell list (all rows read)
-    //   result:      [n_embd, cap] f16, row i is the host cache's row of entry i (rows past count are stale)
+    //   result:      [n_embd, cap] dst_type, row i is the host cache's row of entry i (rows past count are stale)
+    //   dst_type:    f16 or q8_0 (the host mirror's row type)
     GGML_API struct ggml_tensor * ggml_hy4_kv_gather(
             struct ggml_context * ctx,
             struct ggml_tensor  * union_cells,
             const void         * src,
             int64_t              src_stride,
             int64_t              n_embd,
-            int64_t              n_cap);
+            int64_t              n_cap,
+            enum ggml_type        dst_type);
 
 
     // custom operators

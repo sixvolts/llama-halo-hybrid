@@ -10454,6 +10454,22 @@ struct test_leaky_relu : public test_case {
     }
 };
 
+
+// a pinned host buffer the GPU can read in the KV streaming tests (falls back to ordinary memory on CPU-only runs)
+static ggml_backend_buffer_ptr test_alloc_host_buffer(size_t size) {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    if (dev) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        if (buft) {
+            return ggml_backend_buffer_ptr(ggml_backend_buft_alloc_buffer(buft, size));
+        }
+    }
+    return nullptr;
+}
+
 // GGML_OP_FLASH_ATTN_EXT
 struct test_flash_attn_ext : public test_case {
     const int64_t hsk; // K head size
@@ -10482,11 +10498,15 @@ struct test_flash_attn_ext : public test_case {
                             // (a shared KV pool's per-sequence span: strided rows)
     const bool kq_list; // walk a prebuilt compact cell list instead of the sparse mask (mask is NULL)
     const bool kv_stream; // rows past n_first come from the gathered stream (kq_lookup)
+    const bool kv_host;   // past n_first read the host fallback rows (kq_lookup == -1)
+    ggml_backend_buffer_ptr host_buf;
+    std::vector<uint8_t> host_store;
+    void * host_ptr = nullptr;
 
     std::string vars() override {
         return VARS_TO_STR17(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max)
             + (qsa_mask ? ",qsa_mask=1" : "") + (mask_off ? ",mask_off=" + std::to_string(mask_off) : "")
-            + (kq_list ? ",kq_list=1" : "") + (kv_stream ? ",kv_stream=1" : "")
+            + (kq_list ? ",kq_list=1" : "") + (kv_stream ? ",kv_stream=1" : "") + (kv_host ? ",kv_host=1" : "")
             + (q_permute != std::array<int32_t, 4>{0, 1, 2, 3} ? ",q_permute" : "");
     }
 
@@ -10505,9 +10525,9 @@ struct test_flash_attn_ext : public test_case {
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                         ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3},
                         bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, bool qsa_mask = false, int64_t mask_off = 0,
-                        std::array<int32_t, 4> q_permute = {0, 1, 2, 3}, bool kq_list = false, bool kv_stream = false)
+                        std::array<int32_t, 4> q_permute = {0, 1, 2, 3}, bool kq_list = false, bool kv_stream = false, bool kv_host = false)
         : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
-          type_K(type_K), type_V(type_V), permute(permute), q_permute(q_permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), qsa_mask(qsa_mask), mask_off(mask_off), kq_list(kq_list), kv_stream(kv_stream) {}
+          type_K(type_K), type_V(type_V), permute(permute), q_permute(q_permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), qsa_mask(qsa_mask), mask_off(mask_off), kq_list(kq_list), kv_stream(kv_stream), kv_host(kv_host) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
@@ -10584,10 +10604,20 @@ struct test_flash_attn_ext : public test_case {
         ggml_tensor * lkp  = nullptr;
         if (kv_stream) {
             GGML_ASSERT(kq_list && k != nullptr);
-            strm = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, hsk, n_kv_max);
+            strm = ggml_new_tensor_2d(ctx, type_K, hsk, n_kv_max);
             ggml_set_name(strm, "strm");
             lkp = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
             ggml_set_name(lkp, "lkp");
+            if (kv_host) {
+                const size_t bytes = ggml_row_size(type_K, hsk) * kv;
+                host_buf = test_alloc_host_buffer(bytes);
+                if (host_buf) {
+                    host_ptr = ggml_backend_buffer_get_base(host_buf.get());
+                } else {
+                    host_store.resize(bytes);
+                    host_ptr = host_store.data();
+                }
+            }
         }
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, kq_list ? nullptr : m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
@@ -10595,7 +10625,7 @@ struct test_flash_attn_ext : public test_case {
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_flash_attn_ext_set_kq_list(out, lst);
         if (kv_stream) {
-            ggml_flash_attn_ext_set_kq_stream(out, strm, lkp, kv/2, nullptr, k->nb[1]);
+            ggml_flash_attn_ext_set_kq_stream(out, strm, lkp, kv/2, host_ptr, k->nb[1]);
         }
         ggml_prec_set_acc(out, prec);
         ggml_set_name(out, "out");
@@ -10624,15 +10654,25 @@ struct test_flash_attn_ext : public test_case {
                 // deliberately not the K rows: a wrong row mapping in either implementation shows up as a mismatch
                 init_tensor_uniform(t, -2.0f, 2.0f);
             } else if (strcmp(t->name, "lkp") == 0) {
-                // cells past n_first name a stream row; the entries below n_first are never read
+                // cells past n_first name a stream row; the entries below n_first are never read. In the host
+                // fallback case they name the host rows instead (-1).
                 std::vector<int32_t> data(t->ne[0]);
                 for (int64_t c = 0; c < t->ne[0]; ++c) {
-                    data[c] = c >= kv/2 ? (int32_t) ((c*7) % n_kv_max) : 0;
+                    data[c] = c >= kv/2 ? (kv_host ? -1 : (int32_t) ((c*7) % n_kv_max)) : 0;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
+        }
+        if (host_ptr != nullptr) {
+            std::vector<float> hv((size_t) kv*hsk);
+            std::mt19937 gen(0x8BA7);
+            std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+            for (auto & v : hv) {
+                v = dist(gen);
+            }
+            ggml_quantize_chunk(type_K, hv.data(), host_ptr, 0, kv, hsk, nullptr);
         }
     }
 
@@ -11315,6 +11355,91 @@ struct test_hy4_kv_union : public test_case {
             } else {
                 // the bitmap is cleared by the op; the lookup is written only for marked cells
                 init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
+
+// GGML_OP_HY4_KV_STORE writes the ubatch rows to the pinned host cache and
+// GGML_OP_HY4_KV_GATHER copies the picked rows out, for both the f16 and the q8_0 MLA cache row types
+struct test_hy4_kv_store_gather : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int64_t n_gather;
+    const ggml_type type;
+    const bool idx64;
+    ggml_tensor * store_node = nullptr;
+    ggml_backend_buffer_ptr host_buf;
+    std::vector<uint8_t> host_store;
+    void * host_ptr = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override { return ggml_op_desc(t); }
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, n_gather, type) + (idx64 ? ",idx64=1" : "");
+    }
+    double max_err() override { return type == GGML_TYPE_Q8_0 ? 1e-2 : 1e-6; }
+
+    test_hy4_kv_store_gather(int64_t n_embd, int64_t n_tokens, int64_t n_gather, ggml_type type, bool idx64 = false)
+        : n_embd(n_embd), n_tokens(n_tokens), n_gather(n_gather), type(type), idx64(idx64) {}
+
+    std::vector<ggml_tensor *> expand_first() override { return { store_node }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_param(src);
+        ggml_set_name(src, "src");
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, idx64 ? GGML_TYPE_I64 : GGML_TYPE_I32, n_tokens);
+        ggml_set_param(idxs);
+        ggml_set_name(idxs, "idxs");
+
+        const size_t row_size = ggml_row_size(type, n_embd);
+        const size_t bytes = row_size * n_tokens;
+        host_buf = test_alloc_host_buffer(bytes);
+        if (host_buf) {
+            host_ptr = ggml_backend_buffer_get_base(host_buf.get());
+        } else {
+            host_store.resize(bytes);
+            host_ptr = host_store.data();
+        }
+
+        store_node = ggml_hy4_kv_store(ctx, src, idxs, host_ptr, row_size, type);
+        ggml_set_name(store_node, "store");
+
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_gather + 1);
+        ggml_set_param(cells);
+        ggml_set_name(cells, "cells");
+
+        ggml_tensor * out = ggml_hy4_kv_gather(ctx, cells, host_ptr, row_size, n_embd, n_gather, type);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "src") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "idxs") == 0) {
+                std::vector<int64_t> data64;
+                std::vector<int32_t> data32;
+                if (idx64) {
+                    data64.resize(n_tokens);
+                    for (int64_t i = 0; i < n_tokens; ++i) data64[i] = i;
+                    ggml_backend_tensor_set(t, data64.data(), 0, data64.size()*sizeof(int64_t));
+                } else {
+                    data32.resize(n_tokens);
+                    for (int64_t i = 0; i < n_tokens; ++i) data32[i] = (int32_t) (n_tokens - 1 - i);
+                    ggml_backend_tensor_set(t, data32.data(), 0, data32.size()*sizeof(int32_t));
+                }
+            } else if (strcmp(t->name, "cells") == 0) {
+                std::vector<int32_t> data(n_gather + 1);
+                data[0] = (int32_t) n_gather;
+                for (int64_t i = 0; i < n_gather; ++i) {
+                    data[1 + i] = (int32_t) ((i*3 + 1) % n_tokens);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
             }
         }
     }
@@ -13759,6 +13884,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hy4_kv_union(2048, 8, 2048, 512, 1024));
     test_cases.emplace_back(new test_hy4_kv_union(4096, 64, 256, 0, 4096));
     test_cases.emplace_back(new test_hy4_kv_union(1024, 3, 512, 1024, 4096));
+    // Q: HY4_KV_STORE / HY4_KV_GATHER round trip for f16 and q8_0 rows (the MLA cache row types)
+    test_cases.emplace_back(new test_hy4_kv_store_gather(576, 8, 7, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_hy4_kv_store_gather(576, 8, 7, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_hy4_kv_store_gather(576, 8, 7, GGML_TYPE_Q8_0, false));
+    test_cases.emplace_back(new test_hy4_kv_store_gather(576, 3, 3, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_hy4_kv_store_gather(512, 8, 7, GGML_TYPE_Q8_0, true));
     // Hy4 decode glue fusions (normal RoPE + M-RoPE, trunk + draft)
     for (bool mrope : {false, true}) {
         for (int64_t nt : {1, 5}) {
@@ -16537,40 +16668,47 @@ static bool run_fa_mla64_slice(ggml_backend_t backend, ggml_backend_t backend_cp
         return true;
     }
     printf("Running FLASH_ATTN_EXT MLA64 slice\n");
-    struct shape_t { int heads, kv, n_kv_max, nb; bool sinks; std::array<int32_t, 4> q_permute; bool list; bool stream; };
-    // { heads, kv, n_kv_max, n_tokens, sinks, q_permute, prebuilt list, streamed cache }
+    struct shape_t { int heads, kv, n_kv_max, nb; bool sinks; std::array<int32_t, 4> q_permute; bool list; bool stream; ggml_type type_K; bool host; };
+    // { heads, kv, n_kv_max, n_tokens, sinks, q_permute, prebuilt list, streamed cache, K type, host fallback }
     const shape_t shapes[] = {
-        { 32,  512,   0, 16, true,  {0, 1, 2, 3}, false, false }, { 32, 4096, 128, 16, false, {0, 1, 2, 3}, false, false },
-        { 64,  512,   0, 16, true,  {0, 1, 2, 3}, false, false }, { 64, 4096, 128, 16, true,  {0, 1, 2, 3}, false, false },
-        { 64,  512,   0, 16, true,  {0, 2, 1, 3}, false, false }, { 32,  512, 128, 16, false, {0, 2, 1, 3}, false, false },
-        { 64,  512, 128, 16, true,  {0, 2, 1, 3}, false, false }, { 32, 4096, 128, 16, false, {0, 2, 1, 3}, false, false },
+        { 32,  512,   0, 16, true,  {0, 1, 2, 3}, false, false, GGML_TYPE_F16, false }, { 32, 4096, 128, 16, false, {0, 1, 2, 3}, false, false, GGML_TYPE_F16, false },
+        { 64,  512,   0, 16, true,  {0, 1, 2, 3}, false, false, GGML_TYPE_F16, false }, { 64, 4096, 128, 16, true,  {0, 1, 2, 3}, false, false, GGML_TYPE_F16, false },
+        { 64,  512,   0, 16, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false }, { 32,  512, 128, 16, false, {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false },
+        { 64,  512, 128, 16, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false }, { 32, 4096, 128, 16, false, {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false },
         // the sparse verify batch, below the dense min_q: one query per token over the picked cells; the one-query
         // case and the 4096/2048 one (cache under 4x the bound) pin the gate and stay on MMA
-        { 32, 4096,  512,  1, true,  {0, 2, 1, 3}, false, false }, { 32, 4096,  512,  2, true,  {0, 1, 2, 3}, false, false },
-        { 32, 4096,  512,  4, false, {0, 2, 1, 3}, false, false }, { 32, 4096,  512,  7, true,  {0, 2, 1, 3}, false, false },
-        { 32, 4096, 2048,  7, true,  {0, 2, 1, 3}, false, false }, { 64, 4096,  512,  8, true,  {0, 2, 1, 3}, false, false },
-        { 32, 16384, 2048,  8, true,  {0, 2, 1, 3}, false, false }, { 32, 16384, 2048,  8, false, {0, 2, 1, 3}, false, false },
-        { 32, 49152, 2048,  7, true,  {0, 2, 1, 3}, false, false },
+        { 32, 4096,  512,  1, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false }, { 32, 4096,  512,  2, true,  {0, 1, 2, 3}, false, false, GGML_TYPE_F16, false },
+        { 32, 4096,  512,  4, false, {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false }, { 32, 4096,  512,  7, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false },
+        { 32, 4096, 2048,  7, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false }, { 64, 4096,  512,  8, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false },
+        { 32, 16384, 2048,  8, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false }, { 32, 16384, 2048,  8, false, {0, 2, 1, 3}, false, false, GGML_TYPE_F16, false },
+        { 32, 49152, 2048,  7, true,  {0, 2, 1, 3}, false, false , GGML_TYPE_F16, false },
         // the graph's prebuilt cell list replaces the sparse mask; the CPU reference walks the same list
-        { 32, 49152, 2048,  7, true,  {0, 2, 1, 3}, true, false },
-        { 64, 16384, 2048,  8, true,  {0, 2, 1, 3}, true, false },
-        { 32, 16384, 2048, 16, true,  {0, 2, 1, 3}, true, false },
+        { 32, 49152, 2048,  7, true,  {0, 2, 1, 3}, true, false , GGML_TYPE_F16, false },
+        { 64, 16384, 2048,  8, true,  {0, 2, 1, 3}, true, false , GGML_TYPE_F16, false },
+        { 32, 16384, 2048, 16, true,  {0, 2, 1, 3}, true, false , GGML_TYPE_F16, false },
         // the streamed cache, rows past n_first through the lookup into the stream (the one-query call is what
         // the streamed graph runs at any row count)
-        { 32, 16384, 2048,  1, true,  {0, 2, 1, 3}, true, true },
-        { 32, 16384, 2048,  2, true,  {0, 1, 2, 3}, true, true },
-        { 32, 16384, 2048,  7, false, {0, 2, 1, 3}, true, true },
-        { 64, 16384, 2048,  8, true,  {0, 2, 1, 3}, true, true },
+        { 32, 16384, 2048,  1, true,  {0, 2, 1, 3}, true, true , GGML_TYPE_F16, false },
+        { 32, 16384, 2048,  2, true,  {0, 1, 2, 3}, true, true , GGML_TYPE_F16, false },
+        { 32, 16384, 2048,  7, false, {0, 2, 1, 3}, true, true , GGML_TYPE_F16, false },
+        { 64, 16384, 2048,  8, true,  {0, 2, 1, 3}, true, true , GGML_TYPE_F16, false },
+        // Q: q8_0 MLA rows, the model's launch shape; stream-mapped and host-fallback reads
+        { 32, 16384, 2048,  7, true,  {0, 2, 1, 3}, true, true, GGML_TYPE_Q8_0, false },
+        { 64, 16384, 2048,  8, true,  {0, 2, 1, 3}, true, true, GGML_TYPE_Q8_0, false },
+        { 32, 16384, 2048,  7, true,  {0, 2, 1, 3}, true, true, GGML_TYPE_Q8_0, true  },
+        { 64, 16384, 2048,  8, true,  {0, 2, 1, 3}, true, true, GGML_TYPE_Q8_0, true  },
+        { 32, 16384, 2048, 16, true,  {0, 2, 1, 3}, true, false, GGML_TYPE_Q8_0, false },
+        { 64, 16384, 2048,  7, true,  {0, 2, 1, 3}, false, false, GGML_TYPE_Q8_0, false },
     };
     int n_run = 0, n_fail = 0;
     for (auto s : shapes) {
         test_flash_attn_ext tc(576, 512, 1, { s.heads, 1 }, s.kv, s.nb,
-            /*mask=*/true, s.sinks, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
-            /*permute=*/{0, 1, 2, 3}, /*kv_view=*/true, /*v_is_view_of_k=*/true, s.n_kv_max, /*qsa_mask=*/false, /*mask_off=*/0, s.q_permute, s.list, s.stream);
+            /*mask=*/true, s.sinks, 0.0f, 0.0f, GGML_PREC_F32, s.type_K, s.type_K,
+            /*permute=*/{0, 1, 2, 3}, /*kv_view=*/true, /*v_is_view_of_k=*/true, s.n_kv_max, /*qsa_mask=*/false, /*mask_off=*/0, s.q_permute, s.list, s.stream, s.host);
         const auto st = tc.eval(backend, backend_cpu, "FLASH_ATTN_EXT", nullptr);
         if (st == test_status_t::FAIL) {
-            printf("  FAIL mla64: heads=%d kv=%d n_kv_max=%d nb=%d sinks=%d q_permute=%d%d%d%d list=%d stream=%d\n", s.heads, s.kv, s.n_kv_max, s.nb, (int) s.sinks,
-                s.q_permute[0], s.q_permute[1], s.q_permute[2], s.q_permute[3], (int) s.list, (int) s.stream);
+            printf("  FAIL mla64: heads=%d kv=%d n_kv_max=%d nb=%d sinks=%d q_permute=%d%d%d%d list=%d stream=%d type=%s host=%d\n", s.heads, s.kv, s.n_kv_max, s.nb, (int) s.sinks,
+                s.q_permute[0], s.q_permute[1], s.q_permute[2], s.q_permute[3], (int) s.list, (int) s.stream, ggml_type_name(s.type_K), (int) s.host);
             n_fail++;
         }
         n_run++;

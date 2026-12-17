@@ -1297,7 +1297,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
                     (int32_t) k_first, (int32_t) n_cap);
             cb(un, "dsa_cell_union", il);
 
-            k_stream = ggml_hy4_kv_gather(ctx0, un, k_host, k_stride, k->ne[0], n_cap);
+            k_stream = ggml_hy4_kv_gather(ctx0, un, k_host, k_stride, k->ne[0], n_cap, k->type);
             cb(k_stream, "dsa_k_stream", il);
         }
 

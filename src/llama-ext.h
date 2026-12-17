@@ -172,6 +172,7 @@ LLAMA_API bool llama_dfly2_target_streamed(struct llama_context * ctx);
 // copying the whole host cache into its graph
 LLAMA_API const void * llama_dfly2_target_k_host(struct llama_context * ctx, int32_t il);
 LLAMA_API size_t       llama_dfly2_target_k_stride(struct llama_context * ctx);
+LLAMA_API enum ggml_type llama_dfly2_target_k_type(struct llama_context * ctx, int32_t il);
 // the tapped layer's card-resident K buffer type (the tap tensors share its device)
 LLAMA_API ggml_backend_buffer_type_t llama_dfly2_target_k_buft(struct llama_context * ctx, int32_t il);
 

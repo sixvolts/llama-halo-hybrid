@@ -56,16 +56,16 @@ static __global__ void mla_q_to_f16(const float * __restrict__ Q, half * __restr
 // one block per query leaves most of the GPU idle while each block walks its whole list serially: the walk is cut
 // into n_seg consecutive segments, one block each, and mla_merge combines the partial softmaxes. n_seg == 1 is the
 // single-block walk that writes dst itself.
-template <int HEADS>
+template <int HEADS, bool KQ8>
 static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
-        const half * __restrict__ Q16, const half * __restrict__ K, const half * __restrict__ mask,
+        const half * __restrict__ Q16, const char * __restrict__ K, const half * __restrict__ mask,
         const int32_t * __restrict__ lists, const float * __restrict__ sinks, float * __restrict__ dst,
         const float scale, const int n_kv, const int list_stride, const bool sparse,
         const int64_t nbk1, const int64_t nb31, const int64_t nbd1, const int64_t nbd2,
         // KV streaming: list cells below n_first are rows of K, the rest are rows of K_stream (lookup[cell]) or,
         // when the cell did not fit the stream's cap (lookup[cell] == -1), rows of the host cache
-        const half    * __restrict__ K_stream, const int32_t * __restrict__ lookup,
-        const int32_t   n_first,             const half    * __restrict__ K_host,
+        const char    * __restrict__ K_stream, const int32_t * __restrict__ lookup,
+        const int32_t   n_first,               const char    * __restrict__ K_host,
         // the segment split: this block walks segment blockIdx.y of the list; n_seg > 1 writes, per query and
         // segment, acc(512) to partials (skipped when no tile was live) and [m, l, live, 0] to meta (the sink counts once, in segment 0)
         const int n_seg, float * __restrict__ partials, float * __restrict__ meta) {
@@ -76,7 +76,7 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
     __shared__ float part[4][HEADS][kMlaKeys];
     __shared__ int32_t rows[kMlaKeys];
     __shared__ half mval[kMlaKeys];   // the mask entry of each key of the tile
-    __shared__ const half * rowbase[kMlaKeys];
+    __shared__ const char * rowbase[kMlaKeys];
     __shared__ float m_s[HEADS], l_s[HEADS], alpha_s[HEADS];
 
     const int tid = threadIdx.x;
@@ -128,7 +128,7 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
             } else if (j0 + tid < n_kv) {
                 k = j0 + tid;
             }
-            const half * base = K;
+            const char * base = K;
             if (k >= 0 && lookup != nullptr && k >= n_first) {
                 const int32_t pos = lookup[k];
                 if (pos >= 0) {
@@ -158,7 +158,8 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
         }
         any_live = true;
 
-        // Stage 16 keys x 576 halves, one aligned 16-byte group per load.
+        // Stage 16 keys x 576 halves: one aligned 16-byte group per load for an f16 cache row, or 18
+        // q8_0 blocks dequantized into the same shared tile for a quantized row.
         constexpr int kVecLoads = kMlaKeys * (kMlaDk/8);
 #pragma unroll
         for (int i = tid; i < kVecLoads; i += kThreads) {
@@ -166,7 +167,24 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
             const int c = (i % (kMlaDk/8)) * 8;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (rows[r] >= 0) {
-                v = *reinterpret_cast<const uint4 *>(rowbase[r] + int64_t(rows[r])*nbk1 + c);
+                if constexpr (!KQ8) {
+                    v = *reinterpret_cast<const uint4 *>(rowbase[r] + int64_t(rows[r])*nbk1 + c*sizeof(half));
+                } else {
+                    const int blk = c / QK8_0;
+                    const int off = c - blk*QK8_0;
+                    const char * bp = rowbase[r] + int64_t(rows[r])*nbk1 + (int64_t) blk*sizeof(block_q8_0);
+                    const block_q8_0 * b = (const block_q8_0 *) bp;
+                    const float d = b->d;
+                    const uint16_t * q16 = (const uint16_t *) (b->qs + off);
+                    half h[8];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint16_t w = q16[j];
+                        h[2*j + 0] = __float2half(d * (float) (int8_t) (w & 0xff));
+                        h[2*j + 1] = __float2half(d * (float) (int8_t) (w >> 8));
+                    }
+                    v = *reinterpret_cast<const uint4 *>(h);
+                }
             }
             *reinterpret_cast<uint4 *>(&kt[r*kMlaDk + c]) = v;
         }
@@ -430,7 +448,7 @@ static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
     if (streamed) {
         stream_first = ggml_get_op_params_i32(dst, 5);
         if (lookup == nullptr || lookup->type != GGML_TYPE_I32 || lookup->ne[0] < stream_first ||
-                stream->type != GGML_TYPE_F16 || stream->ne[0] != dst->src[1]->ne[0] ||
+                stream->type != dst->src[1]->type || stream->ne[0] != dst->src[1]->ne[0] ||
                 stream->nb[1] != dst->src[1]->nb[1] || host_stride != dst->src[1]->nb[1]) {
             return false;
         }
@@ -448,8 +466,8 @@ static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
     const bool list_ok = list == nullptr ||
         (n_kv_max > 0 && list->type == GGML_TYPE_I32 && list->ne[0] >= 2 && list->ne[2] == 1 && list->ne[3] == 1 &&
          (list->ne[1] == 1 || list->ne[1] == Q->ne[1]));
-    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 ||
-            dst->type != GGML_TYPE_F32 || !mask_ok || !list_ok ||
+    if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) ||
+            V->type != K->type || dst->type != GGML_TYPE_F32 || !mask_ok || !list_ok ||
             Q->ne[0] != kMlaDk || K->ne[0] != kMlaDk || V->ne[0] != kMlaDv ||
             (Q->ne[2] != 32 && Q->ne[2] != 64) || K->ne[2] != 1 || V->ne[2] != 1 ||
             Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || K->ne[1] == 0 ||
@@ -464,8 +482,9 @@ static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
     const bool q_layout_ok = Q->nb[0] == sizeof(float) &&
         ((Q->nb[2] == kMlaDk*sizeof(float) && Q->nb[1] == (int64_t) Q->ne[2]*Q->nb[2]) ||
          (Q->nb[1] == kMlaDk*sizeof(float) && Q->nb[2] == (int64_t) Q->ne[1]*Q->nb[1]));
-    const bool final_ok = q_layout_ok && K->nb[0] == sizeof(half) && V->nb[0] == sizeof(half) &&
-        K->nb[1] == kMlaDk*sizeof(half) &&
+    const bool final_ok = q_layout_ok && K->nb[0] == ggml_type_size(K->type) &&
+        V->nb[0] == ggml_type_size(V->type) &&
+        K->nb[1] == ggml_row_size(K->type, kMlaDk) && V->nb[1] == K->nb[1] &&
         (mask == nullptr || (mask->nb[0] == sizeof(half) && (uintptr_t) mask->data % 16 == 0)) &&
         (list == nullptr || (list->nb[0] == sizeof(int32_t) && (uintptr_t) list->data % 4 == 0)) &&
         dst->nb[0] == sizeof(float) && dst->nb[1] == kMlaDv*sizeof(float) &&
@@ -530,9 +549,10 @@ static bool ggml_cuda_flash_attn_ext_mla64(ggml_backend_cuda_context & ctx, ggml
     }
 
     const int64_t nb31 = mask ? mask->nb[1]/sizeof(half) : 0;
-    const half                * k_stream = stream ? (const half *) stream->data : nullptr;
+    const char                * k_stream = stream ? (const char *) stream->data : nullptr;
     const int32_t             * k_lookup = lookup ? (const int32_t *) lookup->data : nullptr;
-    const half                * k_host   = stream ? (const half *) host_ptr : nullptr;
+    const char                * k_host   = stream ? (const char *) host_ptr : nullptr;
+    const bool                  k_q8     = K->type == GGML_TYPE_Q8_0;
 
     // one block per query per segment: a decode or verify batch (1-16 queries) is cut so the blocks fill the GPU,
     // two 16-key tiles per segment at least; a prefill batch has queries enough and keeps the single-block walk
@@ -549,17 +569,33 @@ static bool ggml_cuda_flash_attn_ext_mla64(ggml_backend_cuda_context & ctx, ggml
     float * meta_ptr = n_seg > 1 ? part.ptr + n_acc : nullptr;
     const auto launch = ggml_cuda_kernel_launch_params(dim3(n_q, n_seg, 1), dim3(heads*8, 1, 1), 0, ctx.stream());
     if (heads == 64) {
-        ggml_cuda_kernel_launch(flash_attn_mla64<64>, launch, q16_ptr, (const half *) K->data,
-            mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
-            (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
-            K->nb[1]/sizeof(half), nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
-            k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        if (k_q8) {
+            ggml_cuda_kernel_launch(flash_attn_mla64<64, true>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        } else {
+            ggml_cuda_kernel_launch(flash_attn_mla64<64, false>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        }
     } else {
-        ggml_cuda_kernel_launch(flash_attn_mla64<32>, launch, q16_ptr, (const half *) K->data,
-            mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
-            (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
-            K->nb[1]/sizeof(half), nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
-            k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        if (k_q8) {
+            ggml_cuda_kernel_launch(flash_attn_mla64<32, true>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        } else {
+            ggml_cuda_kernel_launch(flash_attn_mla64<32, false>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        }
     }
     if (n_seg > 1) {
         block_q8_1 * v_q8 = nullptr;

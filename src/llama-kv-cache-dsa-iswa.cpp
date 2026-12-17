@@ -67,10 +67,14 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             v_trans, offload, unified, size_dsa, n_seq_max, n_pad,
             0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse);
 
+    // hy_v4_flash: -ctk q8_0 reaches the MLA cache only; the 30 sliding-window layers stay F16
+    const ggml_type type_k_swa = model.arch == LLM_ARCH_HY_V4_FLASH ? GGML_TYPE_F16 : type_k;
+    const ggml_type type_v_swa = model.arch == LLM_ARCH_HY_V4_FLASH ? GGML_TYPE_F16 : type_v;
+
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, hparams, type_k, type_v,
+            model, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
 }

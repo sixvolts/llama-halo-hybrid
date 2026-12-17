@@ -597,7 +597,8 @@ llama_model_hy_v4_flash_dfly2::graph_block::graph_block(const llama_model & mode
             // KV streaming: gather the picks' rows straight out of the pinned host mirror; the whole cache is
             // a graph input otherwise, and a host tensor as an op input is copied in full
             ktgt = ggml_reshape_3d(ctx0,
-                    ggml_cast(ctx0, ggml_hy4_kv_gather(ctx0, idx, k_host[il], k_stride, n_latent, n_sel),
+                    ggml_cast(ctx0, ggml_hy4_kv_gather(ctx0, idx, k_host[il], k_stride, n_latent, n_sel,
+                                                       llama_dfly2_target_k_type(cparams.ctx_other, (int32_t) hp.dfly2_target_layers[il])),
                               GGML_TYPE_F32), n_latent, 1, n_sel);
         } else {
             ktgt = ggml_reshape_3d(ctx0,
@@ -833,7 +834,8 @@ llama_model_hy_v4_flash_dfly2::graph_head::graph_head(const llama_model & model,
         ggml_tensor * ktgt;
         if (k_host != nullptr) {
             ktgt = ggml_reshape_3d(ctx0,
-                    ggml_cast(ctx0, ggml_hy4_kv_gather(ctx0, idx, k_host, k_stride, n_latent, n_sel),
+                    ggml_cast(ctx0, ggml_hy4_kv_gather(ctx0, idx, k_host, k_stride, n_latent, n_sel,
+                                                       llama_dfly2_target_k_type(params.cparams.ctx_other, ac_layer)),
                               GGML_TYPE_F32), n_latent, 1, n_sel);
         } else {
             ktgt = ggml_reshape_3d(ctx0,

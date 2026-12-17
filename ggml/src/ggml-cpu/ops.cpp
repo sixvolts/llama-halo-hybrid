@@ -318,6 +318,26 @@ static void ggml_compute_forward_dup_to_q(
                 id += rs * (ne01 - ir1);
             }
         }
+    } else if (nb00 == sizeof(src_t) && ggml_get_type_traits_cpu(dst->type)->from_float) {
+        // strided destination rows: quantize each row into its own buffer (a K-shift writes the 64 rope
+        // elements of every cache row in place, so the row is a q8_0 view with a wider row stride)
+        ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(dst->type)->from_float;
+        float * src0_f32 = (float *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
+
+        const int64_t nr = ne01*ne02*ne03;
+        const int64_t dr = (nr + nth - 1)/nth;
+        const int64_t r0 = dr*ith;
+        const int64_t r1 = MIN(r0 + dr, nr);
+        for (int64_t ir = r0; ir < r1; ++ir) {
+            const int64_t i03 = ir/(ne01*ne02);
+            const int64_t i02 = (ir - i03*ne01*ne02)/ne01;
+            const int64_t i01 = ir - i03*ne01*ne02 - i02*ne01;
+            const src_t * src0_ptr = (const src_t *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+            for (int i00 = 0; i00 < ne00; i00++) {
+                src0_f32[i00] = type_conversion_table<src_t>::to_f32(src0_ptr[i00]);
+            }
+            quantize_row_q(src0_f32, (char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3, ne00);
+        }
     } else {
         // printf("%s %s\n", ggml_type_name(src0->type), ggml_type_name(dst->type));
         GGML_ABORT("not implemented");
@@ -13092,19 +13112,42 @@ void ggml_compute_forward_hy4_kv_store(const ggml_compute_params * params, ggml_
 
     const int64_t n_embd   = k_cur->ne[0];
     const int64_t n_tokens = k_cur->ne[1];
+    const ggml_type dst_type = (ggml_type) ggml_get_op_params_i32(dst, 4);
 
     const bool idx64 = idxs->type == GGML_TYPE_I64;
 
+    ggml_from_float_t from_float = nullptr;
+    const int64_t blck = (int64_t) ggml_blck_size(dst_type);
+    if (dst_type == GGML_TYPE_Q8_0) {
+        from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    }
+
     for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
         const int64_t cell = idx64 ? ((const int64_t *) idxs->data)[t] : ((const int32_t *) idxs->data)[t];
-        ggml_fp16_t * d = (ggml_fp16_t *) ((char *) ptr + cell*dst_stride);
-        if (k_cur->type == GGML_TYPE_F32) {
-            const float * s = (const float *) ((const char *) k_cur->data + t*k_cur->nb[1]);
-            for (int64_t e = 0; e < n_embd; ++e) {
-                d[e] = GGML_CPU_FP32_TO_FP16(s[e]);
+        char * d = (char *) ptr + cell*dst_stride;
+        const char * s = (const char *) k_cur->data + t*k_cur->nb[1];
+        if (dst_type == GGML_TYPE_F16) {
+            ggml_fp16_t * dh = (ggml_fp16_t *) d;
+            if (k_cur->type == GGML_TYPE_F32) {
+                const float * sf = (const float *) s;
+                for (int64_t e = 0; e < n_embd; ++e) {
+                    dh[e] = GGML_CPU_FP32_TO_FP16(sf[e]);
+                }
+            } else {
+                memcpy(dh, s, n_embd*sizeof(ggml_fp16_t));
             }
         } else {
-            memcpy(d, (const char *) k_cur->data + t*k_cur->nb[1], n_embd*sizeof(ggml_fp16_t));
+            alignas(16) char qtmp[64];
+            float block[32];
+            for (int64_t b = 0; b < n_embd; b += blck) {
+                for (int64_t j = 0; j < blck; ++j) {
+                    block[j] = k_cur->type == GGML_TYPE_F32
+                        ? ((const float *) s)[b + j]
+                        : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) s)[b + j]);
+                }
+                from_float(block, qtmp, blck);
+                memcpy(d + (b/blck)*ggml_type_size(dst_type), qtmp, ggml_type_size(dst_type));
+            }
         }
     }
 
@@ -13181,10 +13224,10 @@ void ggml_compute_forward_hy4_kv_gather(const ggml_compute_params * params, ggml
     const int64_t n_cap     = dst->ne[1];
     const bool    has_count = ggml_get_op_params_i32(dst, 4) != 0;
     const int64_t count     = has_count ? std::min<int64_t>(((const int32_t *) union_cells->data)[0], n_cap) : n_cap;
+    const size_t  row_size  = ggml_row_size(dst->type, n_embd);
 
     for (int64_t i = params->ith; i < count; i += params->nth) {
         const int32_t cell = ((const int32_t *) union_cells->data)[i + (has_count ? 1 : 0)];
-        memcpy((char *) dst->data + i*dst->nb[1], (const char *) ptr + (int64_t) cell*src_stride,
-                n_embd*sizeof(ggml_fp16_t));
+        memcpy((char *) dst->data + i*dst->nb[1], (const char *) ptr + (int64_t) cell*src_stride, row_size);
     }
 }

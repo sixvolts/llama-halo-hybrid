@@ -71,10 +71,14 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
         std::fill(hparams_lid.rope_pattern.begin(), hparams_lid.rope_pattern.end(), 0);
     }
 
+    // hy_v4_flash: -ctk q8_0 reaches the MLA cache only; the indexer cache stays F16
+    const ggml_type type_k_lid = model.arch == LLM_ARCH_HY_V4_FLASH ? GGML_TYPE_F16 : type_k;
+    const ggml_type type_v_lid = model.arch == LLM_ARCH_HY_V4_FLASH ? GGML_TYPE_F16 : type_v;
+
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, hparams_lid, type_k, type_v,
+            model, hparams_lid, type_k_lid, type_v_lid,
             v_trans, offload, unified, kv_size, n_seq_max, n_pad,
             n_swa, swa_type, nullptr, filter_lid, reuse, nullptr);
 }
