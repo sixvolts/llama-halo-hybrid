@@ -727,7 +727,7 @@ static __global__ void __launch_bounds__(128, 2) mla_merge(
 // there (a list call has no dense fallback)
 static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
     static const int mla64_env = getenv("GGML_CUDA_FA_MLA64") ? (ggml_env_flag("GGML_CUDA_FA_MLA64", false) ? 1 : 0) : -1;
-    const bool enabled = mla64_env >= 0 ? mla64_env != 0 : GGML_CUDA_CC_IS_RDNA3_5(cc);
+    const bool enabled = mla64_env >= 0 ? mla64_env != 0 : (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
     if (!enabled) {
         return false;
     }

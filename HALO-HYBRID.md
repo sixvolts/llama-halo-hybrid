@@ -88,14 +88,17 @@ leaves it on.
 | Fused lightning-indexer scoring for GLM-5.3's DSA layers. | `LLAMA_FUSED_LID_DISABLE=1` |
 | GLM-5.3 DSA indexer pool compressor in one launch. | `GGML_CUDA_NO_KPOOL_COMPRESS=1` |
 | Hy4 Flash pooled indexer key (softmax + weighted value + RMSNorm + RoPE) in one pass over the cache. | none |
-| Hy4 Flash DSA attention takes a prebuilt compact cell list (`GGML_OP_HY4_CELL_LIST`) and skips the dense `[n_kv, n_tokens]` causal and selection masks when the call takes the MLA list kernel; DFly2's tap mask comes from the picks (`GGML_OP_HY4_CELL_MASK`) instead of that selection mask. Rides `GGML_CUDA_FA_MLA64=1`. | none |
+| Hy4 Flash DSA attention takes a prebuilt compact cell list (`GGML_OP_HY4_CELL_LIST`) and skips the dense `[n_kv, n_tokens]` causal and selection masks when the call takes the MLA list kernel; DFly2's tap mask comes from the picks (`GGML_OP_HY4_CELL_MASK`) instead of that selection mask. Rides `GGML_CUDA_FA_MLA64` (default on RDNA4 and RDNA3.5). | none |
 | IQ4_XS MMVQ next-K prefetch on gfx1151. | always on for IQ4_XS |
 
-Opt-in: `LLAMA_FUSED_TOP_K_MASK=1` builds Hy4 Flash's pooled-indexer mask with one `TOP_K_MASK` op instead of
-fill + gather + scatter + add. It is off by default; the backend probe disables it if the op cannot run on the
-layer's device. `GGML_CUDA_FA_MLA64=1` takes Hy4 Flash's 576/512 prefill attention to a one-block-per-token
-rocWMMA kernel on RDNA4 (native WMMA on RDNA3.5, where it defaults on and `=0` restores the tile kernel and dense masks) that skips fully masked key tiles (the sliding-window layers walk a cache three times
-their window); the gate sends 2-15-row calls to the split walk, keeps DFly2 on MMA, and on RDNA3.5 also takes the single-query dense sliding-window calls.
+`LLAMA_FUSED_TOP_K_MASK` (default on; `=0` restores the expanded-cells path) builds Hy4 Flash's pooled-indexer
+mask with one `TOP_K_MASK` op instead of fill + gather + scatter + add; the backend probe disables it if the op
+cannot run on the layer's device. It is a no-op on the default MLA64 compact-list path, which builds no dense
+selection mask, and applies to the dense fallback paths. `GGML_CUDA_FA_MLA64` (default on RDNA4 and RDNA3.5; `=0` restores the tile kernel and dense masks)
+takes Hy4 Flash's 576/512 attention to a one-block-per-token rocWMMA kernel on RDNA4 and native WMMA on RDNA3.5
+that skips fully masked key tiles (the sliding-window layers walk a cache three times their window); the gate
+sends 2-15-row calls to the split walk, keeps DFly2 on MMA, and on RDNA3.5 also takes the single-query dense
+sliding-window calls.
 
 ### Gated DeltaNet / KDA
 

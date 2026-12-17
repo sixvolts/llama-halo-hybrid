@@ -7826,12 +7826,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-static bool ggml_backend_cuda_dev_is_rdna35(ggml_backend_dev_t dev) {
+static bool ggml_backend_cuda_dev_uses_mla64(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     const size_t n = ggml_backend_cuda_reg_get_device_count(reg);
     for (size_t i = 0; i < n; ++i) {
         if (ggml_backend_cuda_reg_get_device(reg, i) == dev) {
-            return GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[i].cc);
+            const int cc = ggml_cuda_info().devices[i].cc;
+            return GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
         }
     }
     return false;
@@ -7857,8 +7858,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
-    if (strcmp(name, "ggml_backend_cuda_dev_is_rdna35") == 0) {
-        return (void *)ggml_backend_cuda_dev_is_rdna35;
+    if (strcmp(name, "ggml_backend_cuda_dev_uses_mla64") == 0) {
+        return (void *)ggml_backend_cuda_dev_uses_mla64;
     }
     return nullptr;
 }

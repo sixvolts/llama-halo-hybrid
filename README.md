@@ -1,6 +1,6 @@
 # llama-halo-hybrid - Strix Halo + dGPU
 
-llama-halo-hybrid is designed to run larger (120B+) mixture-of-experts models on an AMD Strix Halo (and soon Gorgon Halo) with an added Radeon card as an accelerator. In many cases, this can dramatically improve prefill and decode speeds, such as on models like Qwen-3.8-flash-next and GLM-5.3-flash. The idea is that you can take an AMD GPU from most of the Navi Generations (2,3,4), and place dense parts of the model, KV, and some of the layers on the GPU and let the APU take the rest of the model. You can add the extra GPU through a PCIe extender (like on the framework desktop), Occulink, or a thunderbolt dock depending on which machine you have. This is not some custom inference engine that requires a custom quant to run. This is llama.cpp modified to run whatever you want, albeit mostly tuned for Qwen and GLM families. The tuning is done by adding updated kernels and fixes for the model architectures. It keeps llama.cpp's models and tools and remains completely open source; the AMD (ROCm/HIP) build is what this fork tests, while the other backends (CUDA, Vulkan) still compile but are untested here and may differ from upstream. Recent builds now perform better than DGX Spark running Qwen-3.8-flash-next and slightly better yet with the Swift-1.5 variant. Better performance at a lower cost: a Strix+GPU is $5k or less compared to the now $7k cost of 128GB DGX Spark.  
+llama-halo-hybrid is designed to run larger (120B+) mixture-of-experts models on an AMD Strix Halo (and soon Gorgon Halo) with an added Radeon card as an accelerator. In many cases, this can dramatically improve prefill and decode speeds, such as on models like Qwen-3.8-flash-next, GLM-5.3-flash, and Hy4 Flash. The idea is that you can take an AMD GPU from most of the Navi Generations (2,3,4), and place dense parts of the model, KV, and some of the layers on the GPU and let the APU take the rest of the model. You can add the extra GPU through a PCIe extender (like on the framework desktop), Occulink, or a thunderbolt dock depending on which machine you have. This is not some custom inference engine that requires a custom quant to run. This is llama.cpp modified to run whatever you want, albeit mostly tuned for Qwen, GLM, and Hy4 Flash families. The tuning is done by adding updated kernels and fixes for the model architectures. It keeps llama.cpp's models and tools and remains completely open source; the AMD (ROCm/HIP) build is what this fork tests, while the other backends (CUDA, Vulkan) still compile but are untested here and may differ from upstream. Recent builds now perform better than DGX Spark running Qwen-3.8-flash-next and slightly better yet with the Swift-1.5 variant. Better performance at a lower cost: a Strix+GPU is $5k or less compared to the now $7k cost of 128GB DGX Spark.
 
 
 Upfront/Note - if you are just using Strix Halo by itself, this is probably not the right tool. Check out Gufo (https://github.com/gufo-org/gufo), which looks very promising.
@@ -150,6 +150,18 @@ the chunking and top-k changes, and they're kept here for the record.
 I kept going on tuning, and tried to reduce the number of kernel launches, which seemed to be holding back
 performance. I wasn't hitting anywhere near the right numbers per the theoretical bandwidth for each device. The
 kernel and scheduler changes that came out of that are listed in [HALO-HYBRID.md](HALO-HYBRID.md).
+
+### Hy4 Flash
+
+Hy4 Flash (`hy_v4_flash`) is supported on Strix Halo + R9700 and on Strix Halo
+alone: text, vision, MTP, and opt-in DFly2. See
+[docs/hy4-flash-hybrid.md](docs/hy4-flash-hybrid.md) for commands, placement,
+flags, and measurements.
+
+Headline numbers: hybrid with four expert layers on the card warms at about
+`1,300` tok/s pp8192 and `74-80` tok/s MTP decode; APU-only with F16 KV reaches
+about `720-840` tok/s warm pp2048 and `50` tok/s MTP decode. `-ctk q8_0` is also
+supported on the gfx1151 MLA64 path for 1M contexts.
 
 ### Versions and bug reports
 

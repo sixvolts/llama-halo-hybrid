@@ -293,20 +293,21 @@ llama_context::llama_context(
     cparams.fused_hy4_hc       = !ggml_env_flag("LLAMA_NO_HC_MIX", false);
     cparams.auto_fhc           = true;
 
-    // opt-in: the expanded-cells path stays the default until the fused mask is verified on every backend
-    cparams.fused_top_k_mask = ggml_env_flag("LLAMA_FUSED_TOP_K_MASK", false);
+    // on by default; the probe disables it if the op lands on another device than the layer, and =0 keeps the
+    // expanded-cells path
+    cparams.fused_top_k_mask = ggml_env_flag("LLAMA_FUSED_TOP_K_MASK", true);
     cparams.auto_ftkm        = cparams.fused_top_k_mask;
 
     cparams.fused_hy4_kpool = true;
     cparams.hy4_kv_union_max = (uint32_t) std::max<int64_t>(1, ggml_env_int("LLAMA_HY4_KV_UNION_MAX", 16384));
     // the DSA layers' dense [n_kv, n_tokens] masks exist only to be compacted into the MLA list kernel's key
     // list, so build the list directly while the call is one the kernel takes. The kernel is gated by
-    // GGML_CUDA_FA_MLA64; on RDNA3.5 it defaults on together with the list.
+    // GGML_CUDA_FA_MLA64; on RDNA3.5 and RDNA4 it defaults on together with the list.
     bool hy4_list_default = false;
     for (const auto & md : model.devices) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(md.dev);
         using has_mla64_fn = bool (*)(ggml_backend_dev_t);
-        auto fn = reinterpret_cast<has_mla64_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dev_is_rdna35"));
+        auto fn = reinterpret_cast<has_mla64_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dev_uses_mla64"));
         if (fn != nullptr && fn(md.dev)) {
             hy4_list_default = true;
             break;

@@ -48,7 +48,7 @@ on that line.
 | `LLAMA_MOE_CACHE_DIRECT_IO=0/1` | auto | Override direct I/O (`O_DIRECT`) expert streaming for `--moe-cache-mib` when mmap'd host experts exceed `1.2×` available RAM (`0` = stay on mmap, `1` = force direct I/O; see [docs/moe-cache.md](../docs/moe-cache.md)). |
 | `LLAMA_SHARE_COMPUTE_BUFFERS=0` | on | Share target compute buffers with draft contexts (MTP/DFlash/Eagle3/draft) when both use the same devices and neither uses pipeline parallelism or MoE-cache scratch borrowing (`0` = separate buffers). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
-| `LLAMA_FUSED_TOP_K_MASK=1` | off | Build the sparse-attention mask for Hy4 Flash's pooled indexer in one `TOP_K_MASK` op (a copy of the mask cells of the live picks, instead of `fill` + `get_rows` + `set_rows` + `add`). Falls back to the expanded-cells path if the op lands on a different device than the layer. |
+| `LLAMA_FUSED_TOP_K_MASK=1` | on | Build the sparse-attention mask for Hy4 Flash's pooled indexer in one `TOP_K_MASK` op (a copy of the mask cells of the live picks, instead of `fill` + `get_rows` + `set_rows` + `add`). Disabled automatically if the op lands on a different device than the layer; `=0` restores the expanded-cells path. Only used on dense-mask paths, so it is a no-op when the MLA64 compact cell list is active. |
 | `LLAMA_DFLY2_DEVICE_TAPS=1` | off | DFly2 drafts from the target's taps on the device (stream-ordered row copies) instead of reading them back to the host; disabled for the AC head. |
 
 ## Kill switches
@@ -263,7 +263,7 @@ Measured, kept for comparison, off by default. They may be removed.
 | `LLAMA_MTP_EH_PROJ_2D=1` | the 2D eh projection for every draft batch |
 | `LLAMA_QSA_ALWAYS_SCORE=1` | compute the QSA block scores even when the window fits the top-k |
 | `LLAMA_PREFILL_LANES_RPC=1` | with a remote device, the older pair schedule instead of the rolling pipeline |
-| `GGML_CUDA_FA_MLA64=1` | the Hy4 Flash 576/512 attention as one block per query (rocWMMA on RDNA4; native WMMA, the compact DSA cell list and single-query dense sliding-window calls on RDNA3.5, where it defaults on and `=0` restores the tile kernel and dense masks); a key tile whose mask entries are all -inf is skipped, which cuts the sliding-window layers' walk from the window plus ubatch to the window |
+| `GGML_CUDA_FA_MLA64=1` | the Hy4 Flash 576/512 attention as one block per query (rocWMMA on RDNA4; native WMMA, the compact DSA cell list and single-query dense sliding-window calls on RDNA3.5), on by default on RDNA4 and RDNA3.5 (RDNA3 remains opt-in with `=1`); `=0` restores the tile kernel and dense masks. A key tile whose mask entries are all -inf is skipped, which cuts the sliding-window layers' walk from the window plus ubatch to the window |
 | `GGML_CUDA_NO_HY4_ATTN_TAIL=1` | disables the fused Hy4 attention tail (wv_b + sigmoid gate + binary16 output) and its F16 attention side output |
 
 ## Diagnostics

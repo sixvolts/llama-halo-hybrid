@@ -41,7 +41,8 @@ Key points:
   `900-1100` tok/s where the next runs `1383-1473` tok/s on the same prompt.
 - Greedy gates: no-think `9688ba26`, predict-table `c2e25f52`.
   Both are byte-identical with MTP enabled.
-- Optional switches: `GGML_CUDA_FA_MLA64=1` and `LLAMA_FUSED_TOP_K_MASK=1`.
+- Common kill switches: `GGML_CUDA_FA_MLA64=0`, `LLAMA_FUSED_TOP_K_MASK=0`,
+  `GGML_CUDA_MMID_F16=0`, `LLAMA_NO_HC_MIX=1`, `LLAMA_PREFETCH_HINT=0`.
 
 Rule of thumb on this box: warm marginal prefill at the depth shown, not the
 full-prompt average, and MTP decode:
@@ -76,6 +77,28 @@ stay F16. All Hy4 caches are K-only, so `-ctv` and `-ctvd` are no-ops. All route
 experts move to ROCm1 because the card budget is tight.
 
 The resident 1M run reports `0/0` graph reallocs and unchanged short gates.
+
+### APU-only (Strix Halo)
+
+On a Strix Halo-only machine the APU is `ROCm0`. If a R9700 is also installed,
+the APU is `ROCm1`; use that device id instead.
+
+```sh
+LLAMA_PLE_THREADS=16 llama-server \
+  --host 0.0.0.0 --port 8080 --jinja \
+  -m "$MAYA" -md "$MTP" \
+  -dev ROCm0 --fit off -ngl 999 -fa on \
+  -devd ROCm0 -ngld 999 -np 1 -t 1 -ts 1 \
+  --spec-type draft-mtp --spec-draft-n-max 6 \
+  --spec-draft-n-max-sampled 6 --spec-draft-p-min 0.5 \
+  -c 524288 -b 4096 -ub 2048
+```
+
+Add `-mm ... -mmdev ROCm0 --mmproj-offload` for vision (use the APU device id).
+Warm pp2048 is `720-840` tok/s depending on Engram table cache; MTP decode is
+about `50` tok/s and plain decode about `19` tok/s. `-ctk q8_0` is supported on
+the gfx1151 MLA64 path too (warm pp2048 about `700` tok/s, PPL `1.0340`); use it
+for 1M contexts (`-c 1048576 -ctk q8_0`).
 
 ### Precision alternative
 
@@ -150,8 +173,8 @@ Diagnostics:
 
 ### Attention
 
-`GGML_CUDA_FA_MLA64` is opt-in in this revision. Set it to `1` for the
-rocWMMA path; `0` keeps the tile/MMA kernel and dense masks.
+`GGML_CUDA_FA_MLA64` is on by default on RDNA4 and RDNA3.5. Set it to `0` to
+restore the tile/MMA kernel and dense masks.
 
 - Dense calls take the split MLA64 kernel from two queries. One query keeps MMA
   on RDNA4; RDNA3.5 also uses native WMMA for single-query SWA calls.
