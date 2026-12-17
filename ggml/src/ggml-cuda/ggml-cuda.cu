@@ -832,6 +832,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(mla_q16_buf));
     }
+    if (tail16_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(tail16_buf));
+    }
+    if (attn16_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(attn16_buf));
+    }
     if (bf16_side_buf != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(bf16_side_buf));
@@ -4107,6 +4115,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        ggml_cuda_try_enable_hy4_fa16(cuda_ctx, cgraph, i);
         const int skip = ggml_cuda_try_fuse_fa_gate(cuda_ctx, cgraph, i);
         if (skip > 0) {
             return skip;
@@ -4121,9 +4130,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT) {
-        const int skip = ggml_cuda_try_fuse_gdn_conv_gemm(cuda_ctx, cgraph, i);
+        const int skip_tail = ggml_cuda_try_fuse_hy4_attn_tail(cuda_ctx, cgraph, i);
+        if (skip_tail > 0) {
+            return skip_tail;
+        }
+        const int skip = ggml_cuda_try_fuse_hy4_mla_absorb(cuda_ctx, cgraph, i);
         if (skip > 0) {
             return skip;
+        }
+        const int skip_gdn = ggml_cuda_try_fuse_gdn_conv_gemm(cuda_ctx, cgraph, i);
+        if (skip_gdn > 0) {
+            return skip_gdn;
         }
     }
 
@@ -5745,6 +5762,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_q8_side_reset(*cuda_ctx);   // per-graph registry of producer-side q8_1 activation copies
+    cuda_ctx->tail16_prod = nullptr;
+    cuda_ctx->attn16_src  = nullptr;
     ggml_cuda_dsv4_hc_mix_scratch_init(*cuda_ctx);   // once per context, before any capture
     ggml_cuda_mmvq_grp_init(*cuda_ctx);              // once per context, before any capture
     ggml_cuda_mla_q16_init(*cuda_ctx);               // once per context, before any capture
@@ -7807,6 +7826,17 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static bool ggml_backend_cuda_dev_is_rdna35(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const size_t n = ggml_backend_cuda_reg_get_device_count(reg);
+    for (size_t i = 0; i < n; ++i) {
+        if (ggml_backend_cuda_reg_get_device(reg, i) == dev) {
+            return GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[i].cc);
+        }
+    }
+    return false;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -7826,6 +7856,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_dev_is_rdna35") == 0) {
+        return (void *)ggml_backend_cuda_dev_is_rdna35;
     }
     return nullptr;
 }

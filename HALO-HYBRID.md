@@ -57,6 +57,7 @@ leaves it on.
 | Decode GEMVs that read the same activation are hoisted next to each other; gate/up/GLU triples join as one paired launch. | `GGML_CUDA_NO_GEMV_HOIST`, `GGML_CUDA_NO_GEMV_PAIR` |
 | `mul_mat_vec_q` small-K mode on RDNA4 (short rows such as Qwen3.8's [10240 x 320] hyper-connection projections: 23 -> 7 us). | `GGML_CUDA_MMVQ_NO_SMALLK=1` |
 | RDNA3/RDNA4 GEMV launch planner for 2-4 tokens (verify batches): multi-wave blocks, and launches kept clear of gfx1201's dispatch cliff near its 2048 wave slots. The f32 GEMV has the same cliff guard. | `GGML_CUDA_MMVQ_NO_WIDE=1`, `GGML_CUDA_MMVQ_NO_TALL`, `GGML_CUDA_MMVF_NO_CLIFF` |
+| gfx1151 q8 GEMV: long-K rows (the 16384-wide attention output projections) split K across eight waves; short K keeps the one-wave launch. | none |
 | Grouped MoE GEMV for verify batches: each distinct expert is read once per batch. | `GGML_CUDA_MMVQ_GROUPED=0` |
 | MoE tail at decode (RDNA3/RDNA4): down-projection of the used experts, router weighting, the gated shared expert and the residual add in one launch. | `GGML_CUDA_NO_MOE_TAIL=1` |
 | Load pipelining in the f32/f16/bf16 GEMV (four loads in flight per thread, same accumulation order). | none |
@@ -93,8 +94,8 @@ leaves it on.
 Opt-in: `LLAMA_FUSED_TOP_K_MASK=1` builds Hy4 Flash's pooled-indexer mask with one `TOP_K_MASK` op instead of
 fill + gather + scatter + add. It is off by default; the backend probe disables it if the op cannot run on the
 layer's device. `GGML_CUDA_FA_MLA64=1` takes Hy4 Flash's 576/512 prefill attention to a one-block-per-token
-rocWMMA kernel on RDNA4 that skips fully masked key tiles (the sliding-window layers walk a cache three times
-their window); the gate keeps the one-query decode call on the MMA kernel, sends 2-15-row calls to the split walk, and keeps DFly2 on MMA.
+rocWMMA kernel on RDNA4 (native WMMA on RDNA3.5, where it defaults on and `=0` restores the tile kernel and dense masks) that skips fully masked key tiles (the sliding-window layers walk a cache three times
+their window); the gate sends 2-15-row calls to the split walk, keeps DFly2 on MMA, and on RDNA3.5 also takes the single-query dense sliding-window calls.
 
 ### Gated DeltaNet / KDA
 

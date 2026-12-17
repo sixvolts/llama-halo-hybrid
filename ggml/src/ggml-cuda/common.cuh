@@ -1567,6 +1567,17 @@ struct ggml_backend_cuda_context {
     const void *        mla_q16_src   = nullptr;
     int64_t             mla_q16_nelem = 0;
 
+    // F16 gated attention output written by hy4_attn_tail and consumed by wo's WMMA pre-pass.
+    half *              tail16_buf    = nullptr;
+    size_t              tail16_cap    = 0;          // half elements
+    const ggml_tensor * tail16_prod   = nullptr;
+
+    // F16 copy of a Hy4 MLA64 attention output consumed by the attention tail kernel.
+    half *              attn16_buf    = nullptr;
+    size_t              attn16_cap    = 0;          // half elements
+    const void *        attn16_src    = nullptr;
+    int64_t             attn16_nelem  = 0;
+
     // q8_1 copy of MLA attention output in [head, token, 512] layout written by mla_merge into
     // q8_arena and consumed directly by wv_b (skipping quantize_q8_1). One slot, reset per graph.
     const char *        mla_v_q8_ptr  = nullptr;

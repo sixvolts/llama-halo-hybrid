@@ -332,6 +332,10 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 //           consumer, the next hc_post's residual) and used as the prologue's input without a reload
 //     NORM: the following RMS_NORM + MUL(w) runs on the finished pre-mix row in LDS in rms_norm_f32's order and
 //           also writes the q8_1 copy of the result for the GEMVs that consume it
+static __device__ __forceinline__ float f16_sat(const float x) {
+    return x != x ? x : fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
 struct dsv4_hc_mix_ext {
     const float * px;   int64_t spx1;                   // hc_post x (or raw pre-norm x when pnw != null) [n_embd, nt]
     const float * pnw;  float peps_rms;                 // optional post_norm weight [n_embd] + eps before hc_post
@@ -341,6 +345,7 @@ struct dsv4_hc_mix_ext {
     float * pdst;                                       // hc_post dst == the prologue's x (same strides)
     const float * nw;                                   // norm weight [n_embd]
     float * ndst; int64_t snd1;                         // MUL dst [n_embd, nt]
+    half * out16;                                       // optional f16 copy of ndst, token rows [nt][n_embd]
     block_q8_1 * q8;                                    // q8_1 copy of ndst, [nt][n_embd/32] blocks; may be null
     block_q8_1_mmq * mmq;                               // MMQ q8_1<D4> copy of ndst for n=5..8 on RDNA4; may be null
     int nt;
@@ -348,7 +353,7 @@ struct dsv4_hc_mix_ext {
     int write_out;                                      // also write the un-normed pre-mix row into dst
 };
 
-template <bool WQ8, bool POST, bool NORM>
+template <bool WQ8, bool POST, bool NORM, int NL>
 static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
         const float * __restrict__ x, const void * __restrict__ w, const float * __restrict__ scale, const float * __restrict__ base,
         float * __restrict__ dst,
@@ -356,7 +361,6 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
         const float eps_norm, const float eps_hc, const int n_iter, const int mix_dim, const int comb,
         const float magnitude, const float post_eps, const dsv4_hc_mix_ext ext) {
     constexpr int hc = DSV4_HC;
-    constexpr int NL = DSV4_HC_MIX_PER_THREAD;
     const int hc_dim = hc*n_embd;
     const int tid    = threadIdx.x;
     const int lane   = tid % 32;
@@ -482,6 +486,7 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
         float part = 0.0f;
         if (on) {
             if constexpr (WQ8) {
+                static_assert(NL == 16, "q8_0 hc_fn expects 16 elements per thread");
                 const block_q8_0 * b = (const block_q8_0 *) w + (int64_t) r * (hc_dim / QK8_0) + blk;
                 const int4 qv = *(const int4 *) (b->qs + 16*half);
                 const int8_t * q = (const int8_t *) &qv;
@@ -569,6 +574,9 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
         for (int col = tid; col < n_embd; col += DSV4_HC_MIX_THREADS) {
             const float v = scl * acc[col] * ext.nw[col];
             nrow[col] = v;
+            if (ext.out16) {
+                ext.out16[(int64_t) it*n_embd + col] = __float2half_rn(f16_sat(v));
+            }
             if (ext.q8) {
                 q8_side_store(ext.q8, (int64_t) it*n_embd + col, v);
             }
@@ -579,30 +587,258 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
     }
 }
 
-template <bool WQ8, bool POST, bool NORM>
+// Hy4 prefill boundary: two tokens per block sharing the hc_fn weight rows; 12 elements per thread
+// (hc*n_embd == 12*1024) so every thread is active and one weight load feeds both tokens.
+template <bool POST, bool NORM>
+static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_prefill2_f32(
+        const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ scale,
+        const float * __restrict__ base, float * __restrict__ dst,
+        const int n_tokens, const int n_embd, const int64_t sx1, const int64_t sx2,
+        const int64_t ss0, const int64_t sb0, const int64_t sd1,
+        const float eps_norm, const float eps_hc, const int mix_dim,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext ext) {
+    constexpr int hc = DSV4_HC;
+    constexpr int NL = 12;
+    const int hc_dim = hc*n_embd;
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int it0  = (int) blockIdx.x * 2;
+    const int it1  = it0 + 1;
+    const bool has1 = it1 < n_tokens;
+
+    extern __shared__ float smem[];
+    float * acc   = smem;                         // [2][n_embd]
+    float * red   = acc + 2*n_embd;               // [2][32][mix_dim]
+    float * mixes = red + 2*32*mix_dim;           // [2][mix_dim]
+    float * pre   = mixes + 2*mix_dim;            // [2][hc]
+    float * redss = pre + 2*hc;                   // [2][32]
+
+    const int i0 = NL*tid;
+    const bool on = i0 < hc_dim;
+    const int h  = on ? i0 / n_embd : 0;
+    const int j0 = i0 - h*n_embd;
+
+    float xv[2][NL];
+    float ss[2] = { 0.0f, 0.0f };
+
+    if constexpr (POST) {
+        float post_scl[2] = { 1.0f, 1.0f };
+        if (ext.pnw) {
+            float pss[2] = { 0.0f, 0.0f };
+            const float * raw0 = ext.px + (int64_t) it0*ext.spx1;
+            const float * raw1 = ext.px + (int64_t) (has1 ? it1 : it0)*ext.spx1;
+            for (int c = 4*tid; c < n_embd; c += 4*DSV4_HC_MIX_THREADS) {
+                const float4 q0 = *(const float4 *) (raw0 + c);
+                const float4 q1 = *(const float4 *) (raw1 + c);
+                pss[0] += q0.x*q0.x + q0.y*q0.y + q0.z*q0.z + q0.w*q0.w;
+                pss[1] += q1.x*q1.x + q1.y*q1.y + q1.z*q1.z + q1.w*q1.w;
+            }
+            pss[0] = block_reduce<block_reduce_method::SUM, DSV4_HC_MIX_THREADS>(pss[0], redss);
+            pss[1] = block_reduce<block_reduce_method::SUM, DSV4_HC_MIX_THREADS>(pss[1], redss + 32);
+            post_scl[0] = rsqrtf(pss[0] / (float) n_embd + ext.peps_rms);
+            post_scl[1] = rsqrtf(pss[1] / (float) n_embd + ext.peps_rms);
+        }
+        if (on) {
+            const int its[2] = { it0, has1 ? it1 : it0 };
+            for (int t = 0; t < 2; ++t) {
+                const int it = its[t];
+                const float ph = ext.ppost[h*ext.spp0 + (int64_t) it*ext.spp1];
+                const float4 * pxt = (const float4 *) (ext.px + (int64_t) it*ext.spx1 + j0);
+                if (ext.pnw) {
+                    const float4 * pwt = (const float4 *) (ext.pnw + j0);
+#pragma unroll
+                    for (int q = 0; q < NL/4; ++q) {
+                        const float4 v = pxt[q];
+                        const float4 pw = pwt[q];
+                        xv[t][4*q + 0] = __fmul_rn((post_scl[t] * v.x) * pw.x, ph);
+                        xv[t][4*q + 1] = __fmul_rn((post_scl[t] * v.y) * pw.y, ph);
+                        xv[t][4*q + 2] = __fmul_rn((post_scl[t] * v.z) * pw.z, ph);
+                        xv[t][4*q + 3] = __fmul_rn((post_scl[t] * v.w) * pw.w, ph);
+                    }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < NL/4; ++q) {
+                        const float4 v = pxt[q];
+                        xv[t][4*q + 0] = __fmul_rn(v.x, ph); xv[t][4*q + 1] = __fmul_rn(v.y, ph);
+                        xv[t][4*q + 2] = __fmul_rn(v.z, ph); xv[t][4*q + 3] = __fmul_rn(v.w, ph);
+                    }
+                }
+                const float4 * rt = (const float4 *) (ext.pres + (int64_t) it*ext.spr2 + h*ext.spr1 + j0);
+#pragma unroll
+                for (int q = 0; q < NL/4; ++q) {
+                    const float4 r = rt[q];
+                    xv[t][4*q + 0] = __fadd_rn(xv[t][4*q + 0], r.x); xv[t][4*q + 1] = __fadd_rn(xv[t][4*q + 1], r.y);
+                    xv[t][4*q + 2] = __fadd_rn(xv[t][4*q + 2], r.z); xv[t][4*q + 3] = __fadd_rn(xv[t][4*q + 3], r.w);
+                }
+                if (t == 0 || has1) {
+                    float4 * ot = (float4 *) (ext.pdst + (int64_t) it*sx2 + h*sx1 + j0);
+#pragma unroll
+                    for (int q = 0; q < NL/4; ++q) {
+                        ot[q] = make_float4(xv[t][4*q + 0], xv[t][4*q + 1], xv[t][4*q + 2], xv[t][4*q + 3]);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < NL; ++k) {
+                    ss[t] += xv[t][k]*xv[t][k];
+                }
+            }
+        }
+    } else {
+        if (on) {
+            const int its[2] = { it0, has1 ? it1 : it0 };
+            for (int t = 0; t < 2; ++t) {
+                const float4 * xt = (const float4 *) (x + (int64_t) its[t]*sx2 + h*sx1 + j0);
+#pragma unroll
+                for (int q = 0; q < NL/4; ++q) {
+                    const float4 v = xt[q];
+                    xv[t][4*q + 0] = v.x; xv[t][4*q + 1] = v.y; xv[t][4*q + 2] = v.z; xv[t][4*q + 3] = v.w;
+                    ss[t] += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+                }
+            }
+        }
+    }
+    ss[0] = block_reduce<block_reduce_method::SUM, DSV4_HC_MIX_THREADS>(ss[0], redss);
+    ss[1] = block_reduce<block_reduce_method::SUM, DSV4_HC_MIX_THREADS>(ss[1], redss + 32);
+    if (!has1) {
+        ss[1] = ss[0];
+    }
+    const float rms_inv[2] = { rsqrtf(ss[0] / (float) hc_dim + eps_norm), rsqrtf(ss[1] / (float) hc_dim + eps_norm) };
+
+    for (int r = 0; r < mix_dim; ++r) {
+        float part[2] = { 0.0f, 0.0f };
+        if (on) {
+            const float4 * wr = (const float4 *) (w + (int64_t) r*hc_dim + i0);
+#pragma unroll
+            for (int q = 0; q < NL/4; ++q) {
+                const float4 wv = wr[q];
+                part[0] += wv.x*xv[0][4*q + 0] + wv.y*xv[0][4*q + 1] + wv.z*xv[0][4*q + 2] + wv.w*xv[0][4*q + 3];
+                part[1] += wv.x*xv[1][4*q + 0] + wv.y*xv[1][4*q + 1] + wv.z*xv[1][4*q + 2] + wv.w*xv[1][4*q + 3];
+            }
+        }
+        part[0] = warp_reduce_sum(part[0]);
+        part[1] = warp_reduce_sum(part[1]);
+        if (lane == 0) {
+            red[(0*32 + warp)*mix_dim + r] = part[0];
+            red[(1*32 + warp)*mix_dim + r] = part[1];
+        }
+    }
+    __syncthreads();
+    if (tid < 2*mix_dim) {
+        const int t = tid / mix_dim;
+        const int r = tid % mix_dim;
+        float v = 0.0f;
+#pragma unroll 8
+        for (int wi = 0; wi < 32; ++wi) {
+            v += red[(t*32 + wi)*mix_dim + r];
+        }
+        mixes[t*mix_dim + r] = v * rms_inv[t];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const float scale_pre = scale[0], scale_post = scale[ss0];
+        for (int t = 0; t < 2; ++t) {
+            if (t == 1 && !has1) {
+                break;
+            }
+            const int it = t ? it1 : it0;
+            float * drow = dst + (int64_t) it*sd1;
+            for (int hh = 0; hh < hc; ++hh) {
+                pre[t*hc + hh] = 1.0f / (1.0f + expf(-(mixes[t*mix_dim + hh]*scale_pre + base[hh*sb0]))) + eps_hc;
+                drow[n_embd + hh] = magnitude / (1.0f + expf(-(mixes[t*mix_dim + hc + hh]*scale_post + base[(hc + hh)*sb0]))) + post_eps;
+            }
+        }
+    }
+    for (int j = tid; j < n_embd; j += DSV4_HC_MIX_THREADS) {
+        acc[j] = 0.0f;
+        acc[n_embd + j] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int hh = 0; hh < hc; ++hh) {
+        if (on && h == hh) {
+            const float ph0 = pre[0*hc + hh];
+            const float ph1 = pre[1*hc + hh];
+#pragma unroll
+            for (int k = 0; k < NL; ++k) {
+                acc[j0 + k]      += ph0 * xv[0][k];
+                acc[n_embd + j0 + k] += ph1 * xv[1][k];
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (NORM) {
+        for (int t = 0; t < 2; ++t) {
+            if (t == 1 && !has1) {
+                break;
+            }
+            const int it = t ? it1 : it0;
+            const float * at = acc + t*n_embd;
+            float tmp = 0.0f;
+            if (rms_norm_vec_order(n_embd)) {
+                tmp = rms_norm_vec_partial(at, n_embd, tid);
+            } else {
+                for (int col = tid; col < n_embd; col += DSV4_HC_MIX_THREADS) {
+                    tmp += at[col] * at[col];
+                }
+            }
+            tmp = block_reduce<block_reduce_method::SUM, DSV4_HC_MIX_THREADS>(tmp, redss + t*32);
+            const float scl = rsqrtf(tmp / n_embd + ext.eps_rms);
+            float * nrow = ext.ndst + (int64_t) it*ext.snd1;
+            float * drow = dst + (int64_t) it*sd1;
+            for (int col = tid; col < n_embd; col += DSV4_HC_MIX_THREADS) {
+                const float v = scl * at[col] * ext.nw[col];
+                nrow[col] = v;
+                if (ext.out16) {
+                    ext.out16[(int64_t) it*n_embd + col] = __float2half_rn(f16_sat(v));
+                }
+                if (ext.q8) {
+                    q8_side_store(ext.q8, (int64_t) it*n_embd + col, v);
+                }
+                if (ext.write_out) { drow[col] = at[col]; }
+            }
+        }
+    } else {
+        for (int t = 0; t < 2; ++t) {
+            if (t == 1 && !has1) {
+                break;
+            }
+            const int it = t ? it1 : it0;
+            float * drow = dst + (int64_t) it*sd1;
+            const float * at = acc + t*n_embd;
+            for (int col = tid; col < n_embd; col += DSV4_HC_MIX_THREADS) {
+                drow[col] = at[col];
+            }
+        }
+    }
+}
+
+template <bool WQ8, bool POST, bool NORM, int NL>
 static void dsv4_hc_mix_launch(const dim3 grid, const dim3 block, const size_t smem, cudaStream_t stream,
         const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * scale, const ggml_tensor * base, ggml_tensor * dst,
         const float eps_norm, const float eps_hc, const int32_t n_iter, const int mix_dim, const int comb,
         const float magnitude, const float post_eps, const dsv4_hc_mix_ext & ext) {
-    dsv4_hc_mix_f32<WQ8, POST, NORM><<<grid, block, smem, stream>>>(
+    dsv4_hc_mix_f32<WQ8, POST, NORM, NL><<<grid, block, smem, stream>>>(
         (const float *) x->data, w->data, (const float *) scale->data, (const float *) base->data, (float *) dst->data,
         (int) x->ne[0], x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float),
         dst->nb[1] / sizeof(float), eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
 }
 
-template <bool WQ8>
+template <bool WQ8, int NL = DSV4_HC_MIX_PER_THREAD>
 static void dsv4_hc_mix_dispatch(bool post, bool norm, const dim3 grid, const dim3 block, const size_t smem, cudaStream_t stream,
         const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * scale, const ggml_tensor * base, ggml_tensor * dst,
         const float eps_norm, const float eps_hc, const int32_t n_iter, const int mix_dim, const int comb,
         const float magnitude, const float post_eps, const dsv4_hc_mix_ext & ext) {
     if (post && norm) {
-        dsv4_hc_mix_launch<WQ8, true,  true >(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+        dsv4_hc_mix_launch<WQ8, true,  true, NL>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else if (post) {
-        dsv4_hc_mix_launch<WQ8, true,  false>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+        dsv4_hc_mix_launch<WQ8, true,  false, NL>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else if (norm) {
-        dsv4_hc_mix_launch<WQ8, false, true >(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+        dsv4_hc_mix_launch<WQ8, false, true, NL>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else {
-        dsv4_hc_mix_launch<WQ8, false, false>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+        dsv4_hc_mix_launch<WQ8, false, false, NL>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     }
 }
 
@@ -1016,7 +1252,7 @@ void ggml_cuda_dsv4_hc_mix_scratch_init(ggml_backend_cuda_context & ctx) {
 
 void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * hc_post, const ggml_tensor * rms_norm, ggml_tensor * mul, bool write_out,
-        const ggml_tensor * post_rms, const ggml_tensor * post_mul) {
+        const ggml_tensor * post_rms, const ggml_tensor * post_mul, half * out16) {
     const ggml_tensor * x     = dst->src[0];
     const ggml_tensor * w     = dst->src[1];
     const ggml_tensor * scale = dst->src[2];
@@ -1072,11 +1308,14 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
         ext.nw   = (const float *) nw->data;
         ext.ndst = (float *) mul->data;
         ext.snd1 = mul->nb[1] / sizeof(float);
+        ext.out16 = out16;
         ext.q8   = ggml_is_contiguous(mul) ? ggml_cuda_q8_side_reserve_rows(ctx, mul, n_embd, n_tokens, n_embd) : nullptr;   // nullptr above 8 tokens
         ext.write_out = write_out ? 1 : 0;
     }
 
-    const size_t smem = (n_embd + 32*mix_dim + mix_dim + DSV4_HC + 32) * sizeof(float);
+    const size_t smem_one = (n_embd + 32*mix_dim + mix_dim + DSV4_HC + 32) * sizeof(float);
+    const size_t smem_two = (2*n_embd + 2*32*mix_dim + 2*mix_dim + 2*DSV4_HC + 2*32) * sizeof(float);
+    const size_t smem = smem_two > smem_one ? smem_two : smem_one;
 
     cudaStream_t stream = ctx.stream();
     const int split_nw = DSV4_HC_SPLIT_T / WARP_SIZE;
@@ -1102,16 +1341,50 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
         }
         return;
     }
+    if (comb == 0 && w->type == GGML_TYPE_F32 && n_tokens > 8 && n_tokens <= 8192 &&
+            n_embd % 12 == 0 && hc_dim == DSV4_HC_MIX_THREADS * 12) {
+        const dim3 grid2((n_tokens + 1) / 2, 1, 1);
+        const dim3 block2(DSV4_HC_MIX_THREADS, 1, 1);
+        if (hc_post != nullptr && mul != nullptr) {
+            dsv4_hc_mix_prefill2_f32<true, true><<<grid2, block2, smem_two, stream>>>(
+                (const float *) x->data, (const float *) w->data, (const float *) scale->data, (const float *) base->data,
+                (float *) dst->data, n_tokens, n_embd, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float), dst->nb[1] / sizeof(float),
+                eps_norm, eps_hc, mix_dim, magnitude, post_eps, ext);
+        } else if (hc_post != nullptr) {
+            dsv4_hc_mix_prefill2_f32<true, false><<<grid2, block2, smem_two, stream>>>(
+                (const float *) x->data, (const float *) w->data, (const float *) scale->data, (const float *) base->data,
+                (float *) dst->data, n_tokens, n_embd, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float), dst->nb[1] / sizeof(float),
+                eps_norm, eps_hc, mix_dim, magnitude, post_eps, ext);
+        } else if (mul != nullptr) {
+            dsv4_hc_mix_prefill2_f32<false, true><<<grid2, block2, smem_two, stream>>>(
+                (const float *) x->data, (const float *) w->data, (const float *) scale->data, (const float *) base->data,
+                (float *) dst->data, n_tokens, n_embd, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float), dst->nb[1] / sizeof(float),
+                eps_norm, eps_hc, mix_dim, magnitude, post_eps, ext);
+        } else {
+            dsv4_hc_mix_prefill2_f32<false, false><<<grid2, block2, smem_two, stream>>>(
+                (const float *) x->data, (const float *) w->data, (const float *) scale->data, (const float *) base->data,
+                (float *) dst->data, n_tokens, n_embd, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float), dst->nb[1] / sizeof(float),
+                eps_norm, eps_hc, mix_dim, magnitude, post_eps, ext);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     GGML_ASSERT(hc_dim <= DSV4_HC_MIX_THREADS * DSV4_HC_MIX_PER_THREAD);   // the one-block kernel's width
     const dim3 grid(n_tokens, 1, 1);
     const dim3 block(DSV4_HC_MIX_THREADS, 1, 1);
     if (w->type == GGML_TYPE_Q8_0) {
-        dsv4_hc_mix_dispatch<true >(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+        dsv4_hc_mix_dispatch<true, 16>(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+    } else if (n_tokens > 8 && n_embd % 12 == 0 && hc_dim <= DSV4_HC_MIX_THREADS * 12) {
+        dsv4_hc_mix_dispatch<false, 12>(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else {
-        dsv4_hc_mix_dispatch<false>(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
+        dsv4_hc_mix_dispatch<false, 16>(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     }
 }
 
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_dsv4_hc_mix_fused(ctx, dst, nullptr, nullptr, nullptr, true);
+    ggml_cuda_op_dsv4_hc_mix_fused(ctx, dst, nullptr, nullptr, nullptr, true, nullptr, nullptr, nullptr);
 }

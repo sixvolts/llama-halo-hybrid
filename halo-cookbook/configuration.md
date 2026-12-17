@@ -130,7 +130,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_FA_GATE_FUSE=1` | the qwen4exp attention output gate in that kernel's epilogue |
 | `GGML_CUDA_FA_SPARSE_PAIRS=0` | two queries sharing one gathered tile at prefill |
 | `GGML_CUDA_FA_NCOLS16=0` | 16 heads of one query per tile for one-query-per-sequence batches (back to 8) |
-| `GGML_CUDA_FA_TILE_SPARSE=0` | the sparse walk in the tile kernel on RDNA2 |
+| `GGML_CUDA_FA_TILE_SPARSE=0` | the sparse walk in the tile kernel (RDNA2, RDNA3.5, RDNA4) |
 | `LLAMA_QSA_SPARSE_FA=0` | passing the per-query bound to flash attention (back to the dense walk under a mask) |
 | `LLAMA_QSA_HEAD_SUM=0` | the indexer's relu + head sum + bias as one op |
 | `LLAMA_QSA_BLOCK_TOPK=0` | the block-level top-k of the QSA indexer |
@@ -220,8 +220,8 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_FA_SPARSE_D256_MIN_RATIO` | 4 | the same for D=256 |
 | `GGML_CUDA_FA_SPARSE_HEADS` | 32 | heads of one query per sparse tile (16 = the older tiles) |
 | `GGML_CUDA_FA_SPARSE_NCOLS1` | 16 | queries per D=256 sparse tile (8 = 32-column tiles) |
-| `GGML_CUDA_FA_TILE_SPARSE_COLS` | 32 | columns per RDNA2 sparse tile |
-| `GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO` | 3 | ratio from which the RDNA2 sparse walk is used |
+| `GGML_CUDA_FA_TILE_SPARSE_COLS` | 32 | columns per sparse tile (576/512 uses 16) |
+| `GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO` | 3 | ratio from which the tile sparse walk is used |
 | `GGML_CUDA_GDN_CHUNK_MIN` | 64 | fewest tokens for the chunked GDN path |
 | `GGML_CUDA_GEMV_GROUP_MINROWS` | 512 | fewest total rows for a GEMV group (smaller groups run per matrix) |
 | `GGML_CUDA_GEMV_GROUP_F32ROWS` | 0 | fewest rows of an f32 member of a GEMV group |
@@ -234,7 +234,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_MMQ_GATEUP_MIN_J` | 24 (RDNA3.5), 8 | smallest column tile of the fused gate+up MMQ kernel |
 | `GGML_CUDA_MMQ_MOE_J_FACTOR` | 1.0 (float) | size the MoE column tile for this many times the expected tokens per expert (0 = the whole ubatch) |
 | `GGML_CUDA_MOE_TAIL_ROWS` | 0 (built-in) | rows per wave of the MoE tail kernel: 1, 2, 4 or 8 |
-| `GGML_CUDA_Q8_WMMA_PREPASS_MIN` | 8388608 | M x K above which the q8_0 WMMA GEMM converts the activations to f16 first |
+| `GGML_CUDA_Q8_WMMA_PREPASS_MIN` | 1048576 | M x K above which the q8_0 WMMA GEMM converts the activations to f16 first |
 | `LLAMA_KQ_MASK_THREADS` | 8 | host threads that fill a large attention mask |
 | `LLAMA_KQ_MASK_MIN_CELLS` | 4194304 | mask size from which those threads are used |
 | `LLAMA_LANES_SPLIT_MIN` | 1024 | batches between this and 2 x `-ub` tokens are split into two ubatches so both lanes work (0 = off) |
@@ -263,7 +263,8 @@ Measured, kept for comparison, off by default. They may be removed.
 | `LLAMA_MTP_EH_PROJ_2D=1` | the 2D eh projection for every draft batch |
 | `LLAMA_QSA_ALWAYS_SCORE=1` | compute the QSA block scores even when the window fits the top-k |
 | `LLAMA_PREFILL_LANES_RPC=1` | with a remote device, the older pair schedule instead of the rolling pipeline |
-| `GGML_CUDA_FA_MLA64=1` | the Hy4 Flash 576/512 prefill attention as one rocWMMA block per token on RDNA4 (+37% pp8192, KL 3e-5; one near-tie greedy token flips); a 16-key tile whose mask entries are all -inf is skipped, which cuts the sliding-window layers' walk from the window plus ubatch to the window (+7% pp8192 on top) |
+| `GGML_CUDA_FA_MLA64=1` | the Hy4 Flash 576/512 attention as one block per query (rocWMMA on RDNA4; native WMMA, the compact DSA cell list and single-query dense sliding-window calls on RDNA3.5, where it defaults on and `=0` restores the tile kernel and dense masks); a key tile whose mask entries are all -inf is skipped, which cuts the sliding-window layers' walk from the window plus ubatch to the window |
+| `GGML_CUDA_NO_HY4_ATTN_TAIL=1` | disables the fused Hy4 attention tail (wv_b + sigmoid gate + binary16 output) and its F16 attention side output |
 
 ## Diagnostics
 

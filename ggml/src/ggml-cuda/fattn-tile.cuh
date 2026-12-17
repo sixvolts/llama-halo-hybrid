@@ -736,6 +736,28 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int k_VKQ_max,
         const int col_Q_0,
         const int32_t * __restrict__ indices) { // sparse: list positions [k_VKQ_0, k_VKQ_max) hold cache rows
+    if constexpr (!use_sparse) {
+        if (mask != nullptr) {
+            // skip key tiles whose queries are all masked (sliding window / selected cells) before loading K/V
+            const int nk = k_VKQ_max - k_VKQ_0 < nbatch_fa ? k_VKQ_max - k_VKQ_0 : nbatch_fa;
+            const int tid = threadIdx.y*warp_size + threadIdx.x;
+            const int nthreads = warp_size*nwarps;
+            bool any_live = false;
+            for (int idx = tid; idx < ncols1*nk; idx += nthreads) {
+                const int jq = idx / nk;
+                const int ki = k_VKQ_0 + idx % nk;
+                const int j = fastmodulo(col_Q_0 + jq, ne01);
+                if (!isinf(__half2float(mask[j*stride_mask + ki]))) {
+                    any_live = true;
+                    break;
+                }
+            }
+            if (!__syncthreads_or(any_live)) {
+                return;
+            }
+        }
+    }
+
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -1368,16 +1390,18 @@ static __global__ void flash_attn_tile(
 #endif // FLASH_ATTN_AVAILABLE
 }
 
-// halo-hybrid: sparse attention on the tile kernel, for devices without the WMMA/MMA sparse path (RDNA2 here). The
-// graph marks top-k-selected attention by op param 4 (cells kept per query, e.g. 2051 for Qwen3.8's QSA and GLM's
-// DSA); the mask then is -inf outside each query's selection. Instead of walking the whole cache under that mask, the
-// kernel walks the union of its query group's selections. GGML_CUDA_FA_TILE_SPARSE=0 disables it,
-// GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO (default 3) is the cache / selection ratio from which it is used.
+// sparse attention on the tile kernel, for devices without the WMMA/MMA sparse path (RDNA2, and the
+// 576/512 MLA path on RDNA3.5/RDNA4). The graph marks top-k-selected attention by op param 4 (cells kept per query,
+// e.g. 2051 for Qwen3.8's QSA and GLM's DSA); the mask then is -inf outside each query's selection. Instead of
+// walking the whole cache under that mask, the kernel walks the union of its query group's selections.
+// GGML_CUDA_FA_TILE_SPARSE=0 disables it, GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO (default 3) is the cache / selection
+// ratio from which it is used.
 static bool ggml_cuda_fattn_tile_shall_use_sparse(const int cc, const ggml_tensor * dst) {
 #ifdef GGML_USE_HIP
     static const bool enabled = ggml_env_flag("GGML_CUDA_FA_TILE_SPARSE", true);
     static const int64_t min_ratio = ggml_env_int("GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO", 3);
-    if (!enabled || !GGML_CUDA_CC_IS_RDNA2(cc)) {
+    const bool arch = GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+    if (!enabled || !arch) {
         return false;
     }
     const ggml_tensor * Q    = dst->src[0];
@@ -1387,7 +1411,7 @@ static bool ggml_cuda_fattn_tile_shall_use_sparse(const int cc, const ggml_tenso
     float max_bias = 0.0f, logit_softcap = 0.0f;
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    return n_kv_max > 0 && mask != nullptr && dst->src[4] == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
+    return n_kv_max > 0 && mask != nullptr && (Q->ne[0] == 576 || dst->src[4] == nullptr) && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         Q->ne[1] >= 32 && K->ne[1] >= min_ratio*n_kv_max;
 #else
@@ -1423,7 +1447,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 
 #ifdef GGML_USE_HIP
     // sparse: a 16-column tile (8 for D=512 on RDNA2, see above) keeps the query group's union small
-    if constexpr ((DKQ == 256 || DKQ == 512) && DV == DKQ && ncols2 <= 8) {
+    if constexpr (((DKQ == 256 || DKQ == 512) && DV == DKQ && ncols2 <= 8) ||
+                  (DKQ == 576 && DV == 512 && ncols2 <= 16)) {
         if (ggml_cuda_fattn_tile_shall_use_sparse(cc, dst)) {
             static const int sp_cols = (int) ggml_env_int("GGML_CUDA_FA_TILE_SPARSE_COLS", 32);
             auto launch_sparse = [&](auto cols_c) {
@@ -1435,7 +1460,9 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
                     (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, /*use_sparse*/ true, warp_size,
                      /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 16);
             };
-            if constexpr (DKQ == 512 || ncols2 == 1) {
+            if constexpr (DKQ == 576) {
+                launch_sparse(std::integral_constant<int, 16>{});
+            } else if constexpr (DKQ == 512 || ncols2 == 1) {
                 // D=512: 8 columns at most on RDNA2; D=256 with one head per K/V group (MHA, odd GQA): the 16/32-column
                 // <256, n, 1> tiles fail the occupancy query on RDNA2 (see rdna256_mha above)
                 launch_sparse(std::integral_constant<int, 8>{});

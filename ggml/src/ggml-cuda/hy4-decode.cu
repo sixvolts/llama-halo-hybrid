@@ -125,6 +125,190 @@ static __device__ __forceinline__ void hy4_rope_rotate_pair(
 
 
 
+// Writes the binary16 [n_tokens, heads, 576] layout MlaPrefill reads straight from q and the q8_0 wk_b,
+// so the F32 q_nope absorption, its concat with q_pe and mla_q_to_f16 are skipped. HEADS (32/64) heads of
+// a 64-token block share each weight matrix; each wave owns 32 output rows (two 16-row WMMA tiles).
+#if defined(RDNA3)
+using hy4_abs_half16 = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using hy4_abs_float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+static __device__ __forceinline__ hy4_abs_float8 hy4_abs_wmma(hy4_abs_half16 a, hy4_abs_half16 b, hy4_abs_float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+static __device__ __forceinline__ hy4_abs_half16 hy4_abs_load16(const half * p) {
+    union { hy4_abs_half16 h; uint4 u[2]; } v;
+    v.u[0] = *reinterpret_cast<const uint4 *>(p);
+    v.u[1] = *reinterpret_cast<const uint4 *>(p + 8);
+    return v.h;
+}
+
+static __device__ __forceinline__ half2 hy4_abs_q8_pair(uint32_t qx, uint32_t sel) {
+    const uint32_t bits = __builtin_amdgcn_perm(0x64006400u, qx, sel);
+    const half2 h = *reinterpret_cast<const half2 *>(&bits);
+    return __hfma2(h, __float2half2_rn(1.0f), __float2half2_rn(-1152.0f));
+}
+
+static __device__ __forceinline__ hy4_abs_half16 hy4_abs_q8_frag(const block_q8_0 * b, int half_k) {
+    const uint4 raw = *reinterpret_cast<const uint4 *>(b->qs + half_k * 16);
+    const uint32_t q0 = raw.x ^ 0x80808080u;
+    const uint32_t q1 = raw.y ^ 0x80808080u;
+    const uint32_t q2 = raw.z ^ 0x80808080u;
+    const uint32_t q3 = raw.w ^ 0x80808080u;
+    union { hy4_abs_half16 h; half2 h2[8]; } o;
+    o.h2[0] = hy4_abs_q8_pair(q0, 0x07010500u);
+    o.h2[1] = hy4_abs_q8_pair(q0, 0x07030502u);
+    o.h2[2] = hy4_abs_q8_pair(q1, 0x07010500u);
+    o.h2[3] = hy4_abs_q8_pair(q1, 0x07030502u);
+    o.h2[4] = hy4_abs_q8_pair(q2, 0x07010500u);
+    o.h2[5] = hy4_abs_q8_pair(q2, 0x07030502u);
+    o.h2[6] = hy4_abs_q8_pair(q3, 0x07010500u);
+    o.h2[7] = hy4_abs_q8_pair(q3, 0x07030502u);
+    return o.h;
+}
+#endif
+
+static __global__ void __launch_bounds__(512) hy4_mla_absorb_kernel(
+        const char    * __restrict__ wk_b,        const int64_t wb1, const int64_t wb2,
+        const float   * __restrict__ q_nope,      const int64_t sn_tok, const int64_t sn_head,
+        const float   * __restrict__ q_pe_src,    const int64_t sq_tok, const int64_t sq_head,
+        const int32_t * __restrict__ pos,         const hy4_rope_params rp,
+        const int heads, const int n_tokens, const int nope, const int n_rot,
+        half          * __restrict__ out16) {
+#if defined(RDNA3)
+    constexpr int kTok = 64;
+    constexpr int kTiles = kTok / 16;
+    constexpr int kOut = 512;
+    constexpr int kOutPitch = kOut + 8;
+    constexpr int kMaxK = 192;
+    constexpr int kBlocks = kMaxK / 32;
+    const int g  = (int) blockIdx.x;
+    const int t0 = (int) blockIdx.y * kTok;
+    const int tid = (int) threadIdx.x;
+    const int wave = tid / 32;
+    const int lane = tid % 32;
+    const int row = lane % 16;
+    const int half_id = lane / 16;
+    const int o0 = wave * 32;
+
+    __shared__ __align__(16) half xs[kTok * (kMaxK + 8)];
+    __shared__ __align__(16) half os[16 * kOutPitch];
+    const int pitch = nope + 8;
+    const int head_k = nope + n_rot;
+    const int row_out = kOut + n_rot;
+
+    for (int c = tid % 64 * 4; c < nope; c += 256) {
+        for (int r = tid / 64; r < kTok; r += 8) {
+            const int t = min(t0 + r, n_tokens - 1);
+            const float4 v = *reinterpret_cast<const float4 *>(
+                    q_nope + (int64_t) t * sn_tok + (int64_t) g * sn_head + c);
+            half * d = xs + r * pitch + c;
+            d[0] = __float2half(v.x);
+            d[1] = __float2half(v.y);
+            d[2] = __float2half(v.z);
+            d[3] = __float2half(v.w);
+        }
+    }
+
+    const int k_block_bytes = (int) sizeof(block_q8_0); // 34
+    const char * wbase = wk_b + (int64_t) g * wb2;
+    const int mrow[2] = { o0 + row, o0 + 16 + row };
+    const char * wrow[2] = { wbase + (int64_t) mrow[0] * wb1, wbase + (int64_t) mrow[1] * wb1 };
+    float dv[2][kBlocks];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) {
+            dv[c][b] = __half2float(((const block_q8_0 *) (wrow[c] + b * k_block_bytes))->d);
+        }
+    }
+    hy4_abs_half16 bv[2];
+    bv[0] = hy4_abs_q8_frag((const block_q8_0 *) wrow[0], 0);
+    bv[1] = hy4_abs_q8_frag((const block_q8_0 *) wrow[1], 0);
+    __syncthreads();
+
+    hy4_abs_float8 acc[kTiles][2] = {};
+    hy4_abs_float8 part[kTiles][2] = {};
+    const int steps = nope / 16;
+    for (int s = 0; s < steps; ++s) {
+        const int kk = s * 16;
+        hy4_abs_half16 nb[2] = { bv[0], bv[1] };
+        if (s + 1 < steps) {
+            const int sb = (s + 1) / 2;
+            const int sh = (s + 1) & 1;
+            nb[0] = hy4_abs_q8_frag((const block_q8_0 *) (wrow[0] + sb * k_block_bytes), sh);
+            nb[1] = hy4_abs_q8_frag((const block_q8_0 *) (wrow[1] + sb * k_block_bytes), sh);
+        }
+#pragma unroll
+        for (int r = 0; r < kTiles; ++r) {
+            const hy4_abs_half16 a = hy4_abs_load16(xs + (r * 16 + row) * pitch + kk);
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                part[r][c] = hy4_abs_wmma(a, bv[c], part[r][c]);
+            }
+        }
+        if (s % 2 == 1) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const float d = dv[c][s / 2];
+#pragma unroll
+                for (int r = 0; r < kTiles; ++r) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[r][c][i] += d * part[r][c][i];
+                    }
+                    part[r][c] = {};
+                }
+            }
+        }
+        bv[0] = nb[0];
+        bv[1] = nb[1];
+    }
+
+#pragma unroll
+    for (int r = 0; r < kTiles; ++r) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                os[(2 * i + half_id) * kOutPitch + o0 + c * 16 + row] = __float2half(acc[r][c][i]);
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < 16 * (kOut / 8); i += 512) {
+            const int rr = i / (kOut / 8);
+            const int c  = i % (kOut / 8) * 8;
+            const int t  = t0 + r * 16 + rr;
+            if (t < n_tokens) {
+                *reinterpret_cast<uint4 *>(out16 + ((int64_t) t * heads + g) * row_out + c) =
+                    *reinterpret_cast<const uint4 *>(os + rr * kOutPitch + c);
+            }
+        }
+        {
+            const int rr   = tid / 32;
+            const int pair = tid % 32;
+            const int t    = t0 + r * 16 + rr;
+            if (t < n_tokens && pair < n_rot / 2) {
+                const float * pe = q_pe_src + (int64_t) t * sq_tok + (int64_t) g * sq_head;
+                int o0r, o1r;
+                float r0, r1;
+                hy4_rope_rotate_pair(pe, n_rot / 2, pair, rp, pos, t, n_tokens, o0r, o1r, r0, r1);
+                half * d = out16 + ((int64_t) t * heads + g) * row_out + kOut;
+                d[o0r] = __float2half(r0);
+                d[o1r] = __float2half(r1);
+            }
+        }
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(wk_b, wb1, wb2, q_nope, sn_tok, sn_head, q_pe_src, sq_tok, sq_head,
+        pos, rp, heads, n_tokens, nope, n_rot, out16);
+    NO_DEVICE_CODE;
+#endif
+}
+
+
+
 template <bool HOST_IDX64>
 static __global__ void __launch_bounds__(128) hy4_mla_kv_prep_kernel(
         const float   * __restrict__ kv_src,     const int64_t s_kv1,
@@ -200,40 +384,45 @@ static __global__ void __launch_bounds__(160) hy4_mla_q_prep_kernel(
         const hy4_rope_params        rp,
         float         * __restrict__ dst_f32,    const int64_t sd1, const int64_t sd2,
         half          * __restrict__ dst_f16) {
-    const int h   = blockIdx.x;
-    const int t   = blockIdx.y;
+    const int h   = blockIdx.y;
     const int tid = threadIdx.x;
     const int d_tot = nope_dim + n_rot;
+    const int half_rot = n_rot / 2;
 
-    float * out32 = dst_f32 ? (dst_f32 + (int64_t) t * sd2 + (int64_t) h * sd1) : nullptr;
-    half  * out16 = dst_f16 ? (dst_f16 + ((int64_t) t * n_head + h) * d_tot) : nullptr;
+    for (int dt = 0; dt < 8; ++dt) {
+        const int t = (int) blockIdx.x * 8 + dt;
+        if (t >= n_tokens) {
+            break;
+        }
+        float * out32 = dst_f32 ? (dst_f32 + (int64_t) t * sd2 + (int64_t) h * sd1) : nullptr;
+        half  * out16 = dst_f16 ? (dst_f16 + ((int64_t) t * n_head + h) * d_tot) : nullptr;
 
-    if (tid < 128) {
-        // nope_dim == 512: 128 threads x float4, coalesced along dim 0 of q_nope
-        const float * src = q_nope + (int64_t) h * sn1 + (int64_t) t * sn2;
-        const float4 v = ((const float4 *) src)[tid];
-        if (out32) {
-            ((float4 *) out32)[tid] = v;
-        }
-        if (out16) {
-            ((half2 *) out16)[2*tid + 0] = make_half2(v.x, v.y);
-            ((half2 *) out16)[2*tid + 1] = make_half2(v.z, v.w);
-        }
-    } else {
-        const int pair = tid - 128;
-        const int half_rot = n_rot / 2;
-        if (pair < half_rot) {
-            const float * pe = q_pe_src + (int64_t) h * sq1 + (int64_t) t * sq2;
-            int o0, o1;
-            float r0, r1;
-            hy4_rope_rotate_pair(pe, half_rot, pair, rp, pos, t, n_tokens, o0, o1, r0, r1);
+        if (tid < 128) {
+            // nope_dim == 512: 128 threads x float4, coalesced along dim 0 of q_nope
+            const float * src = q_nope + (int64_t) h * sn1 + (int64_t) t * sn2;
+            const float4 v = ((const float4 *) src)[tid];
             if (out32) {
-                out32[nope_dim + o0] = r0;
-                out32[nope_dim + o1] = r1;
+                ((float4 *) out32)[tid] = v;
             }
             if (out16) {
-                out16[nope_dim + o0] = __float2half(r0);
-                out16[nope_dim + o1] = __float2half(r1);
+                ((half2 *) out16)[2*tid + 0] = make_half2(v.x, v.y);
+                ((half2 *) out16)[2*tid + 1] = make_half2(v.z, v.w);
+            }
+        } else {
+            const int pair = tid - 128;
+            if (pair < half_rot) {
+                const float * pe = q_pe_src + (int64_t) h * sq1 + (int64_t) t * sq2;
+                int o0, o1;
+                float r0, r1;
+                hy4_rope_rotate_pair(pe, half_rot, pair, rp, pos, t, n_tokens, o0, o1, r0, r1);
+                if (out32) {
+                    out32[nope_dim + o0] = r0;
+                    out32[nope_dim + o1] = r1;
+                }
+                if (out16) {
+                    out16[nope_dim + o0] = __float2half(r0);
+                    out16[nope_dim + o1] = __float2half(r1);
+                }
             }
         }
     }
@@ -500,6 +689,147 @@ static __global__ void __launch_bounds__(1024) hy4_norm_add_norm_kernel(
     }
 }
 
+// Hy4 attention tail: wv_b per head on the F32 attention output, sigmoid gate in the epilogue, binary16
+// output in the token-major [n_tokens, heads*256] layout the output projection's WMMA pre-pass reads.
+// One block per (head, 64-token tile); 8 waves cover the 256 output rows (32 rows per wave), the token
+// input is staged per 128-dim K chunk so the whole K=512 tile fits LDS.
+static __device__ __forceinline__ float hy4_tail_f16_sat(const float x) {
+    return x != x ? x : fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
+#if defined(RDNA3)
+static __device__ __forceinline__ half2 hy4_tail_q8_pair(uint32_t qx, uint32_t sel, half2 d2, half2 nd2) {
+    const uint32_t bits = __builtin_amdgcn_perm(0x64006400u, qx, sel);
+    return __hfma2(*reinterpret_cast<const half2 *>(&bits), d2, nd2);
+}
+
+static __device__ __forceinline__ hy4_abs_half16 hy4_tail_q8_frag(const block_q8_0 * b, int half_k, half2 d2, half2 nd2) {
+    const uint4 raw = *reinterpret_cast<const uint4 *>(b->qs + half_k * 16);
+    const uint32_t q0 = raw.x ^ 0x80808080u;
+    const uint32_t q1 = raw.y ^ 0x80808080u;
+    const uint32_t q2 = raw.z ^ 0x80808080u;
+    const uint32_t q3 = raw.w ^ 0x80808080u;
+    union { hy4_abs_half16 h; half2 h2[8]; } o;
+    o.h2[0] = hy4_tail_q8_pair(q0, 0x07010500u, d2, nd2);
+    o.h2[1] = hy4_tail_q8_pair(q0, 0x07030502u, d2, nd2);
+    o.h2[2] = hy4_tail_q8_pair(q1, 0x07010500u, d2, nd2);
+    o.h2[3] = hy4_tail_q8_pair(q1, 0x07030502u, d2, nd2);
+    o.h2[4] = hy4_tail_q8_pair(q2, 0x07010500u, d2, nd2);
+    o.h2[5] = hy4_tail_q8_pair(q2, 0x07030502u, d2, nd2);
+    o.h2[6] = hy4_tail_q8_pair(q3, 0x07010500u, d2, nd2);
+    o.h2[7] = hy4_tail_q8_pair(q3, 0x07030502u, d2, nd2);
+    return o.h;
+}
+#endif
+
+static __global__ void __launch_bounds__(256) hy4_attn_tail_kernel(
+        const char  * __restrict__ wv,       const int64_t wb1, const int64_t wb2,
+        const void  * __restrict__ attn,     const int64_t sa_tok, const int64_t sa_head, const int attn_f16,
+        const float * __restrict__ gate,     const int64_t sg_tok,
+        const int heads, const int n_tokens,
+        half        * __restrict__ out16,    const int64_t so_tok) {
+#if defined(RDNA3)
+    constexpr int kTok       = 64;
+    constexpr int kTiles     = kTok / 16;
+    constexpr int kOut       = 256;
+    constexpr int kK         = 512;
+    constexpr int kChunk     = 128;
+    constexpr int kChunkPad  = kChunk + 8;
+    constexpr int kStepsCh   = kChunk / 16;
+    constexpr int kBlocks    = kK / 32;
+
+    __shared__ __align__(16) half  xs[kTok * kChunkPad];
+    __shared__ __align__(16) float os[16][kOut + 8];
+
+    const int g      = (int) blockIdx.x;
+    const int t0     = (int) blockIdx.y * kTok;
+    const int tid    = (int) threadIdx.x;
+    const int wave   = tid / 32;
+    const int lane   = tid % 32;
+    const int row    = lane % 16;
+    const int half_id = lane / 16;
+    const int o0     = wave * 32;
+
+    const int k_block_bytes = (int) sizeof(block_q8_0);
+    const char * wbase = wv + (int64_t) g * wb2;
+    const char * wrow[2] = {
+        wbase + (int64_t) (o0 + row) * wb1,
+        wbase + (int64_t) (o0 + 16 + row) * wb1
+    };
+
+    hy4_abs_float8 acc[kTiles][2] = {};
+
+    for (int kc = 0; kc < kK / kChunk; ++kc) {
+        const int k0 = kc * kChunk;
+        for (int i = tid; i < kTok * (kChunk / 4); i += 256) {
+            const int r   = i / (kChunk / 4);
+            const int c4  = (i % (kChunk / 4)) * 4;
+            const int t   = min(t0 + r, n_tokens - 1);
+            const int64_t off = (int64_t) t * sa_tok + (int64_t) g * sa_head + k0 + c4;
+            half * d = xs + r * kChunkPad + c4;
+            if (attn_f16) {
+                const uint2 v = *reinterpret_cast<const uint2 *>((const half *) attn + off);
+                *reinterpret_cast<uint2 *>(d) = v;
+            } else {
+                const float4 v = *reinterpret_cast<const float4 *>((const float *) attn + off);
+                d[0] = __float2half(v.x);
+                d[1] = __float2half(v.y);
+                d[2] = __float2half(v.z);
+                d[3] = __float2half(v.w);
+            }
+        }
+        __syncthreads();
+
+        for (int ls = 0; ls < kStepsCh; ++ls) {
+            const int s  = kc * kStepsCh + ls;
+            const int sb = s / 2;
+            const int hk = s & 1;
+            const block_q8_0 * b0 = (const block_q8_0 *) (wrow[0] + sb * k_block_bytes);
+            const block_q8_0 * b1 = (const block_q8_0 *) (wrow[1] + sb * k_block_bytes);
+            const float d0 = __half2float(b0->d);
+            const float d1 = __half2float(b1->d);
+            const half2 d20 = __float2half2_rn(d0), nd20 = __float2half2_rn(-1152.0f * d0);
+            const half2 d21 = __float2half2_rn(d1), nd21 = __float2half2_rn(-1152.0f * d1);
+            const hy4_abs_half16 bv0 = hy4_tail_q8_frag(b0, hk, d20, nd20);
+            const hy4_abs_half16 bv1 = hy4_tail_q8_frag(b1, hk, d21, nd21);
+#pragma unroll
+            for (int r = 0; r < kTiles; ++r) {
+                const hy4_abs_half16 a = hy4_abs_load16(xs + (r * 16 + row) * kChunkPad + ls * 16);
+                acc[r][0] = hy4_abs_wmma(a, bv0, acc[r][0]);
+                acc[r][1] = hy4_abs_wmma(a, bv1, acc[r][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int r = 0; r < kTiles; ++r) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                os[2 * i + half_id][o0 + c * 16 + row] = acc[r][c][i];
+            }
+        }
+        __syncthreads();
+        const int tbase = t0 + r * 16;
+        for (int tok = 0; tok < 16; ++tok) {
+            const int t = tbase + tok;
+            if (t < n_tokens) {
+                const int64_t off = (int64_t) g * kOut + tid;
+                const float gl = gate[(int64_t) t * sg_tok + off];
+                const float gv = 1.0f / (1.0f + __expf(-gl));
+                const float v  = os[tok][tid] * gv;
+                out16[(int64_t) t * so_tok + off] = __float2half_rn(hy4_tail_f16_sat(v));
+            }
+        }
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(wv, wb1, wb2, attn, sa_tok, sa_head, attn_f16, gate, sg_tok, heads, n_tokens, out16, so_tok);
+    NO_DEVICE_CODE;
+#endif
+}
+
 } // namespace
 
 void ggml_cuda_mla_q16_init(ggml_backend_cuda_context & ctx) {
@@ -507,11 +837,12 @@ void ggml_cuda_mla_q16_init(ggml_backend_cuda_context & ctx) {
         return;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_RDNA4(cc)) {
+    if (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3(cc)) {
         return;
     }
-    // 8 verify tokens x 64 heads x 576 halfs = 576 KiB; allocated once before HIP graph capture
-    constexpr size_t cap = 8u * 64u * 576u;
+    // decode/verify keeps 8 tokens; RDNA3.5 prefill keeps a 4096-token side copy so the fused Q prep can write
+    // Q16 directly and skip the F32 concat + mla_q_to_f16 pass
+    const size_t cap = GGML_CUDA_CC_IS_RDNA3_5(cc) ? 4096u * 64u * 576u : 8u * 64u * 576u;
     void * p = nullptr;
     if (cudaMalloc(&p, cap * sizeof(half)) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -519,6 +850,26 @@ void ggml_cuda_mla_q16_init(ggml_backend_cuda_context & ctx) {
     }
     ctx.mla_q16_buf = (half *) p;
     ctx.mla_q16_cap = cap;
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        // preallocate the attention side buffers before graph capture so the FA16/tail fusions stay active
+        // in captured HIP graphs; 4096 tokens covers the prefill widths the Q16 side buffer covers
+        const size_t attn_cap = 4096u * 64u * 512u;
+        const size_t tail_cap = 4096u * 64u * 256u;
+        void * pa = nullptr;
+        if (ctx.attn16_buf == nullptr && cudaMalloc(&pa, attn_cap * sizeof(half)) == cudaSuccess) {
+            ctx.attn16_buf = (half *) pa;
+            ctx.attn16_cap = attn_cap;
+        } else {
+            (void) cudaGetLastError();
+        }
+        void * pt = nullptr;
+        if (ctx.tail16_buf == nullptr && cudaMalloc(&pt, tail_cap * sizeof(half)) == cudaSuccess) {
+            ctx.tail16_buf = (half *) pt;
+            ctx.tail16_cap = tail_cap;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
 }
 
 void ggml_cuda_op_hy4_mla_kv_prep(
@@ -587,7 +938,7 @@ void ggml_cuda_op_hy4_mla_q_prep(
     const hy4_rope_params rp = hy4_extract_rope_params(rope, neox_reorder);
     const int32_t * pos = (const int32_t *) rope->src[1]->data;
 
-    const auto lp = ggml_cuda_kernel_launch_params(dim3(n_head, n_tokens, 1), dim3(160, 1, 1), 0, ctx.stream());
+    const auto lp = ggml_cuda_kernel_launch_params(dim3((n_tokens + 7) / 8, n_head, 1), dim3(160, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(hy4_mla_q_prep_kernel, lp,
         (const float *) q_nope_abs->data, q_nope_abs->nb[1] / sizeof(float), q_nope_abs->nb[2] / sizeof(float),
         (const float *) q_pe_src->data,   q_pe_src->nb[1]   / sizeof(float), q_pe_src->nb[2]   / sizeof(float),
@@ -596,6 +947,60 @@ void ggml_cuda_op_hy4_mla_q_prep(
         dst_f32 ? (int64_t) (dst_f32->nb[1] / sizeof(float)) : 0,
         dst_f32 ? (int64_t) (dst_f32->nb[2] / sizeof(float)) : 0,
         dst_f16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
+void ggml_cuda_op_hy4_mla_absorb(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * wk_b,
+        const ggml_tensor * q_nope,
+        const ggml_tensor * q_pe_src,
+        const ggml_tensor * rope,
+        bool                neox_reorder,
+        half              * dst_f16) {
+    const int heads    = (int) q_nope->ne[2];
+    const int n_tokens = (int) q_nope->ne[1];
+    const int nope     = (int) q_nope->ne[0];
+    const int n_rot    = (int) rope->ne[0];
+    GGML_ASSERT(nope == 192 && n_rot > 0 && n_rot <= 64 && (n_rot % 2 == 0));
+    GGML_ASSERT(wk_b->type == GGML_TYPE_Q8_0 && wk_b->ne[0] == nope && wk_b->ne[1] == 512 && wk_b->ne[2] == heads);
+    GGML_ASSERT(q_nope->type == GGML_TYPE_F32 && q_nope->nb[0] == sizeof(float));
+    GGML_ASSERT(q_pe_src->type == GGML_TYPE_F32 && q_pe_src->nb[0] == sizeof(float));
+    const hy4_rope_params rp = hy4_extract_rope_params(rope, neox_reorder);
+    const int32_t * pos = (const int32_t *) rope->src[1]->data;
+    const auto lp = ggml_cuda_kernel_launch_params(dim3(heads, (n_tokens + 63) / 64, 1), dim3(512, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(hy4_mla_absorb_kernel, lp,
+        (const char *) wk_b->data, wk_b->nb[1], wk_b->nb[2],
+        (const float *) q_nope->data, q_nope->nb[1] / sizeof(float), q_nope->nb[2] / sizeof(float),
+        (const float *) q_pe_src->data, q_pe_src->nb[2] / sizeof(float), q_pe_src->nb[1] / sizeof(float),
+        pos, rp, heads, n_tokens, nope, n_rot, dst_f16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_op_hy4_attn_tail(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * wv_b,
+        const ggml_tensor * attn,
+        const ggml_tensor * gate,
+        const half        * attn16,
+        half              * dst_f16) {
+    const int heads    = (int) wv_b->ne[2];
+    const int n_tokens = (int) attn->ne[2];
+    GGML_ASSERT(wv_b->type == GGML_TYPE_Q8_0 && wv_b->ne[0] == 512 && wv_b->ne[1] == 256 && heads > 0);
+    GGML_ASSERT(attn->type == GGML_TYPE_F32 && attn->ne[0] == 512 && attn->ne[1] == heads && attn->ne[2] == n_tokens);
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && gate->ne[0] == heads * 256 && gate->ne[1] == n_tokens);
+    const bool f16 = attn16 != nullptr;
+    const uintptr_t base = f16 ? (uintptr_t) attn16 : (uintptr_t) attn->data;
+    // the side copy has the same element layout as the F32 attention result
+    const int64_t sa_tok  = (int64_t) attn->nb[2] / sizeof(float);
+    const int64_t sa_head = (int64_t) attn->nb[1] / sizeof(float);
+    const auto lp = ggml_cuda_kernel_launch_params(dim3(heads, (n_tokens + 63) / 64, 1), dim3(256, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(hy4_attn_tail_kernel, lp,
+        (const char *) wv_b->data, wv_b->nb[1], wv_b->nb[2],
+        (const void *) base, sa_tok, sa_head, (int) f16,
+        (const float *) gate->data, gate->nb[1] / sizeof(float),
+        heads, n_tokens, dst_f16, (int64_t) heads * 256);
     CUDA_CHECK(cudaGetLastError());
 }
 

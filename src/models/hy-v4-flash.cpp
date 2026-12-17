@@ -766,7 +766,7 @@ llama_model_hy_v4_flash::graph::build_hc_pre(
 
     // at decode widths the whole prologue (flat norm, 2*hc projection, gates, reduce) is one op; the
     // post view is the same layout, so the hc_post and the following norm can be fused into it by the backend too
-    if (cparams.fused_hy4_hc && cparams.fused_dsv4_hc_mix && il >= 0 && nt <= 8 && hc_fn->ne[1] == 2*hc &&
+    if (cparams.fused_hy4_hc && cparams.fused_dsv4_hc_mix && il >= 0 && hc_fn->ne[1] == 2*hc &&
             (hc_fn->type == GGML_TYPE_Q8_0 || hc_fn->type == GGML_TYPE_F32)) {
         ggml_tensor * mix = ggml_dsv4_hc_mix_nocomb(ctx0, x, hc_fn, hc_scale, hc_base,
                 hparams.f_norm_rms_eps, hparams.dsv4_hc_eps, hparams.hc_magnitude);
@@ -1172,6 +1172,11 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     const float kq_scale    = 1.0f / sqrtf(float(n_embd_head_k));
     const float freq_base_l = model.get_rope_freq_base(cparams, il);
 
+    // the gate reads the layer input; the attention tail fusion reads its logits from v_b's epilogue
+    ggml_tensor * gate_logits = build_lora_mm(layer.wqkv_gate, cur);
+    cb(gate_logits, "attn_gate_logits", il);
+    ggml_build_forward_expand(gf, gate_logits);
+
     ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
     qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "q_resid", il);
@@ -1344,8 +1349,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     }
     cb(attn, "attn_kqv", il);
 
-    ggml_tensor * gate = build_lora_mm(layer.wqkv_gate, cur);
-    gate = ggml_sigmoid(ctx0, gate);
+    ggml_tensor * gate = ggml_sigmoid(ctx0, gate_logits);
+    cb(gate, "attn_gate", il);
     attn = ggml_mul(ctx0, attn, gate);
     cb(attn, "attn_gated", il);
 
@@ -1413,6 +1418,8 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     if (hparams.use_mrope()) {
         inp_pos = hy_v4_flash_pos(ctx0, inp_pos, n_tokens);
     }
+    // keep the shared position concat ahead of the per-layer Q chains so they stay contiguous for fusion
+    ggml_build_forward_expand(gf, inp_pos);
 
     // the sparse layers are in the DSA cache with their indexer, the sliding-window layers in the SWA cache
     list_attn = hy_v4_flash_list_attn(cparams, hparams,
@@ -1608,6 +1615,8 @@ llama_model_hy_v4_flash::graph_mtp::graph_mtp(const llama_model & model, const l
     if (hparams.use_mrope()) {
         inp_pos = hy_v4_flash_pos(ctx0, inp_pos, n_tokens);
     }
+    // keep the shared position concat ahead of the per-layer Q chains so they stay contiguous for fusion
+    ggml_build_forward_expand(gf, inp_pos);
 
     // At decode/verify widths where every token is output, out_ids is identity [0..n-1]; omitting get_rows lets
     // shared_head_norm's q8_side copy feed the output head directly (allow_reuse checks n_outputs).

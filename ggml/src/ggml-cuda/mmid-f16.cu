@@ -375,13 +375,18 @@ __launch_bounds__(256) __global__
       } else if constexpr (kIQ4XS) {
         // block_iq4_xs is 136 bytes: d | scales_h, scales_l[4], then the 8 sub-block chunks; the
         // stage's thread f_c takes sub-block (kb0 % 8) + f_c, whose 16 qs bytes sit at 8 + 16 * sb32.
+        // The header covers all four stages of the superblock, so load it only on the first stage.
         const int block = kb0 / 8;
         const int sb32 = (kb0 % 8) + f_c;
-        const auto* w2 = reinterpret_cast<const uint2*>(f_ptr[u] + block * kIQ4XSBlockBytes);
+        const std::uint8_t* bp = f_ptr[u] + block * kIQ4XSBlockBytes;
+        if (kb0 % 8 == 0) {
+          const uint2 h = *reinterpret_cast<const uint2*>(bp);
+          f_dm[u] = h.x;            // low 16 bits: d, high 16 bits: scales_h
+          f_scales_l[u] = h.y;
+        }
+        const uint2* w2 = reinterpret_cast<const uint2*>(bp);
         const uint2 c0 = w2[1 + 2 * sb32];
         const uint2 c1 = w2[2 + 2 * sb32];
-        f_dm[u] = w2[0].x;          // low 16 bits: d, high 16 bits: scales_h
-        f_scales_l[u] = w2[0].y;
         f_codes[u] = make_uint4(c0.x, c0.y, c1.x, c1.y);
       } else {
         constexpr int kBlockChunks = kQ5K ? 11 : 9;
@@ -1030,11 +1035,15 @@ static void mmid_f16_launch(const void * w, const __half * x, const int32_t * ti
       w, x, tiles, bounds, rows_in, rows_out, nullptr, out, nullptr, m, k, nullptr, rows_tok, reduce_weights);
 }
 
-static int mmid_f16_choose_bn(const int64_t mean) {
+static int mmid_f16_choose_bn(const int64_t mean, WeightType type) {
   // GGML_CUDA_MMID_F16_BN: override token tile width (16, 48, 80, 112) for tuning/A/B
   static const int bn_env = (int) ggml_env_int("GGML_CUDA_MMID_F16_BN", 0);
   if (bn_env == 16 || bn_env == 48 || bn_env == 80 || bn_env == 112) {
     return bn_env;
+  }
+  // IQ4_XS's codebook lookups make the smaller tile's higher occupancy win at the model's 64-row buckets
+  if (type == WeightType::kIQ4_XS) {
+    return 80;
   }
   // A tile refetches its whole weight block. Use the widest tile so a
   // bucket that spans several token tiles does not stream the block again.
@@ -1136,7 +1145,7 @@ bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src
       (int) n_experts, (int) n_tokens, (int) n_used, (int) ne11, si1, sis1, /*write_inverse =*/ false, stream);
 
   const int64_t mean = n_rows / n_experts;
-  const int bn = mmid_f16_choose_bn(mean);
+  const int bn = mmid_f16_choose_bn(mean, type);
   const int cap = (int) (n_rows / bn + n_experts);
   ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool(), cap);
   switch (bn) {
@@ -1225,7 +1234,7 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
       (int) n_experts, (int) n_tokens, (int) n_used, 1, si1, 1, /*write_inverse =*/ false, stream);
 
   const int64_t mean = n_rows / n_experts;
-  const int bn = mmid_f16_choose_bn(mean);
+  const int bn = mmid_f16_choose_bn(mean, tg);
   const int cap = (int) (n_rows / bn + n_experts);
   ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool(), cap);
   switch (bn) {

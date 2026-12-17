@@ -744,11 +744,14 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     // (halo-hybrid, 2026-09-26: 16M -> 8M. Qwen3.8's 2560 x 6144 ssm_out / attn_output and 6144 x 2560 attn_gate
     //  (15.7M each) read f32 in-kernel at 17.7 / 28 TFLOPS; with the pre-pass 2.49 vs 3.45 ms and 2.09 vs 2.40 ms per
     //  2048 tokens on gfx1151. The f16 rounding of the activations is the same either way.)
-    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
+    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 1 * 1024 * 1024);
     const bool prepass = WT != GGML_TYPE_BF16 && M * K > prepass_min;
     if (prepass) {
         // the producer may have written the f16 copy already (hc.cu, f16 side copies): the same conversion
         const half * pre = ggml_cuda_f16_side_find(ctx, src1);
+        if (pre == nullptr) {
+            pre = ggml_cuda_tail16_find(ctx, src1);
+        }
         ggml_cuda_pool_alloc<half> x16_buf(ctx.pool());
         if (pre == nullptr) {
             x16_buf.alloc((size_t) N * K);
@@ -810,7 +813,7 @@ bool ggml_cuda_mul_mat_q_wmma_hc_mix(ggml_backend_cuda_context & ctx, const ggml
     const int64_t M = w->ne[1];
     const int64_t N = x->ne[1];
     // the same path the plain GEMM would take for this shape (f32 activations read in-kernel), see mmqw_launch
-    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
+    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 1 * 1024 * 1024);
     if (K % 64 != 0 || M != hc * n_embd || M % 128 != 0 || n_embd % 16 != 0 || N < 64 || x->ne[0] != K || M * K > prepass_min ||
             xn->ne[0] != M || xn->ne[1] != N || out->ne[0] != n_embd || out->ne[1] != N) {
         return false;
@@ -863,7 +866,7 @@ bool ggml_cuda_mul_mat_q_wmma_gdn_conv(ggml_backend_cuda_context & ctx, const gg
         return false;
     }
     // the tile mmqw_launch takes for this shape: the f16 pre-pass and 128x128 blocks
-    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
+    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 1 * 1024 * 1024);
     const int64_t blocks128 = ((M + 127) / 128) * ((N + 127) / 128);
     if (M * K <= prepass_min || blocks128 < 2 * ggml_cuda_info().devices[ctx.device].nsm) {
         return false;
@@ -908,7 +911,7 @@ bool ggml_cuda_mul_mat_q_wmma_prepass(const ggml_backend_cuda_context & ctx, con
     GGML_UNUSED_VARS(ctx, src0, src1);
     return false;
 #else
-    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
+    static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 1 * 1024 * 1024);
     return mmqw_accepts(ctx, src0, src1) && src0->ne[0] * src0->ne[1] > prepass_min;
 #endif
 }

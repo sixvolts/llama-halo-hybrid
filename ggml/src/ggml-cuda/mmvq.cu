@@ -697,6 +697,14 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
         return generic;
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA2) {
+        // gfx1151: long-K q8 rows starve a single wave; eight waves split K and meet in LDS (checked in
+        // should_halve_iters so short K keeps the one-wave launch below).
+        if (ncols_dst == 1 && halve_iters && type == GGML_TYPE_Q8_0) {
+            return 8;
+        }
+        return 1;
+    }
     // Navi21 (V620, from llama-navi21-furnace): upstream had no RDNA2 entry, so every dispatch ran as one wave32
     // workgroup. ncols_dst == 1 wants 4 waves to keep enough loads in flight; the verify shapes carry ncols_dst
     // accumulators per wave, so wider blocks stop paying (V620, Qwen3.8-27B: 2..4 at 2 waves +6.3%, 5..8 at 1 wave
@@ -1895,6 +1903,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
+        if (table_id == MMVQ_PARAMETERS_RDNA2) {
+            if (has_ids || type != GGML_TYPE_Q8_0) {
+                return false;
+            }
+            const int wide = calc_nwarps(type, 1, table_id, false, true);
+            if (wide <= 1 || wide == calc_nwarps(type, 1, table_id)) {
+                return false;
+            }
+            return blocks_per_row_x >= 16 * blocks_per_iter_1warp;  // K >= 8192 on gfx1151
+        }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
         }

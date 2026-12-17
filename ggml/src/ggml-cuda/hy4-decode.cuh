@@ -3,8 +3,8 @@
 #include "common.cuh"
 #include "ggml.h"
 
-// halo-hybrid: Hy4 Flash decode glue fusions (K2). Each replaces a chain of small per-layer launches on the
-// R9700 trunk and MTP draft block at decode/verify widths (n_tokens <= 8).
+// Hy4 Flash glue fusions. Each replaces a chain of small per-layer launches on the
+// R9700 trunk and MTP draft block (decode/verify), with prefill widths added where noted.
 
 // RMS_NORM(kv_cmpr) -> MUL(w_kv) + [neox reorder] + ROPE(k_pe) -> CONCAT(Kcur) -> [HY4_KV_STORE] + [SET_ROWS]
 void ggml_cuda_op_hy4_mla_kv_prep(
@@ -26,6 +26,25 @@ void ggml_cuda_op_hy4_mla_q_prep(
         bool                neox_reorder,
         ggml_tensor       * dst_f32,    // CONCAT dst [576, n_head, nt], may be null when dst_f16 is sole consumer
         half              * dst_f16);   // optional [576, n_head, nt] F16 side buffer for flash_attn_mla64
+
+// wk_b * q_nope + q_pe RoPE -> direct F16 [nt, n_head, 576] MLA64 side buffer (RDNA3.5 prefill)
+void ggml_cuda_op_hy4_mla_absorb(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * wk_b,
+        const ggml_tensor * q_nope,     // [192, nt, n_head] view of q
+        const ggml_tensor * q_pe_src,   // [n_rot, n_head, nt] view of q
+        const ggml_tensor * rope,
+        bool                neox_reorder,
+        half              * dst_f16);   // [nt, n_head, 576] F16 side buffer
+
+// wv_b per head on the F32 attention output, sigmoid gate in the epilogue, binary16 [nt, n_head*256] output
+void ggml_cuda_op_hy4_attn_tail(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * wv_b,
+        const ggml_tensor * attn,       // FLASH_ATTN_EXT dst [512, n_head, nt]
+        const ggml_tensor * gate,       // raw gate logits [n_head*256, nt]
+        const half        * attn16,     // optional F16 attention output (nullptr: read attn F32)
+        half              * dst_f16);   // [nt, n_head*256] token-major F16 side buffer
 
 // RMS_NORM(ik) -> MUL(w_knorm) -> MUL_MAT(W_v) + MUL_MAT(W_g) -> CONCAT -> SET_ROWS(k_lid F16)
 void ggml_cuda_op_hy4_indexer_k_prep(

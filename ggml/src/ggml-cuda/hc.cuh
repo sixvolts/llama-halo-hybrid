@@ -51,6 +51,12 @@ void ggml_cuda_op_hc_xn_materialize(ggml_backend_cuda_context & ctx, const float
 // producer-side f16 copy of `prod` for the next q8_0 / k-quant WMMA GEMM's pre-pass; nullptr when not available
 half *       ggml_cuda_f16_side_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * prod);
 const half * ggml_cuda_f16_side_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
+// dedicated slot for the fused Hy4 attention tail's gated F16 output (independent of GGML_CUDA_NO_F16_SIDE)
+half *       ggml_cuda_tail16_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * prod);
+const half * ggml_cuda_tail16_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
+// dedicated slot for the F16 Hy4 MLA64 attention output read by the tail kernel
+half *       ggml_cuda_attn16_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * prod);
+void         ggml_cuda_attn16_bind(ggml_backend_cuda_context & ctx, const ggml_tensor * prod);
 // RMS_NORM(x, 128-wide rows) -> MUL(w) -> MUL(., sigmoid(z)) into dst, plus d16 (RDNA3 WMMA) or mmq (RDNA4 MMQ)
 // (skip_dst: dst is not written, the caller runs dst's only consumer on d16 or mmq)
 void ggml_cuda_op_gdn_out_norm_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,

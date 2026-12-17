@@ -301,8 +301,18 @@ llama_context::llama_context(
     cparams.hy4_kv_union_max = (uint32_t) std::max<int64_t>(1, ggml_env_int("LLAMA_HY4_KV_UNION_MAX", 16384));
     // the DSA layers' dense [n_kv, n_tokens] masks exist only to be compacted into the MLA list kernel's key
     // list, so build the list directly while the call is one the kernel takes. The kernel is gated by
-    // GGML_CUDA_FA_MLA64 and is RDNA4-only.
-    cparams.hy4_attn_list = ggml_env_flag("GGML_CUDA_FA_MLA64", false);
+    // GGML_CUDA_FA_MLA64; on RDNA3.5 it defaults on together with the list.
+    bool hy4_list_default = false;
+    for (const auto & md : model.devices) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(md.dev);
+        using has_mla64_fn = bool (*)(ggml_backend_dev_t);
+        auto fn = reinterpret_cast<has_mla64_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dev_is_rdna35"));
+        if (fn != nullptr && fn(md.dev)) {
+            hy4_list_default = true;
+            break;
+        }
+    }
+    cparams.hy4_attn_list = ggml_env_flag("GGML_CUDA_FA_MLA64", hy4_list_default);
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
