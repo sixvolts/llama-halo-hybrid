@@ -591,7 +591,7 @@ llama_context::llama_context(
 
     // Initialize the full vocabulary token ids for backend samplers.
     {
-        const int n_vocab = model.vocab.n_tokens();
+        const int n_vocab = model.get_vocab().n_tokens();
 
         sampling.token_ids_full_vocab.resize(n_vocab);
         for (int i = 0; i < n_vocab; ++i) {
@@ -1455,7 +1455,7 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
-        return logits.data + j*model.vocab.n_tokens();
+        return logits.data + j*model.get_vocab().n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG
@@ -1579,7 +1579,7 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
         if ((size_t) row >= sampling.probs_count.size() || sampling.probs_count[row] == 0) {
             return nullptr;
         }
-        return sampling.probs.data + row*model.vocab.n_tokens();
+        return sampling.probs.data + row*model.get_vocab().n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled probs id %d, reason: %s\n", __func__, idx, err.what());
         return nullptr;
@@ -1598,7 +1598,7 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
         if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
             return nullptr;
         }
-        return sampling.logits.data + row*model.vocab.n_tokens();
+        return sampling.logits.data + row*model.get_vocab().n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled logits id %d, reason: %s\n", __func__, idx, err.what());
         return nullptr;
@@ -1613,7 +1613,7 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
         if (sampling.candidates.has_data() &&
             (size_t) row < sampling.candidates_count.size() &&
             sampling.candidates_count[row] > 0) {
-            return sampling.candidates.data + row*model.vocab.n_tokens();
+            return sampling.candidates.data + row*model.get_vocab().n_tokens();
         }
     } catch (const std::exception & err) {
         // fallback to full vocab list
@@ -1646,7 +1646,7 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
     output_reorder();
 
     if (!sampling.logits.has_data()) {
-        return model.vocab.n_tokens();
+        return model.get_vocab().n_tokens();
     }
 
     try {
@@ -2111,10 +2111,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // eagle3/DFlash: features as encoder input, and non-draft paths fall back to model's input dim
-    const int64_t n_vocab = model.vocab.n_tokens();
+    const int64_t n_vocab = model.get_vocab().n_tokens();
 
     // note: during encode, we always output all tokens and skip position continuity checks (output_all=true)
-    if (!balloc->init(batch_inp, model.vocab, true)) {
+    if (!balloc->init(batch_inp, model.get_vocab(), true)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2360,7 +2360,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    const auto & vocab   = model.vocab;
+    const auto & vocab   = model.get_vocab();
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
@@ -3411,7 +3411,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
-    const auto & vocab   = model.vocab;
+    const auto & vocab   = model.get_vocab();
 
     const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
 
@@ -3609,7 +3609,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
-    const uint64_t n_vocab     = model.vocab.n_tokens();
+    const uint64_t n_vocab     = model.get_vocab().n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
 
@@ -5180,7 +5180,7 @@ void llama_context::opt_epoch_iter(
         // TODO: use llama_batch_ext here
         // (halo-hybrid: compat lives as long as balloc is used below - balloc borrows its embeddings)
         llama_batch_compat compat(this, batch);
-        if (!balloc->init(*compat.batch_ext, model.vocab, true)) {
+        if (!balloc->init(*compat.batch_ext, model.get_vocab(), true)) {
             LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
             return;
         }

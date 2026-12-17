@@ -2263,8 +2263,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        // halo-hybrid: F16-WMMA routed expert GEMM on RDNA3/3.5 at prefill widths (mmid-f16.cu: by default where it
-        // measured faster; GGML_CUDA_MMID_F16=0 off, =1 always)
+        // F16-WMMA routed expert GEMM on RDNA3/3.5 at prefill widths (mmid-f16.cu: on by default
+        // for eligible shapes; GGML_CUDA_MMID_F16=0 restores MMQ)
         if (ggml_cuda_mmid_f16(ctx, src0, src1, ids, dst)) {
             return;
         }

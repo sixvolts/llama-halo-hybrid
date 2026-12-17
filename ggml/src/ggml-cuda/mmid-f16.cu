@@ -10,7 +10,7 @@
 // construction + one packed FMA with a per-(row, K block) half2 scale/bias) and the activations are F16 rows, so the
 // matrix core accumulates the whole K extent in F32 with no per-32 scale arithmetic (the VALU work that saturates MMQ's
 // inner loop on gfx1151). Numerics differ from MMQ (F16 activations and weights instead of q8_1 activations).
-// GGML_CUDA_MMID_F16 unset = auto (small experts at >= 40 rows/expert on RDNA3.5), 0 = off, 1 = always.
+// GGML_CUDA_MMID_F16 unset / 1 = f16 WMMA whenever RDNA3 and the shape is eligible, 0 = off (MMQ).
 
 #include "common.cuh"
 #include "mmid.cuh"
@@ -166,7 +166,8 @@ __launch_bounds__(256) __global__
                              __half* __restrict__ out_half, std::size_t m,
                              std::size_t k, const void* __restrict__ w_up,
                              const std::int32_t* __restrict__ rows_tok = nullptr,
-                             const float* __restrict__ reduce_weights = nullptr) {
+                             const float* __restrict__ reduce_weights = nullptr,
+                             const float glu_limit = 0.0f) {
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128);
   static_assert(BN % 16 == 0 && BN / 16 <= 8);
@@ -580,9 +581,15 @@ __launch_bounds__(256) __global__
           __half values[2];
 #pragma unroll
           for (int v = 0; v < 2; ++v) {
-            float product = base[idx + v + 4 * plane] * base[idx + v];
+            float gate = base[idx + v];
+            float up = base[idx + v + 4 * plane];
+            if (glu_limit > 0.0f) {  // GGML_GLU_OP_SWIGLU_CLAMP: silu(min(gate, limit)) * clamp(up, -limit, limit)
+              gate = fminf(gate, glu_limit);
+              up = fmaxf(fminf(up, glu_limit), -glu_limit);
+            }
+            float product = up * gate;
             asm volatile("" : "+v"(product));
-            float value = product * SigmoidF(base[idx + v]);
+            float value = product * SigmoidF(gate);
             asm volatile("" : "+v"(value));
             values[v] = __float2half(f16_sat(value));
           }
@@ -767,7 +774,7 @@ __launch_bounds__(256) __global__
                              const std::int32_t* __restrict__, const std::int32_t* __restrict__, const std::int32_t* __restrict__,
                              const float* __restrict__, float* __restrict__, __half* __restrict__, std::size_t, std::size_t,
                              const void* __restrict__, const std::int32_t* __restrict__ = nullptr,
-                             const float* __restrict__ = nullptr) { NO_DEVICE_CODE; }
+                             const float* __restrict__ = nullptr, const float = 0.0f) { NO_DEVICE_CODE; }
 #endif
 
 
@@ -830,12 +837,12 @@ __global__ void mmid_f16_convert_src1(const char * __restrict__ src1, __half * _
 template <WeightType kType, int BN>
 static void mmid_f16_launch_pair(const void * w_gate, const void * w_up, const __half * x, const int32_t * tiles, int n_tiles,
                                  const int32_t * bounds, const int32_t * rows_in, const int32_t * rows_out, __half * out_half,
-                                 size_t m, size_t k, cudaStream_t stream) {
+                                 size_t m, size_t k, cudaStream_t stream, float glu_limit) {
   constexpr int kBM = 128;   // 64 gate rows + the 64 matching up rows per block
   constexpr int kBK = 2;
   const dim3 grid((unsigned) ((m + kBM / 2 - 1) / (kBM / 2)), (unsigned) n_tiles);
   RoutedF16GEMMKernel<kType, kBM, BN, kBK, true><<<grid, kThreads, 0, stream>>>(
-      w_gate, x, tiles, bounds, rows_in, rows_out, nullptr, nullptr, out_half, m, k, w_up);
+      w_gate, x, tiles, bounds, rows_in, rows_out, nullptr, nullptr, out_half, m, k, w_up, nullptr, nullptr, glu_limit);
 }
 
 template <WeightType kType, int BN>
@@ -855,17 +862,16 @@ static int mmid_f16_choose_bn(const int64_t mean) {
   if (bn_env == 16 || bn_env == 48 || bn_env == 80 || bn_env == 112) {
     return bn_env;
   }
-  if (mean >= 72) { return 112; }
-  if (mean >= 52) { return  80; }
-  if (mean >= 40) { return  48; }
-  return 16;
+  // A tile refetches its whole weight block. Use the widest tile so a
+  // bucket that spans several token tiles does not stream the block again.
+  return 112;
 }
 
 } // namespace
 
-// GGML_CUDA_MMID_F16: unset = auto (the shapes where it measured faster, see ggml_cuda_mmid_f16), 0 = off, 1 = always
+// GGML_CUDA_MMID_F16: unset / 1 = f16 WMMA for every eligible RDNA3 shape, 0 = off (MMQ)
 static int ggml_cuda_mmid_f16_mode() {
-  static const int mode = getenv("GGML_CUDA_MMID_F16") ? (ggml_env_flag("GGML_CUDA_MMID_F16", false) ? 1 : 0) : -1;
+  static const int mode = getenv("GGML_CUDA_MMID_F16") ? (ggml_env_flag("GGML_CUDA_MMID_F16", false) ? 1 : 0) : 1;
   return mode;
 }
 
@@ -995,8 +1001,12 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   }
   const ggml_tensor * wg = gate->src[0], * wu = up->src[0], * src1 = gate->src[1], * ids = gate->src[2];
   WeightType tg, tu, td;
+  const ggml_glu_op glu_op = glu->op == GGML_OP_GLU ? ggml_get_glu_op(glu) : GGML_GLU_OP_COUNT;
+  // GGML_GLU_OP_SWIGLU_CLAMP (Hy4 Flash: silu(min(gate, limit)) * clamp(up, -limit, limit), limit 10) is the SwiGLU
+  // epilogue with a limit.
+  const float glu_limit = glu_op == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : 0.0f;
   if (up->src[1] != src1 || up->src[2] != ids || down->src[2] != ids || down->src[1] != glu ||
-      glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+      (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) || ggml_get_op_params_i32(glu, 1) != 0 ||
       glu->src[0] != gate || glu->src[1] != up || !ggml_are_same_shape(wg, wu) ||
       !mmid_f16_check(ctx, wg, src1, ids, gate, tg) || !mmid_f16_check(ctx, wu, src1, ids, up, tu) ||
       !mmid_f16_check(ctx, down->src[0], glu, ids, down, td) || tg != tu ||
@@ -1049,10 +1059,10 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   const int32_t * down_in  = compact_act ? nullptr : out_g.get();
 #define MMID_F16_PAIR_CASE(T) \
   switch (bn) { \
-    case 112: mmid_f16_launch_pair<T, 112>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
-    case  80: mmid_f16_launch_pair<T,  80>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
-    case  48: mmid_f16_launch_pair<T,  48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
-    default:  mmid_f16_launch_pair<T,  16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
+    case 112: mmid_f16_launch_pair<T, 112>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
+    case  80: mmid_f16_launch_pair<T,  80>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
+    case  48: mmid_f16_launch_pair<T,  48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
+    default:  mmid_f16_launch_pair<T,  16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
   }
   if (tg == WeightType::kQ4_K) { MMID_F16_PAIR_CASE(WeightType::kQ4_K) } else { MMID_F16_PAIR_CASE(WeightType::kQ5_K) }
 #undef MMID_F16_PAIR_CASE

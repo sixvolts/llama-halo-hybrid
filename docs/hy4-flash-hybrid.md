@@ -182,8 +182,12 @@ command. Backend-op slices and `test-llama-archs` cover both GPUs.
 
 ### MTP draft head
 
-Maya ships the draft block as a separate BF16 GGUF with no vocabulary. Export
-a draft-only file that borrows the target embeddings and output tensors:
+Maya ships the draft block as a separate BF16 GGUF with no vocabulary. Its
+`.gguf_file` drafts also load directly with `-md`: they declare
+`general.type = mtp`, so the loader borrows the target tokenizer and shared
+tensors and skips the Engram map that only the trunk uses.
+
+Export a draft-only file that borrows the target embeddings and output tensors:
 
 ```sh
 export BLOCK=/path/to/Hy4-Flash-mtp-BF16.gguf

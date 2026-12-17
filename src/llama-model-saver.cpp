@@ -144,7 +144,7 @@ void llama_model_saver::add_tensor(const struct ggml_tensor * tensor) {
 
 void llama_model_saver::add_kv_from_model() {
     const llama_hparams & hparams = model->hparams;
-    const llama_vocab   & vocab   = model->vocab;
+    const llama_vocab   & vocab   = model->get_vocab();
 
     const int32_t n_vocab = vocab.n_tokens();
     std::vector<std::string> tokens(n_vocab);

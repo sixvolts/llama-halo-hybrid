@@ -837,7 +837,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (model.d2t) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
-        const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
+        const int64_t n_vocab       = (int64_t) model.get_vocab().n_tokens();
 
         GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
         GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);

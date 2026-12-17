@@ -653,6 +653,9 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+    const llama_vocab * vocab_shared = nullptr;
+
+    const llama_vocab & get_vocab() const { return vocab_shared ? *vocab_shared : vocab; }
 
     // per-tensor activation precision policy
     llama_prec_policy prec_policy;
@@ -914,8 +917,8 @@ const char * llm_type_name(llm_type type);
     const int64_t n_embd_head_v  = hparams.n_embd_head_v();  GGML_UNUSED(n_embd_head_v); \
     const int64_t n_ff           = hparams.n_ff();           GGML_UNUSED(n_ff); \
     const int64_t n_embd_gqa     = n_embd_v_gqa;             GGML_UNUSED(n_embd_gqa); \
-    const int64_t n_vocab        = vocab.n_tokens();         GGML_UNUSED(n_vocab); \
-    const int64_t n_token_types  = vocab.n_token_types();    GGML_UNUSED(n_token_types); \
+    const int64_t n_vocab        = get_vocab().n_tokens();         GGML_UNUSED(n_vocab); \
+    const int64_t n_token_types  = get_vocab().n_token_types();    GGML_UNUSED(n_token_types); \
     const int64_t n_rot          = hparams.n_rot();          GGML_UNUSED(n_rot); \
     const int64_t n_expert       = hparams.n_expert;         GGML_UNUSED(n_expert); \
     const int64_t n_expert_used  = hparams.n_expert_used();  GGML_UNUSED(n_expert_used); \

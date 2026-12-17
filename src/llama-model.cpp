@@ -1586,6 +1586,18 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 }
 
 void llama_model_base::load_vocab(llama_model_loader & ml) {
+    std::string tokenizer_model;
+    if (params.model_shared != nullptr && ml.load_mtp &&
+            !ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, false)) {
+        std::string general_type;
+        ml.get_key(LLM_KV_GENERAL_TYPE, general_type, false);
+        if (general_type == "mtp") {
+            vocab_shared = &params.model_shared->get_vocab();
+            LLAMA_LOG_INFO("%s: using tokenizer from the target model\n", __func__);
+            return;
+        }
+    }
+
     const auto kv = LLM_KV(arch);
 
     vocab.load(ml, kv);
@@ -2366,7 +2378,7 @@ void llama_model::print_info() const {
         }
     }
 
-    vocab.print_info();
+    get_vocab().print_info();
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
@@ -3112,7 +3124,7 @@ llama_model_params llama_model_default_params() {
 }
 
 const llama_vocab * llama_model_get_vocab(const llama_model * model) {
-    return &model->vocab;
+    return &model->get_vocab();
 }
 
 void llama_free_model(llama_model * model) {
@@ -3477,7 +3489,7 @@ const char * llama_model_chat_template(const llama_model * model, const char * n
         // one-off fix for very popular models (so we are not flooded with issues)
         // do not extend this list unless absolutely necessary
         // Mistral-Small-2503 does not have built-in chat template
-        llama_vocab_pre_type pre_type = model->vocab.get_pre_type();
+        llama_vocab_pre_type pre_type = model->get_vocab().get_pre_type();
         if (!name && pre_type == LLAMA_VOCAB_PRE_TYPE_TEKKEN && model->layers.size() == 40) {
             return "mistral-v7-tekken";
         }
@@ -3635,7 +3647,7 @@ uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
 }
 
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
-    if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
+    if (model->get_vocab().n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
     }
 

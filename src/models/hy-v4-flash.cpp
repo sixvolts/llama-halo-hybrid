@@ -197,7 +197,8 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
         ml.get_arr(LLM_KV_PLE_HEAD_OFFSETS,           offsets);
         ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES,       primes);
         ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        hparams.engram_pad_id);
-        ml.get_arr(LLM_KV_ENGRAM_TOKEN_MAP,           engram_token_map);
+        const bool draft_only = ml.load_mtp && ml.get_weight("blk.0.attn_norm.weight") == nullptr;
+        const bool has_token_map = ml.get_arr(LLM_KV_ENGRAM_TOKEN_MAP, engram_token_map, !draft_only);
 
         const size_t n_e    = e_layers.size();
         const size_t n_gram = hparams.ple_ngram_size;
@@ -205,7 +206,7 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
         if (n_cols == 0 || hparams.ple_head_dim == 0 ||
                 mult.size() != n_e*n_gram || primes.size() != n_e*n_cols || offsets.size() != n_e*n_cols ||
                 primes.size() > LLAMA_MAX_PLE_HEADS ||
-                hparams.engram_pad_id >= engram_token_map.size()) {
+                (has_token_map && hparams.engram_pad_id >= engram_token_map.size())) {
             throw std::runtime_error("hy_v4_flash engram metadata is inconsistent");
         }
         for (size_t e = 0; e < n_e; ++e) {
@@ -930,7 +931,7 @@ struct hy_v4_flash_mla64_gate {
 
 static hy_v4_flash_mla64_gate hy_v4_flash_gate(const llama_cparams & cparams) {
     GGML_UNUSED(cparams);
-    return { 16, 2, 4 };
+    return { 2, 2, 4 };
 }
 
 static bool hy_v4_flash_sparse_list(const llama_cparams & cparams, const llama_hparams & hparams,
@@ -1550,7 +1551,27 @@ llama_model_hy_v4_flash::graph_mtp::graph_mtp(const llama_model & model, const l
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     GGML_ASSERT(head_w && "hy_v4_flash MTP missing the output head");
-    cur = build_lora_mm(head_w, cur);
+
+    // Merge-order tokenization puts frequent tokens first and special
+    // tokens last. Score only those ranges; mask the rest. Only proposals
+    // change, not verification.
+    const int64_t n_rows = head_w->ne[1];
+    const int64_t dv_n   = cparams.draft_vocab_prefix;
+    const int64_t dv_t   = std::min<int64_t>(std::max<int64_t>(cparams.draft_vocab_tail, dv_n), n_rows);
+    if (dv_n > 0 && dv_n < dv_t) {
+        ggml_tensor * w_pre = ggml_view_2d(ctx0, head_w, head_w->ne[0], dv_n, head_w->nb[1], 0);
+        ggml_tensor * logits = build_lora_mm(w_pre, cur);
+        ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, dv_t - dv_n, cur->ne[1]);
+        pad = ggml_fill_inplace(ctx0, pad, -INFINITY);
+        logits = ggml_concat(ctx0, logits, pad, 0);
+        if (dv_t < n_rows) {
+            ggml_tensor * w_tail = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_rows - dv_t, head_w->nb[1], dv_t * head_w->nb[1]);
+            logits = ggml_concat(ctx0, logits, build_lora_mm(w_tail, cur), 0);
+        }
+        cur = logits;
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

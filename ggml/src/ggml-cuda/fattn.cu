@@ -319,11 +319,10 @@ static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
     if (!GGML_CUDA_CC_IS_RDNA4(cc)) {
         return false;
     }
-    // one block per query walks the whole cache serially (a ~265 us floor on the R9700), so the MMA kernel
-    // wins below ~16 queries: 94 vs 265 us at one query, even at 16, 1.9x for the MLA64 kernel at 64
+    // Keep one query on MMA. DFly2 acceptance depends on MMA numerics.
     int min_q = ggml_get_op_params_i32(dst, 9);
     if (min_q <= 0) {
-        min_q = 16;
+        min_q = 2;
     }
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
     if (n_kv_max < 0) {

@@ -39,6 +39,59 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+static int64_t spec_pre_decode_us = 0, spec_post_decode_us = 0, spec_postverify_us = 0, spec_handle_us = 0;
+static int64_t spec_sync_us = 0, spec_process_us = 0, spec_hint_us = 0, spec_render_us = 0;
+static int64_t spec_pre_setup_us = 0, spec_ckpt_tgt_us = 0, spec_ckpt_dft_us = 0, spec_ckpt_spec_us = 0;
+
+// LLAMA_SPEC_BREAKDOWN=1 logs the wall time of the speculative decode phases per request (after
+// the request's timing lines) and once more at teardown for the remainder. A teardown-only report depended on the
+// shutdown path's stderr surviving the pipeline the server was started in (2>&1 | tee: the report was lost when
+// tee got the same Ctrl-C), so the per-request lines are the record.
+struct server_spec_breakdown {
+    bool enabled = ggml_env_flag("LLAMA_SPEC_BREAKDOWN", false);
+    int64_t t_update_us = 0, t_prompt_us = 0, t_target_us = 0, t_draft_us = 0, t_verify_us = 0;
+    int64_t t_ckpt_save_us = 0, t_ckpt_load_us = 0, t_sample_us = 0;
+    // wall time of the blocks the timer above does not cover (pre/post_decode, render, prefetch hint)
+    int64_t t_pre_us = 0, t_post_us = 0;
+    uint64_t n_update = 0, n_prompt = 0, n_target = 0, n_draft = 0, n_verify = 0;
+
+    void report() {
+        if (!enabled || n_target == 0) {
+            return;
+        }
+        LOG_INF("SPEC breakdown: update_slots %.1f ms (%llu), prompt %.1f ms (%llu), target decode/verify %.1f ms (%llu), draft %.1f ms (%llu), sample/verify %.1f ms (%llu), ckpt save %.1f ms, ckpt load %.1f ms, sample bonus %.1f ms, pre_decode %.1f ms, post_decode %.1f ms, handle_token %.1f ms, post_verify %.1f ms, sync %.1f ms, spec_process %.1f ms, other %.1f ms\n",
+                1e-3 * t_update_us, (unsigned long long) n_update,
+                1e-3 * t_prompt_us, (unsigned long long) n_prompt,
+                1e-3 * t_target_us, (unsigned long long) n_target,
+                1e-3 * t_draft_us, (unsigned long long) n_draft,
+                1e-3 * t_verify_us, (unsigned long long) n_verify,
+                1e-3 * t_ckpt_save_us, 1e-3 * t_ckpt_load_us, 1e-3 * t_sample_us,
+                1e-3 * spec_pre_decode_us, 1e-3 * spec_post_decode_us,
+                1e-3 * spec_handle_us, 1e-3 * spec_postverify_us,
+                1e-3 * spec_sync_us, 1e-3 * spec_process_us,
+                1e-3 * (t_update_us - t_pre_us - t_post_us - spec_hint_us - spec_render_us - t_prompt_us - t_target_us - spec_sync_us - spec_process_us));
+        LOG_INF("SPEC spans: pre_decode %.1f ms (setup %.1f), post_decode %.1f ms, prefetch hint %.1f ms, batch render %.1f ms\n",
+                1e-3 * t_pre_us, 1e-3 * spec_pre_setup_us, 1e-3 * t_post_us, 1e-3 * spec_hint_us, 1e-3 * spec_render_us);
+        LOG_INF("SPEC checkpoint: save %.1f ms (tgt %.1f, dft %.1f, spec %.1f)\n",
+                1e-3 * (spec_ckpt_tgt_us + spec_ckpt_dft_us + spec_ckpt_spec_us),
+                1e-3 * spec_ckpt_tgt_us, 1e-3 * spec_ckpt_dft_us, 1e-3 * spec_ckpt_spec_us);
+        t_update_us = t_prompt_us = t_target_us = t_draft_us = t_verify_us = 0;
+        t_ckpt_save_us = t_ckpt_load_us = t_sample_us = 0;
+        n_update = n_prompt = n_target = n_draft = n_verify = 0;
+        spec_pre_decode_us = spec_post_decode_us = spec_postverify_us = spec_handle_us = 0;
+        spec_sync_us = spec_process_us = 0;
+        spec_hint_us = spec_render_us = 0;
+        spec_pre_setup_us = 0;
+        spec_ckpt_tgt_us = spec_ckpt_dft_us = spec_ckpt_spec_us = 0;
+        t_pre_us = t_post_us = 0;
+    }
+
+    ~server_spec_breakdown() {
+        report();
+    }
+};
+static server_spec_breakdown spec_breakdown;
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (params.embedding ||
             (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
@@ -692,6 +745,7 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+        spec_breakdown.report();
     }
 
     json to_json(bool only_metrics = false) const {
@@ -2515,10 +2569,16 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        const int64_t t_ctgt_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (spec_breakdown.enabled) { spec_ckpt_tgt_us += ggml_time_us() - t_ctgt_0; }
+        const int64_t t_cdft_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (spec_breakdown.enabled) { spec_ckpt_dft_us += ggml_time_us() - t_cdft_0; }
         // stash the draft's speculative state with the checkpoint
+        const int64_t t_cspec_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (spec_breakdown.enabled) { spec_ckpt_spec_us += ggml_time_us() - t_cspec_0; }
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3173,6 +3233,7 @@ private:
 #endif
 
     void update_slots() {
+        const int64_t t_update_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3214,8 +3275,12 @@ private:
         }
 
         try {
+            const int64_t t_pre_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
+            if (spec_breakdown.enabled) {
+                spec_breakdown.t_pre_us += ggml_time_us() - t_pre_0;
+            }
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3253,7 +3318,11 @@ private:
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
+                const int64_t t_render_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 batch.render(off, n_tokens);
+                if (spec_breakdown.enabled) {
+                    spec_render_us += ggml_time_us() - t_render_0;
+                }
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
@@ -3276,17 +3345,29 @@ private:
             }
 
             try {
+                const int64_t t_post_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
+                if (spec_breakdown.enabled) {
+                    spec_breakdown.t_post_us += ggml_time_us() - t_post_0;
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
         }
+        // close the whole-slot-loop timer
+        if (spec_breakdown.enabled) {
+            spec_pre_decode_us  += t_pre_decode;
+            spec_post_decode_us += t_post_decode;
+            spec_breakdown.t_update_us += ggml_time_us() - t_update_0;
+            ++spec_breakdown.n_update;
+        }
     }
 
     void pre_decode() {
+        const int64_t t_setup_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -3440,10 +3521,19 @@ private:
             }
         });
 
+        if (spec_breakdown.enabled) {
+            spec_pre_setup_us += ggml_time_us() - t_setup_0;
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_spec_1 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 common_speculative_draft(spec.get());
+                if (spec_breakdown.enabled) {
+                    spec_breakdown.t_draft_us += ggml_time_us() - t_spec_1;
+                    ++spec_breakdown.n_draft;
+                }
                 // the verify batch is [sampled, draft...], so its host-side input rows (Hy4's Engram
                 // n-grams: disk reads on a page-cache miss) can be gathered while the checkpoint is saved and the
                 // verify graph is built; the hint is the two tokens before `sampled` as the lead (LLAMA_PREFETCH_HINT=0
@@ -3494,6 +3584,7 @@ private:
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
+                const int64_t t_ckpt_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
@@ -3511,13 +3602,20 @@ private:
                 if (use_ckpt_dft) {
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                 }
+                if (spec_breakdown.enabled && (use_ckpt_tgt || use_ckpt_dft)) {
+                    spec_breakdown.t_ckpt_save_us += ggml_time_us() - t_ckpt_0;
+                }
             }
         });
 
         // update the batch with the sampled/drafted tokens
+        const int64_t t_handle_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+        if (spec_breakdown.enabled) {
+            spec_handle_us += ggml_time_us() - t_handle_0;
+        }
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -4167,13 +4265,31 @@ private:
             if (spec) {
                 common_speculative_process_begin(spec.get(), batch.view);
             }
+            const int64_t t_hint_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             hint_next_chunks();
+            if (spec_breakdown.enabled) {
+                spec_hint_us += ggml_time_us() - t_hint_0;
+            }
+            const int64_t t_spec_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (spec_breakdown.enabled) {
+                if (batch.size() <= 16) {
+                    spec_breakdown.t_target_us += ggml_time_us() - t_spec_0;
+                    ++spec_breakdown.n_target;
+                } else {
+                    spec_breakdown.t_prompt_us += ggml_time_us() - t_spec_0;
+                    ++spec_breakdown.n_prompt;
+                }
+            }
             if (spec) {
                 common_speculative_process_end(spec.get());
             }
             if (ret == 0 && has_output) {
+                const int64_t t_sync_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 llama_synchronize(ctx_tgt);
+                if (spec_breakdown.enabled) {
+                    spec_sync_us += ggml_time_us() - t_sync_0;
+                }
             }
         });
 
@@ -4236,7 +4352,11 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_proc_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (spec_breakdown.enabled) {
+                    spec_process_us += ggml_time_us() - t_proc_0;
+                }
             });
 
             if (!ok) {
@@ -4345,7 +4465,13 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                {
+                    const int64_t t_sample_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                    if (spec_breakdown.enabled) {
+                        spec_breakdown.t_sample_us += ggml_time_us() - t_sample_0;
+                    }
+                }
             }
 
             slot.i_batch = -1;
@@ -4405,6 +4531,7 @@ private:
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
                 const bool use_rs = synth_probs.empty() && !slot.spec_is_replay && slot.spec_draft_q.size() == n_draft;
+                const int64_t t_spec_2 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 auto accepted = !synth_probs.empty()
                     ? server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
@@ -4413,6 +4540,10 @@ private:
                     ? common_sampler_sample_and_accept_n_rs(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             slot.spec_draft_q, slot.spec_rs_rng)
                     : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                if (spec_breakdown.enabled) {
+                    spec_breakdown.t_verify_us += ggml_time_us() - t_spec_2;
+                    ++spec_breakdown.n_verify;
+                }
                 slot.spec_draft_q.clear();
                 slot.spec_i_batch.clear();
 
@@ -4439,10 +4570,14 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        const int64_t t_ckpt_1 = spec_breakdown.enabled ? ggml_time_us() : 0;
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                        }
+                        if (spec_breakdown.enabled) {
+                            spec_breakdown.t_ckpt_load_us += ggml_time_us() - t_ckpt_1;
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
@@ -4463,6 +4598,7 @@ private:
                 slot.spec_draft = std::move(accepted);
             }
 
+            const int64_t t_postv_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             const auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
@@ -4512,6 +4648,10 @@ private:
 
                     return;
                 }
+            }
+
+            if (spec_breakdown.enabled) {
+                spec_postverify_us += ggml_time_us() - t_postv_0;
             }
 
             slot.print_timings_tg();

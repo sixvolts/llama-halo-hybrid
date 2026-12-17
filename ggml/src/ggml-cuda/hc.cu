@@ -176,9 +176,9 @@ const char * ggml_cuda_mmq_side_find(ggml_backend_cuda_context & ctx, const ggml
 }
 
 // halo-hybrid: producer-side f16 copies for the WMMA GEMM pre-pass (ggml_backend_cuda_context::f16_side_*), the same
-// contract as the MMQ copy above. GGML_CUDA_NO_F16_SIDE=1 disables.
+// contract as the MMQ copy above. Unset / 1 disables the copies; GGML_CUDA_NO_F16_SIDE=0 restores them.
 static bool f16_side_disabled() {
-    static const bool d = ggml_env_flag("GGML_CUDA_NO_F16_SIDE", false);
+    static const bool d = ggml_env_flag("GGML_CUDA_NO_F16_SIDE", true);
     return d;
 }
 

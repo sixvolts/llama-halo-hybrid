@@ -927,9 +927,9 @@ bool ggml_cuda_mul_mat_q_wmma_f16_input(const ggml_backend_cuda_context & ctx, c
 
 #ifdef MMQ_WMMA_ENABLED
 static bool mmqw_accepts(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) {
-    // GGML_CUDA_Q8_WMMA: 0 = off (MMQ), any other value = on; unset: on for RDNA3, off for RDNA4 (its int8 WMMA rate
-    // keeps MMQ ahead there)
-    static const int mode = (int) ggml_env_int("GGML_CUDA_Q8_WMMA", -1);
+    // GGML_CUDA_Q8_WMMA: unset / 1 = on for RDNA3 and RDNA4, 0 = off (MMQ). The f16 WMMA path is now the
+    // numerics default here; the old RDNA4 auto choice is still available with GGML_CUDA_Q8_WMMA=0.
+    static const int mode = (int) ggml_env_int("GGML_CUDA_Q8_WMMA", 1);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
         return false;
@@ -950,7 +950,7 @@ static bool mmqw_accepts(const ggml_backend_cuda_context & ctx, const ggml_tenso
         if (kq_mode == 0 || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
             return false;
         }
-    } else if (src0->type != GGML_TYPE_Q8_0 || mode == 0 || (mode < 0 && !GGML_CUDA_CC_IS_RDNA3(cc))) {
+    } else if (src0->type != GGML_TYPE_Q8_0 || mode == 0) {
         return false;
     }
     if (src1->type != GGML_TYPE_F32) {

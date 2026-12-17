@@ -7118,6 +7118,7 @@ struct test_moe_block : public test_case {
     const int64_t k; // n_embd
     const bool f16_cross;    // halo-hybrid: CPY(f16->f32) prefix (P6 skip)
     const bool weighted_sum; // halo-hybrid: trailing MUL(down, w) -> VIEW -> ADD chain (fused epilogue)
+    const float glu_limit;   // 0 = ggml_swiglu_split, > 0 = ggml_swiglu_clamp (Hy4 Flash, limit 10)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -7127,7 +7128,8 @@ struct test_moe_block : public test_case {
     std::string vars() override {
         return VARS_TO_STR7(type_gu, type_down, n_mats, n_used, m, n, k)
             + (f16_cross ? ",f16_cross=1" : "")
-            + (weighted_sum ? ",weighted_sum=1" : "");
+            + (weighted_sum ? ",weighted_sum=1" : "")
+            + (glu_limit > 0.0f ? ",swiglu_clamp=10" : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -7137,9 +7139,9 @@ struct test_moe_block : public test_case {
     }
 
     test_moe_block(ggml_type type_gu, ggml_type type_down, int n_mats, int n_used, int64_t m, int64_t n, int64_t k,
-            bool f16_cross = false, bool weighted_sum = false)
+            bool f16_cross = false, bool weighted_sum = false, float glu_limit = 0.0f)
         : type_gu(type_gu), type_down(type_down), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k),
-          f16_cross(f16_cross), weighted_sum(weighted_sum) {
+          f16_cross(f16_cross), weighted_sum(weighted_sum), glu_limit(glu_limit) {
         GGML_ASSERT(n_used <= n_mats);
     }
 
@@ -7169,7 +7171,7 @@ struct test_moe_block : public test_case {
 
         ggml_tensor * gate = ggml_mul_mat_id(ctx, gates, x, ids);
         ggml_tensor * up   = ggml_mul_mat_id(ctx, ups,   x, ids);
-        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * glu  = glu_limit > 0.0f ? ggml_swiglu_clamp(ctx, gate, up, glu_limit) : ggml_swiglu_split(ctx, gate, up);
         ggml_tensor * out  = ggml_mul_mat_id(ctx, downs, glu, ids);
         if (weighted_sum) {
             ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
@@ -11972,8 +11974,8 @@ static const halo_case_set halo_case_sets[] = {
     { "TBO_Q38_F32",           "perf", true,  "Qwen3.8 f32 GEMM shapes" },
     { "TBO_Q38_MOE",           "perf", true,  "Qwen3.8 expert GEMMs and gate+up+SwiGLU" },
     { "TBO_Q38_MOE_DEC",       "both", true,  "Qwen3.8 expert GEMVs and gate+up+SwiGLU at decode/verify widths" },
-    { "TBO_HY4_MOE",           "perf", true,  "Hy4 Flash expert GEMMs (512 experts, 16 used, 1536 x 1536) and gate+up+SwiGLU" },
-    { "TBO_HY4_MOE_EVAL",      "eval", true,  "Hy4 Flash iq4_xs expert GEMMs at the J = 16, 32, 64 and 128 ubatch widths" },
+    { "TBO_HY4_MOE",           "perf", true,  "Hy4 Flash expert GEMMs (512 experts, 16 used, 1536 x 1536; iq4_xs / q4_K / q8_0, or TBO_HY4_MOE=<type>) and gate+up+SwiGLU" },
+    { "TBO_HY4_MOE_EVAL",      "eval", true,  "Hy4 Flash expert GEMMs (iq4_xs, or TBO_HY4_MOE_EVAL=<type>) at the verify and the J = 16, 32, 64, 128 ubatch widths" },
 };
 
 // one line on stderr naming the active case sets of this mode and the number of cases they produced
@@ -12081,15 +12083,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Hy4 Flash expert GEMMs at prefill widths (TBO_HY4_MOE_EVAL=1): iq4_xs 512 experts x [1536 -> 1536], 16 used,
     // the broadcast gate/up input and the down input, at the widths that pick the J = 16, 32, 64 and 128 tiles
-    // (the MoE column hint 16 x n / 512) and the register-staged IQ4_XS loader of the RDNA3.5 prefetch path
-    if (getenv("TBO_HY4_MOE_EVAL") != nullptr) {
-        // 7 is the widest MTP verify batch and the last width the grouped IQ4_XS MoE GEMV takes (n_used 16 x 7 <= 256)
-        for (int64_t n : {1, 3, 7, 37, 512, 1024, 2048, 4096}) {
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 512, 16, true,  1536, n, 1536));
-            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 512, 16, false, 1536, n, 1536));
+    // (the MoE column hint 16 x n / 512) and the register-staged IQ4_XS loader of the RDNA3.5 prefetch path.
+    // TBO_HY4_MOE_EVAL=<type> runs the same cases for another expert type: the MTP head's block has this expert shape
+    // and is quantized separately (q3_K / q4_K / q6_K), so each of its types needs its own record on the card.
+    if (const char * moe_eval = getenv("TBO_HY4_MOE_EVAL")) {
+        const ggml_type type_a = strcmp(moe_eval, "1") == 0 ? GGML_TYPE_IQ4_XS : halo_type_by_name(moe_eval);
+        if (type_a == GGML_TYPE_COUNT) {
+            GGML_ABORT("TBO_HY4_MOE_EVAL: unknown type '%s'", moe_eval);
+        }
+        // 1..8 are the decode and MTP verify widths (7 is the widest verify batch, the last the grouped MoE GEMV takes:
+        // n_used 16 x 7 <= 256); each width is its own GEMV column template and the width at which MMQ takes over
+        // differs per type (after 4 for q3_K on RDNA4)
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 37, 512, 1024, 2048, 4096}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 16, true,  1536, n, 1536));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 16, false, 1536, n, 1536));
         }
         for (int64_t n : {1024, 2048}) {
-            test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, 512, 16, 1536, n, 1536));
+            test_cases.emplace_back(new test_moe_block(type_a, type_a, 512, 16, 1536, n, 1536));
+            test_cases.emplace_back(new test_moe_block(type_a, type_a, 512, 16, 1536, n, 1536, false, false, 10.0f));
         }
         return test_cases;
     }
@@ -15215,16 +15226,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Hy4 Flash prefill expert GEMMs (halo-hybrid): 512 experts, 16 used, gate/up/down all [1536 -> 1536] at the
     // ubatch widths that pick the J = 16, 32 and 64 MMQ tiles (the MoE column hint: 16 x tokens / 512); q4_K and
     // q8_0 at the same shape for the loader comparison
-    if (getenv("TBO_HY4_MOE") != nullptr) {
-        for (ggml_type t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+    if (const char * hy4_moe = getenv("TBO_HY4_MOE")) {
+        // TBO_HY4_MOE=<type> (e.g. q3_K for the MTP head on the card) runs the trunk's types or that one
+        std::vector<ggml_type> types = {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        if (strcmp(hy4_moe, "1") != 0) {
+            const ggml_type t = halo_type_by_name(hy4_moe);
+            if (t == GGML_TYPE_COUNT) {
+                GGML_ABORT("TBO_HY4_MOE: unknown type '%s'\n", hy4_moe);
+            }
+            types = {t};
+        }
+        for (ggml_type t : types) {
             for (int64_t n_tokens : {512, 1024, 2048}) {
                 test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 512, 16, true,  1536, n_tokens, 1536));   // gate/up, broadcast x
                 test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 512, 16, false, 1536, n_tokens, 1536));   // down
             }
         }
         for (int64_t n_tokens : {512, 1024, 2048}) {
-            test_cases.emplace_back(new test_moe_gate_up(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU, 512, 16, true, 1536, n_tokens, 1536));
-            test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, 512, 16, 1536, n_tokens, 1536));
+            test_cases.emplace_back(new test_moe_gate_up(types[0], GGML_GLU_OP_SWIGLU, 512, 16, true, 1536, n_tokens, 1536));
+            test_cases.emplace_back(new test_moe_block(types[0], types[0], 512, 16, 1536, n_tokens, 1536));
+            // the model's own FFN: gate, up, SwiGLU with the clamp (limit 10), down
+            test_cases.emplace_back(new test_moe_block(types[0], types[0], 512, 16, 1536, n_tokens, 1536, false, false, 10.0f));
         }
         return test_cases;
     }
