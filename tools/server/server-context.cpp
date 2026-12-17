@@ -1275,6 +1275,22 @@ private:
                     mparams.image_max_tokens = n_ubatch;
                     mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_ubatch);
                 }
+
+                // the image rows of an M-RoPE model share their temporal position, so a sliding-window cache cannot
+                // recycle cells while an image is prefilled: its size is n_swa + n_batch and an image is decoded in one batch
+                const int n_batch = llama_n_batch(ctx_tgt);
+                const auto rope = llama_model_rope_type(model_tgt);
+                const bool mrope = rope == LLAMA_ROPE_TYPE_MROPE || rope == LLAMA_ROPE_TYPE_IMROPE;
+                if (!mmproj_usage.use_non_causal && mrope && llama_model_n_swa(model_tgt) > 0 &&
+                        mmproj_usage.image_max_tokens > n_batch) {
+                    // the budget is a pixel budget; every merged row adds a newline token, so leave room for the column
+                    const int cap = std::max(64, n_batch - std::max(64, n_batch/16));
+                    SRV_WRN("cap image_max_tokens (original=%d) to %d for n_batch %d: the sliding-window cache holds one image batch\n",
+                            mmproj_usage.image_max_tokens, cap, n_batch);
+                    SRV_WRN("%s\n", "increase n_batch (-b) to increase vision token budget");
+                    mparams.image_max_tokens = cap;
+                    mparams.image_min_tokens = std::min(mparams.image_min_tokens, cap);
+                }
             }
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);

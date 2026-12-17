@@ -97,6 +97,12 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
 
     // the sections are only used by the VL path (M-RoPE), a text-only file runs the normal rope
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+    // the checkpoint is trained with interleaved mrope_section [12,10,10]; a conversion that dropped the key would
+    // otherwise run the text on the normal rope and block vision.
+    if (!hparams.use_mrope()) {
+        hparams.rope_sections = {12, 10, 10, 0};
+        LLAMA_LOG_WARN("%s: no rope sections in the file, using the reference mrope_section [12,10,10]\n", __func__);
+    }
     if (hparams.use_mrope()) {
         const auto & s = hparams.rope_sections;
         if (s[0] < 0 || s[1] < 0 || s[2] < 0 || s[3] < 0 || 2 * ((int64_t) s[0] + s[1] + s[2] + s[3]) != (int64_t) hparams.n_rot()) {

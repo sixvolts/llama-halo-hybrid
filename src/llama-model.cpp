@@ -2713,6 +2713,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
                 }
 
+                // the SWA cache holds one decode batch of M-RoPE image rows: those share their temporal position,
+                // so the ring cannot recycle cells while they are placed, and a whole image is decoded in one batch;
+                // keep another ubatch of headroom for the batch following a checkpoint restore with those rows
+                const uint32_t n_ubatch_swa = std::max(cparams.n_ubatch, cparams.n_batch) + cparams.n_ubatch;
+
                 res = new llama_kv_cache_dsa_iswa(
                         *this,
                         params.type_k,
@@ -2723,7 +2728,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.kv_unified,
                         cparams.n_ctx_seq,
                         cparams.n_seq_max,
-                        cparams.n_ubatch,
+                        n_ubatch_swa,
                         1,
                         filter_mla,
                         filter_lid,
