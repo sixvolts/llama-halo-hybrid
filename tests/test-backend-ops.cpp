@@ -12461,6 +12461,7 @@ static const halo_case_set halo_case_sets[] = {
     { "TBO_CONCAT_T",          "perf", true,  "\"a0:C[:ntok],...\" conv-state concat" },
     { "TBO_MMV_ROT",           "perf", true,  "\"m:k[:n[:type[:p|b|g]]],...\" GEMV over rotating weights (DRAM-streamed)" },
     { "TBO_MMID_ROT",          "perf", true,  "\"type:n_mats:n_used:m:k:rot[:n_tokens[:share[:fuse]]],...\" MUL_MAT_ID over rotating expert sets; share=1/2 makes the tokens of a verify batch share experts, fuse=1 adds the gate+up+SwiGLU launch" },
+    { "TBO_HY4_INDEXER_SHAPES","perf", true,  "\"kv:batch[:heads[:type[:out16]]],...\" Hy4 indexer shapes; the gfx12 WMMA tiling takes >= 16 query rows and f16/f32 K (vector below)" },
     { "TBO_Q38_FA",            "perf", true,  "Qwen3.8 attention shapes" },
     { "TBO_Q38",               "perf", true,  "Qwen3.8 decode shapes" },
     { "TBO_GLM_MWR",           "perf", false, "GLM-5.3 MoE weighted reduction" },
@@ -15374,6 +15375,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lightning_indexer(128, 16, 256, 8, 1, 1, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_lightning_indexer(128, 16, 256, 512, 1, 1, GGML_TYPE_F16, true));
 
+    // the model's own indexer shapes, TBO_HY4_INDEXER_SHAPES="kv:batch[:heads[:type[:out16]]],..." - the
+    // gfx12 WMMA tiling takes >= 16 query rows, so 1-row decode stays on the vector kernel
+    if (const char * env = getenv("TBO_HY4_INDEXER_SHAPES")) {
+        halo_for_each_shape_spec("TBO_HY4_INDEXER_SHAPES", env, [&](const char * one) {
+            int64_t kv = 0, nb = 0, nh = 16, out16 = 1;
+            char tname[16] = "f16";
+            if (sscanf(one, "%" SCNd64 ":%" SCNd64 ":%" SCNd64 ":%15[^:]:%" SCNd64,
+                       &kv, &nb, &nh, tname, &out16) < 2 || kv < 1 || nb < 1 ||
+                (nh != 16 && nh != 32 && nh != 64)) {
+                return false;
+            }
+            const ggml_type kt = halo_type_by_name(tname);
+            if (kt != GGML_TYPE_F16 && kt != GGML_TYPE_F32) {
+                return false;
+            }
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, nb, 1, 1, kt, out16 != 0));
+            return true;
+        });
+        return test_cases;
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -16307,6 +16329,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 }
             }
         }
+    }
+
+    // the model's own indexer shapes, TBO_HY4_INDEXER_SHAPES="kv:batch[:heads[:type[:out16]]],..." - the
+    // gfx12 WMMA tiling takes >= 16 query rows, so 1-row decode stays on the vector kernel
+    if (const char * env = getenv("TBO_HY4_INDEXER_SHAPES")) {
+        halo_for_each_shape_spec("TBO_HY4_INDEXER_SHAPES", env, [&](const char * one) {
+            int64_t kv = 0, nb = 0, nh = 16, out16 = 1;
+            char tname[16] = "f16";
+            if (sscanf(one, "%" SCNd64 ":%" SCNd64 ":%" SCNd64 ":%15[^:]:%" SCNd64,
+                       &kv, &nb, &nh, tname, &out16) < 2 || kv < 1 || nb < 1 ||
+                (nh != 16 && nh != 32 && nh != 64)) {
+                return false;
+            }
+            const ggml_type kt = halo_type_by_name(tname);
+            if (kt != GGML_TYPE_F16 && kt != GGML_TYPE_F32) {
+                return false;
+            }
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, nb, 1, 1, kt, out16 != 0));
+            return true;
+        });
+        return test_cases;
     }
 
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
