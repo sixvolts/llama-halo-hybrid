@@ -933,7 +933,7 @@ void llama_context::sched_reserve() {
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
+    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.hparams.no_alloc && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 

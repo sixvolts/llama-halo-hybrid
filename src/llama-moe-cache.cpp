@@ -1213,6 +1213,19 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    static ggml_context_ptr init_ctx(size_t n_tensors) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr res(ggml_init(params));
+        if (!res) {
+            throw std::runtime_error("failed to create the MoE cache context");
+        }
+        return res;
+    }
+
     ~impl() {
         log_stats();
         if (trace != nullptr) {

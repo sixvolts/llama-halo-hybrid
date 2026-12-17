@@ -1954,6 +1954,19 @@ ggml_tensor * llm_graph_context::build_ffn(
                     cb(cur, "ffn_act", il);
                 }
             } break;
+        case LLM_FFN_GELU_ERF:
+            if (gate && type_gate == LLM_FFN_PAR) {
+                cur = ggml_geglu_erf_split(ctx0, cur, tmp);
+                cb(cur, "ffn_geglu_erf", il);
+                type_gate = LLM_FFN_SEQ;
+            } else {
+                cur = ggml_gelu_erf(ctx0, cur);
+                cb(cur, "ffn_gelu_erf", il);
+                if (act_scales != NULL) {
+                    cur = ggml_div(ctx0, cur, act_scales);
+                    cb(cur, "ffn_act", il);
+                }
+            } break;
         case LLM_FFN_RELU:
             if (gate && type_gate == LLM_FFN_PAR) {
                 cur = ggml_reglu_split(ctx0, cur, tmp);
@@ -2366,6 +2379,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 } else {
                     cur = ggml_gelu(ctx0, cur);
                     cb(cur, "ffn_moe_gelu", il);
+                } break;
+            case LLM_FFN_GELU_ERF:
+                if (has_gate) {
+                    cur = ggml_geglu_erf_split(ctx0, cur, up);
+                    cb(cur, "ffn_moe_geglu_erf", il);
+                } else {
+                    cur = ggml_gelu_erf(ctx0, cur);
+                    cb(cur, "ffn_moe_gelu_erf", il);
                 } break;
             case LLM_FFN_SWIGLU_OAI_MOE:
                 {

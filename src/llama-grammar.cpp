@@ -1111,8 +1111,8 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
         }
     }
 
-    if (next.empty()) {
-        return false;
+    if (next_candidates.empty()) {
+        return rejects;
     }
 
     const auto * stack_pos_after = llama_grammar_match_char(stack_pos, 0).second;
