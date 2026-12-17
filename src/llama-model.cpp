@@ -209,6 +209,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_glm5next(params);
         case LLM_ARCH_MISTRAL4:
             return new llama_model_mistral4(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_CHATGLM:
             return new llama_model_chatglm(params);
         case LLM_ARCH_GLM4:
@@ -1444,10 +1446,11 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // models may route a different number of experts per layer, so validate the maximum
     uint32_t n_expert_used_max = hparams.n_expert_used_max();
 
-    GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
-    GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
+    if (hparams.n_expert > LLAMA_MAX_EXPERTS || n_expert_used_max > hparams.n_expert ||
+            (hparams.n_expert > 0 && n_expert_used_max == 0)) {
+        throw std::runtime_error(format("invalid expert count: %u experts, %u used", hparams.n_expert, n_expert_used_max));
+    }
     if (hparams.n_expert > 0) {
-        GGML_ASSERT(n_expert_used_max > 0);
         GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
         if (hparams.n_expert_groups > 1) {
             GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
@@ -1455,7 +1458,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
         }
     } else {
-        GGML_ASSERT(n_expert_used_max == 0);
         GGML_ASSERT(hparams.n_expert_groups == 0);
     }
 
@@ -2802,8 +2804,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
                     ggml_type type_idx = GGML_TYPE_F16;
-                    // qwen4exp uses llama_memory_hybrid_idx; glm5next carries its indexer in llama_memory_hybrid
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP);
+                    // qwen4exp and nemochonk use llama_memory_hybrid_idx; glm5next carries its indexer in llama_memory_hybrid
+                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK);
                     if (arch == LLM_ARCH_FALCON_H1) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
@@ -2814,11 +2816,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_recr = [&](uint32_t il) {
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
-                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 || arch == LLM_ARCH_GLM5NEXT) {
+                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 || arch == LLM_ARCH_GLM5NEXT || arch == LLM_ARCH_NEMOCHONK) {
                         // the draft runs only the NextN block, so it gets a cache for that one layer. the trunk's
-                        // cache would let the KDA layers take cells it can never roll back (n_rs_seq = 0), and a
+                        // cache would let the KDA/GDP layers take cells it can never roll back (n_rs_seq = 0), and a
                         // rejected draft then fails seq_rm
-                        const bool mtp_ctx = (arch == LLM_ARCH_GLM5NEXT || arch == LLM_ARCH_QWEN4EXP) &&
+                        const bool mtp_ctx = (arch == LLM_ARCH_GLM5NEXT || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) &&
                             cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                             hparams.n_layer_all > hparams.n_layer();
 
@@ -2851,8 +2853,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             }
                         }
 
-                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
-                            // QSA runs on the dense-attention layers only (the MTP context: its own block only)
+                        if (needs_mem_idx && hparams.indexer_head_size > 0) {
+                            // DSA/QSA runs on the dense-attention layers only (the MTP context: its own block only)
                             filter_idx = [&, mtp_ctx](uint32_t il) {
                                 if (mtp_ctx) {
                                     return il >= hparams.n_layer() && il < hparams.n_layer_all;
@@ -2860,7 +2862,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 return il < hparams.n_layer() && !hparams.is_recr(il);
                             };
                         }
-
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
@@ -3207,6 +3208,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:

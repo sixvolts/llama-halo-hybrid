@@ -598,6 +598,15 @@ struct llama_layer {
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // nemochonk hyper-connection mixes & shortcut MoE pre-norm
+    struct ggml_tensor * hc_attn_mix      = nullptr;
+    struct ggml_tensor * hc_moe_read      = nullptr;
+    struct ggml_tensor * hc_attn_read     = nullptr;
+    struct ggml_tensor * hc_attn_write    = nullptr;
+    struct ggml_tensor * hc_ffn_mix       = nullptr;
+    struct ggml_tensor * hc_ffn_read      = nullptr;
+    struct ggml_tensor * hc_ffn_write     = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -677,6 +686,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 

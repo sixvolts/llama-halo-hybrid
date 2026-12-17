@@ -123,6 +123,8 @@ struct llama_hparams {
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
+    bool     router_bias_on_logits = false;
+    float    relu_clamp = 0.0f;
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
@@ -199,6 +201,8 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
+    uint32_t ssm_householder_count = 0;
+    float    ssm_decay_min = 0.0f;
 
     // for MiniMax-Text-01 linear attention
     uint32_t n_embd_head_la = 0;

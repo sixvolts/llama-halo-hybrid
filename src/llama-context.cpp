@@ -303,6 +303,7 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;

@@ -58,6 +58,7 @@
 #define KEY_PATCH_SIZE              "clip.vision.patch_size"
 #define KEY_IMAGE_MEAN              "clip.vision.image_mean"
 #define KEY_IMAGE_STD               "clip.vision.image_std"
+#define KEY_IMAGE_RESIZE_ALGO       "clip.vision.image_resize_algo"
 #define KEY_PROJ_SCALE_FACTOR       "clip.vision.projector.scale_factor"
 #define KEY_PROJ_SAMPLE_QUERY_SIDE  "clip.vision.projector.query_side"
 #define KEY_PROJ_SAMPLE_WINDOW_SIDE "clip.vision.projector.window_side"
@@ -711,6 +712,8 @@ struct clip_image_f32 {
     void cpy_buf(const std::vector<float> & new_buf) {
         buf = new_buf;
     }
+
+    void resize_bicubic_opencv(const clip_image_u8 & img, clip_image_size size);
 
     void from_u8(const clip_image_u8 & img) {
         auto size = img.get_size();

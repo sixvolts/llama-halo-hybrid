@@ -35,6 +35,8 @@ enum resize_algo {
     RESIZE_ALGO_BILINEAR,
     RESIZE_ALGO_BICUBIC,
     RESIZE_ALGO_LANCZOS,
+
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize
@@ -62,6 +64,8 @@ struct clip_hparams {
 
     // for preprocessor
     int32_t image_longest_edge = 0;
+    bool image_floor_before_align = false;
+    bool image_round_half_even = false;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
