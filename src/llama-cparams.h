@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -40,6 +41,12 @@ struct llama_cparams {
     bool embeddings;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    bool dfly2_taps = false;      // target: export the taps a DFly2 drafter reads
+    bool dfly2_device_taps = false; // target: leave the taps on the device for a P2P handoff
+    bool dfly2_causal = false;      // draft block: causal instead of bidirectional (test oracle)
+    std::array<int32_t, 8> dfly2_tap_layers{};
+    uint32_t dfly2_n_tap_layers = 0;
+    int32_t dfly2_tap_row = 0;    // draft: which of the target's kept tap rows (the last accepted one) the block reads
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;

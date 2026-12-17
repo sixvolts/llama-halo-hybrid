@@ -1380,6 +1380,11 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_dfly2_hidden = nullptr;
+    t_dfly2_conf = nullptr;
+    t_dfly2_ac_key = nullptr;
+    t_dfly2_picks.clear();
+    t_dfly2_masks.clear();
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1442,6 +1447,25 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_h_nextn != nullptr) {
         ggml_set_output(t_h_nextn);
+    }
+    if (t_dfly2_hidden != nullptr) {
+        ggml_set_output(t_dfly2_hidden);
+    }
+    if (t_dfly2_conf != nullptr) {
+        ggml_set_output(t_dfly2_conf);
+    }
+    if (t_dfly2_ac_key != nullptr) {
+        ggml_set_output(t_dfly2_ac_key);
+    }
+    for (auto * t : t_dfly2_picks) {
+        if (t != nullptr) {
+            ggml_set_output(t);
+        }
+    }
+    for (auto * t : t_dfly2_masks) {
+        if (t != nullptr) {
+            ggml_set_output(t);
+        }
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
@@ -2371,7 +2395,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                         const float limit = hparams.swiglu_clamp_exp[il];
                         constexpr float eps = 1e-6f;
                         if (limit > eps) {
-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5NEXT || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
+                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM5NEXT || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_HY_V4_FLASH_DFLY2) {
                                 cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
                             } else {
                                 up = ggml_clamp(ctx0, up, -limit, limit);
@@ -2945,6 +2969,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        if (cparams.dfly2_taps) {
+            ggml_flash_attn_ext_set_mla64_gate(cur, 16, 2, 4);
+        }
         // a compact key list replaces the dense mask (mask then NULL); only the list kernels accept it
         ggml_flash_attn_ext_set_kq_list(cur, kq_list);
         if (kq_stream) {

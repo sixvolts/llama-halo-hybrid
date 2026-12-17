@@ -1844,6 +1844,16 @@ std::vector<llama_kv_cache::seq_span> llama_kv_cache::get_seq_spans(const slot_i
     return res;
 }
 
+ggml_tensor * llama_kv_cache::get_k_all_cells(ggml_context * ctx, int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    // KV streaming: the reader holds absolute cell ids, and only the host mirror has every cell
+    ggml_tensor * k = n_card > 0 ? layers[it->second].k_host : layers[it->second].k;
+    return ggml_view_2d(ctx, k, k->ne[0], k->ne[1] * k->ne[2], k->nb[1], 0);
+}
+
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t lo) const {
     const int32_t ikv = map_layer_ids.at(il);
 

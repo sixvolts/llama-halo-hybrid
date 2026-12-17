@@ -137,6 +137,55 @@ LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+// the DFly2 taps. The target (llama_set_dfly2_taps) exports the normed final state and, per tapped
+// sparse layer, the cell picks with their mask, for the last rows of every decode (llama_get_dfly2_rows of them);
+// the drafter addresses the row of its frontier, the last accepted position. It reads the tapped layers' cache
+// rows itself through llama_dfly2_target_k, and tells its block context which tap row to read with
+// llama_set_dfly2_tap_row before the block pass.
+LLAMA_API void llama_set_dfly2_taps(struct llama_context * ctx, bool value);
+LLAMA_API void llama_set_dfly2_tap_layers(struct llama_context * ctx, const int32_t * layers, uint32_t n);
+LLAMA_API void llama_set_dfly2_device_taps(struct llama_context * ctx, bool value);
+LLAMA_API void llama_set_dfly2_causal(struct llama_context * ctx, bool value);
+LLAMA_API struct ggml_tensor * llama_dfly2_hidden_tensor(struct llama_context * ctx);
+LLAMA_API struct ggml_tensor * llama_dfly2_pick_tensor(struct llama_context * ctx, int32_t i);
+LLAMA_API struct ggml_tensor * llama_dfly2_mask_tensor(struct llama_context * ctx, int32_t i);
+LLAMA_API ggml_backend_t   llama_dfly2_hidden_backend(struct llama_context * ctx);
+LLAMA_API ggml_backend_t   llama_dfly2_pick_backend(struct llama_context * ctx, int32_t i);
+LLAMA_API ggml_backend_t   llama_dfly2_mask_backend(struct llama_context * ctx, int32_t i);
+LLAMA_API float *   llama_get_dfly2_hidden(struct llama_context * ctx);           // [n_embd] per row
+LLAMA_API int32_t * llama_get_dfly2_picks_ith(struct llama_context * ctx, int32_t i); // [n_picks] per row
+LLAMA_API float *   llama_get_dfly2_masks_ith(struct llama_context * ctx, int32_t i); // [n_picks] per row
+LLAMA_API uint32_t  llama_get_dfly2_rows(const struct llama_context * ctx);        // rows the last decode kept
+LLAMA_API uint32_t  llama_get_dfly2_n_tap_layers(const struct llama_context * ctx);
+LLAMA_API size_t    llama_dfly2_n_picks(const struct llama_context * ctx);
+LLAMA_API float *   llama_get_dfly2_conf(struct llama_context * ctx);
+LLAMA_API void      llama_set_dfly2_tap_row(struct llama_context * ctx, int32_t row);
+LLAMA_API void      llama_set_dfly2_ac(struct llama_context * ctx, const float * kv, int32_t slot);
+LLAMA_API const float * llama_get_dfly2_ac_key(struct llama_context * ctx);
+LLAMA_API struct ggml_tensor * llama_dfly2_target_k(struct llama_context * ctx, struct ggml_context * gctx, int32_t il);
+
+// true when the target streams its MLA cache (LLAMA_HY4_KV_STREAM): the block graph then reads the pinned host
+// mirror and cannot take the fused attention kernel
+LLAMA_API bool llama_dfly2_target_streamed(struct llama_context * ctx);
+
+// the tapped layer's pinned host rows and their row stride: the block gathers its picks through these instead of
+// copying the whole host cache into its graph
+LLAMA_API const void * llama_dfly2_target_k_host(struct llama_context * ctx, int32_t il);
+LLAMA_API size_t       llama_dfly2_target_k_stride(struct llama_context * ctx);
+// the tapped layer's card-resident K buffer type (the tap tensors share its device)
+LLAMA_API ggml_backend_buffer_type_t llama_dfly2_target_k_buft(struct llama_context * ctx, int32_t il);
+
+// geometry from a DFly2 draft GGUF
+LLAMA_API uint32_t llama_model_dfly2_n_target_layers(const struct llama_model * model);
+LLAMA_API int32_t  llama_model_dfly2_target_layer(const struct llama_model * model, uint32_t i);
+LLAMA_API uint32_t llama_model_dfly2_topk(const struct llama_model * model);
+LLAMA_API llama_token llama_model_dfly2_mask_token(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dfly2_n_speculative(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dfly2_block_size(const struct llama_model * model);
+LLAMA_API bool     llama_model_dfly2_has_confidence(const struct llama_model * model);
+LLAMA_API bool     llama_model_dfly2_has_ac(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dfly2_n_latent(const struct llama_model * model);
+
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);

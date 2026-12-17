@@ -1198,6 +1198,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    // the DFly2 drafter reads the target's taps, so enable them before the target's first graph reserve
+    // (llama_set_dfly2_taps would otherwise force a re-reserve of the dense mask graph on the first compute)
+    cparams.dfly2_taps = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2) != params.speculative.types.end();
 
     if (params.fit_params) {
         COM_TRC("%s", "fitting params to device memory ...\n");

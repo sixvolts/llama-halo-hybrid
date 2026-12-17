@@ -7,6 +7,7 @@
 #include "llama-impl.h"
 #include "../../ggml/src/ggml-impl.h"
 #include "ple-prefetch.h"
+#include "hy-v4-flash-rope.h"
 #include "ggml-env.h"
 
 #include <algorithm>
@@ -21,20 +22,6 @@ static constexpr int64_t HY_V4_FLASH_ENGRAM_DEAD = -1;
 
 // the reference Engram norms leave eps unset, so they use the fp32 machine epsilon, not rms_norm_eps
 static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
-
-// the weights keep the reference's interleaved rope pairs, the M-RoPE kernels need NeoX halves
-// q and k get the same reorder, so their dot product does not change
-static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
-    const int64_t n_rot = x->ne[0];
-    x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
-    x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
-    return ggml_reshape_3d(ctx, x, n_rot, x->ne[2], x->ne[3]);
-}
-
-// IMROPE rotates the last pairs with the 4th position, the reference uses t there
-static ggml_tensor * hy_v4_flash_pos(ggml_context * ctx, ggml_tensor * pos, int64_t n_tokens) {
-    return ggml_concat(ctx, ggml_view_1d(ctx, pos, 3*n_tokens, 0), ggml_view_1d(ctx, pos, n_tokens, 0), 0);
-}
 
 // the entries a per-layer list declares: a scalar stands for every layer, a draft-only export may list the trunk alone
 static uint32_t hy_v4_flash_layer_count(const llama_model_loader & ml, enum llm_kv kid, uint32_t n_all) {
@@ -55,6 +42,18 @@ static ggml_tensor * hy_v4_flash_view_1d(ggml_context * ctx, ggml_tensor * t, in
 
 static ggml_tensor * hy_v4_flash_view_2d(ggml_context * ctx, ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t i0) {
     return ggml_view_2d(ctx, t, ne0, ne1, t->nb[1], hy_v4_flash_elem_offset(t, i0));
+}
+
+static bool hy_v4_flash_dfly2_tap(const llama_cparams & cparams, int il) {
+    if (!cparams.dfly2_taps) {
+        return false;
+    }
+    for (uint32_t i = 0; i < cparams.dfly2_n_tap_layers; ++i) {
+        if (cparams.dfly2_tap_layers[i] == il) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
@@ -936,7 +935,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_indexer_rope(
 
 // the sparse gate of the list kernel for decode-width graphs. The dense gate in fattn.cu matches these values:
 // sparse list calls take MLA64 from sparse_min queries once the cache holds sparse_rt * top_k cells. Below
-// sparse_min rows the dense masks stay at any cache length.
+// sparse_min rows the dense masks stay at any cache length. DFly2 keeps the dense MMA walk at its smaller queries.
 struct hy_v4_flash_mla64_gate {
     int min_q;
     int sparse_min;
@@ -944,7 +943,9 @@ struct hy_v4_flash_mla64_gate {
 };
 
 static hy_v4_flash_mla64_gate hy_v4_flash_gate(const llama_cparams & cparams) {
-    GGML_UNUSED(cparams);
+    if (cparams.dfly2_taps) {
+        return { 16, 2, 4 };
+    }
     return { 2, 1, 0 };
 }
 
@@ -983,13 +984,13 @@ static bool hy_v4_flash_list_attn(const llama_cparams & cparams, const llama_hpa
 }
 
 // the cells a token attends to: the best scored pools of its sequence plus its own pool
-// cells, score and top_k are handed out for the cell list
+// cells, score and top_k are handed out for the cell list or the DFly2 taps
 ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
         ggml_tensor * cur, ggml_tensor * qr, ggml_tensor * inp_pos, float freq_base,
         const llama_layer & layer,
         llm_graph_input_attn_k_dsa_iswa * inp_attn, llm_graph_input_pool * inp_pool,
         ggml_tensor * kq_mask, int il, ggml_tensor ** cells_out,
-        ggml_tensor ** score_out, ggml_tensor ** top_k_out) {
+        ggml_tensor ** score_out, ggml_tensor ** top_k_out, bool build_mask) {
     const auto * inp_dsa  = inp_attn->get_dsa();
     const auto * mctx_lid = inp_dsa->mctx->get_lid();
 
@@ -1085,7 +1086,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     // the fused mask and the cell list take top_k/pool_idxs directly, so only the expanded-cells consumers need it
     ggml_tensor * cells = nullptr;
-    if (cells_out || !cparams.fused_top_k_mask) {
+    if (cells_out || (build_mask && !cparams.fused_top_k_mask)) {
         cells = ggml_get_rows(ctx0, inp_pool->pool_idxs,
                 ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
         cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);
@@ -1095,6 +1096,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     }
     if (cells_out) {
         *cells_out = cells;
+    }
+    if (!build_mask) {
         return nullptr;
     }
 
@@ -1213,7 +1216,10 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
 
         const int64_t n_sel = hparams.indexer_top_k;
 
+        const bool tap_layer = hy_v4_flash_dfly2_tap(cparams, il);
+
         ggml_tensor * sel   = nullptr;
+        ggml_tensor * cells = nullptr;
         ggml_tensor * score = nullptr;
         ggml_tensor * top_k = nullptr;
         ggml_tensor * list  = nullptr;
@@ -1221,14 +1227,15 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
             // the kernel walks the listed cells, so the picks are not expanded to a dense mask
             // the taps still read the picks' cells for their own block graph
             build_pool_select(cur, qr, inp_pos, freq_base_l, layer,
-                    inp_attn, inp_pool, nullptr, il, nullptr, &score, &top_k);
+                    inp_attn, inp_pool, nullptr, il, tap_layer ? &cells : nullptr, &score, &top_k, false);
             list = ggml_hy4_cell_list(ctx0, inp_pool->pool_idxs, top_k, score, inp_pool->pool_pos, inp_pos,
                     hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr,
                     (int32_t) hparams.indexer_kpool);
             cb(list, "dsa_cell_list", il);
         } else {
             sel = build_pool_select(cur, qr, inp_pos, freq_base_l, layer,
-                    inp_attn, inp_pool, inp_dsa->self_kq_mask_mla, il);
+                    inp_attn, inp_pool, inp_dsa->self_kq_mask_mla, il,
+                    tap_layer ? &cells : nullptr, tap_layer ? &score : nullptr, tap_layer ? &top_k : nullptr);
         }
 
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
@@ -1261,6 +1268,46 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         attn = build_attn_mha(Qcur, k, v, nullptr, sel, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il,
                 list, k_stream, k_lookup, k_first, k_host, k_stride);
 
+        if (tap_layer) {
+            // the drafter reads the picks of the batch's last rows and addresses the last accepted one: its block
+            // graph gathers these cells from the cache itself, on the device
+            const int64_t n_gather = cells->ne[0];
+            const int64_t n_full   = hparams.indexer_n_sel_cells();
+            const int64_t n_rows   = std::min<int64_t>(n_tokens, LLAMA_DFLY2_TAP_ROWS);
+            const int64_t row0     = n_tokens - n_rows;
+
+            // the dense path's pool sentinel is n_kv, out of range: a dead pick names cell 0 instead and is
+            // masked off; a short context has fewer pools than picks
+            ggml_tensor * picks = ggml_clamp(ctx0, ggml_cast(ctx0,
+                    ggml_view_2d(ctx0, cells, n_gather, n_rows, cells->nb[1], row0 * cells->nb[1]), GGML_TYPE_F32),
+                    0.0f, (float) k->ne[2] - 1.0f);
+            if (n_gather < n_full) {
+                picks = ggml_pad(ctx0, picks, n_full - n_gather, 0, 0, 0);
+            }
+            picks = ggml_cast(ctx0, picks, GGML_TYPE_I32);
+            cb(picks, "dfly2_picks", il);
+
+            // the tap mask reads the picks' cells, not the dense DSA mask: a live pick's cell is visible unless the
+            // pool starts after the query (all position planes), and a cell is kept once per row
+            ggml_tensor * mask = ggml_hy4_cell_mask(ctx0, cells, top_k, score,
+                    inp_pool->pool_pos, inp_pos, (int32_t) hparams.indexer_kpool,
+                    hparams.indexer_kpool_select_tail ? 1 : 0, (int32_t) row0);
+            cb(mask, "dfly2_cell_mask", il);
+            if (n_gather < n_full) {
+                mask = ggml_concat(ctx0, mask,
+                        ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_full - n_gather, n_rows), -INFINITY), 0);
+            }
+            cb(mask, "dfly2_sel_mask", il);
+
+            if (res->t_dfly2_picks.size() <= (size_t) il) {
+                res->t_dfly2_picks.resize((size_t) il + 1);
+                res->t_dfly2_masks.resize((size_t) il + 1);
+            }
+            res->t_dfly2_picks[il] = picks;
+            res->t_dfly2_masks[il] = mask;
+            ggml_build_forward_expand(gf, picks);
+            ggml_build_forward_expand(gf, mask);
+        }
     }
     cb(attn, "attn_kqv", il);
 
@@ -1436,7 +1483,8 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
 
     // prune to the requested output rows once, after all HC streams are done, unless the draft head needs the
     // nextn state of every token (it pairs each token with the trunk's state before it)
-    const bool crop_early = inp_out_ids && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+    const bool crop_early = inp_out_ids &&
+        ((!cparams.embeddings_nextn && !cparams.dfly2_taps) || cparams.embeddings_nextn_masked);
     if (crop_early) {
         ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd * hc, n_tokens);
         flat = ggml_get_rows(ctx0, flat, inp_out_ids);
@@ -1452,6 +1500,16 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     if (cparams.embeddings_nextn) {
         cb(cur, "h_nextn", -1);
         res->t_h_nextn = cur;
+    }
+
+    if (cparams.dfly2_taps) {
+        // the last rows' normed state, as the MTP head reads it: the drafter's fusion and correction norms
+        // (hnorm, hidden_norm) apply on top of the state of the row it addresses
+        const int64_t n_rows = std::min<int64_t>(n_tokens, LLAMA_DFLY2_TAP_ROWS);
+        res->t_dfly2_hidden = ggml_cont(ctx0,
+                ggml_view_2d(ctx0, cur, n_embd, n_rows, cur->nb[1], (n_tokens - n_rows) * cur->nb[1]));
+        cb(res->t_dfly2_hidden, "dfly2_hidden", -1);
+        ggml_build_forward_expand(gf, res->t_dfly2_hidden);
     }
 
     if (inp_out_ids && !crop_early) {

@@ -771,6 +771,9 @@ static bool moe_implemented(const llm_arch arch) {
 }
 
 static bool arch_supported(const llm_arch arch) {
+    if (arch == LLM_ARCH_HY_V4_FLASH_DFLY2) {
+        return false; // needs the published drafter tensors; test-dfly2 covers it
+    }
     if (arch == LLM_ARCH_CLIP || arch == LLM_ARCH_GPTJ || arch == LLM_ARCH_UNKNOWN) {
         return false; // These models don't have usable implementations.
     }

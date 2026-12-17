@@ -297,6 +297,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hy_v4(params);
         case LLM_ARCH_HY_V4_FLASH:
             return new llama_model_hy_v4_flash(params);
+        case LLM_ARCH_HY_V4_FLASH_DFLY2:
+            return new llama_model_hy_v4_flash_dfly2(params);
         case LLM_ARCH_SMOLLM3:
             return new llama_model_smollm3(params);
         case LLM_ARCH_OPENAI_MOE:
@@ -2498,6 +2500,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_RND1:
+        case LLM_ARCH_HY_V4_FLASH_DFLY2:
             {
                 res = nullptr;
             } break;
@@ -3295,6 +3298,9 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return LLAMA_ROPE_TYPE_NORM;
         // HY_V4_FLASH keeps the interleaved rope rows and reorders them in the graph for M-RoPE
         case LLM_ARCH_HY_V4_FLASH:
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
+        case LLM_ARCH_HY_V4_FLASH_DFLY2:
+            // the draft follows the target's M-RoPE layout (sections, 4-plane positions, pair reorder in the graph)
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2

@@ -491,6 +491,18 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_res_score);
     add_tensor(model->nextn_proj_pre);
     add_tensor(model->nextn_proj_post);
+    add_tensor(model->dfly2_fuse_enorm);
+    add_tensor(model->dfly2_fuse_hnorm);
+    add_tensor(model->dfly2_fuse_eh);
+    add_tensor(model->dfly2_fuse_gate);
+    add_tensor(model->dfly2_corr_hnorm);
+    add_tensor(model->dfly2_corr_enorm);
+    add_tensor(model->dfly2_corr_gate);
+    add_tensor(model->dfly2_corr_up);
+    add_tensor(model->dfly2_corr_down);
+    add_tensor(model->dfly2_final_norm);
+    add_tensor(model->dfly2_conf_w);
+    add_tensor(model->dfly2_conf_b);
     add_tensor(model->cls);
     add_tensor(model->cls_b);
     add_tensor(model->cls_out);

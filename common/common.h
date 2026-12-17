@@ -183,6 +183,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP, // halo-hybrid: copies from the request's context after a long match (gufo's rule)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,   // DFly2 block drafter for Hy4 Flash
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 

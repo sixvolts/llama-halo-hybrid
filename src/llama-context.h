@@ -92,6 +92,31 @@ struct llama_context {
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+    // the taps of the last decode's last rows (at most LLAMA_DFLY2_TAP_ROWS): row r of every buffer is
+    // r elements of its row width in; the drafter addresses the row of its frontier
+    float * get_dfly2_hidden();              // [n_embd] normed final state per row
+    int32_t * get_dfly2_picks_ith(int32_t i); // [n_picks] the row's cell picks of tapped layer i
+    float * get_dfly2_masks_ith(int32_t i);   // [n_picks] 0 for a pick the row attends to, -inf otherwise
+    float * get_dfly2_conf() { return dfly2_conf.data; }
+    uint32_t get_dfly2_keys_n() const { return cparams.dfly2_n_tap_layers; }
+    uint32_t get_dfly2_n_rows() const { return dfly2_n_rows; }
+    float * get_dfly2_ac_key() { return dfly2_ac_key.data(); }
+    bool    get_dfly2_ac_ready() const { return dfly2_ac_ready; }
+    void    set_dfly2_ac(const float * kv, int32_t slot);
+    size_t get_dfly2_n_picks() const;         // picks per row, from the model's geometry
+    ggml_tensor * get_dfly2_hidden_tensor() const { return dfly2_hidden_tensor; }
+    ggml_tensor * get_dfly2_pick_tensor(uint32_t i) const;
+    ggml_tensor * get_dfly2_mask_tensor(uint32_t i) const;
+    ggml_backend_t get_dfly2_hidden_backend() const { return dfly2_hidden_backend; }
+    ggml_backend_t get_dfly2_pick_backend(uint32_t i) const;
+    ggml_backend_t get_dfly2_mask_backend(uint32_t i) const;
+    void set_dfly2_device_taps(bool value) { cparams.dfly2_device_taps = value; }
+    void set_dfly2_causal(bool value) {
+        if (cparams.dfly2_causal != value) {
+            cparams.dfly2_causal = value;
+            sched_need_reserve = true;
+        }
+    }
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
@@ -122,6 +147,9 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_dfly2_taps(bool value);
+    void set_dfly2_tap_layers(const int32_t * layers, uint32_t n);
+    void set_dfly2_tap_row(int32_t row);
     void set_nextn_layer_offset(int32_t offset);
     void set_draft_vocab(int32_t prefix, int32_t tail);
     void set_seq_keep_whole(uint32_t n);
@@ -378,6 +406,26 @@ private:
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
+
+    // DFly2 taps: the last rows' normed state and, per tapped sparse layer, their cell picks with the mask over them
+    buffer_view<float> dfly2_hidden = {nullptr, 0};
+    buffer_view<float> dfly2_conf = {nullptr, 0};
+    std::vector<buffer_view<int32_t>> dfly2_picks;
+    std::vector<buffer_view<float>> dfly2_masks;
+    ggml_tensor * dfly2_hidden_tensor = nullptr;
+    std::vector<ggml_tensor *> dfly2_pick_tensors;
+    std::vector<ggml_tensor *> dfly2_mask_tensors;
+    ggml_backend_t dfly2_hidden_backend = nullptr;
+    std::vector<ggml_backend_t> dfly2_pick_backends;
+    std::vector<ggml_backend_t> dfly2_mask_backends;
+    uint32_t dfly2_n_rows = 0;      // rows the last decode kept
+    size_t dfly2_n_picks = 0;
+    // DFly2-B6 attentive correction: the head pass reads the block keys from host memory and writes the
+    // current slot's key back, so each pass is one row instead of re-running slots 0..k.
+    std::vector<float> dfly2_ac_kv;
+    std::vector<float> dfly2_ac_key;
+    int32_t dfly2_ac_slot = 0;
+    bool    dfly2_ac_ready = false;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true

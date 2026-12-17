@@ -257,6 +257,20 @@ struct llama_hparams {
 
     uint32_t dflash_block_size       = 0;
     uint32_t dflash_conv_kernel_size = 0;
+
+    // hy_v4_flash DFly2 block drafter
+    uint32_t dfly2_mask_token       = 0;
+    uint32_t dfly2_n_speculative    = 0;
+    uint32_t dfly2_target_topk      = 0;
+    uint32_t dfly2_block_size       = 8;
+    bool     dfly2_hidden_correction = true;
+    bool     dfly2_is_moe           = false;
+    bool     dfly2_has_ac           = false;
+    bool     dfly2_has_confidence   = true;
+    std::array<uint32_t, 8> dfly2_target_layers{};
+    uint32_t dfly2_n_target_layers  = 0;
+
+    uint32_t dfly2_topk() const { return dfly2_target_topk; }
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
@@ -293,6 +307,12 @@ struct llama_hparams {
     // glm5next: the indexer scores pools of this many keys instead of single keys
     uint32_t indexer_kpool     = 0;
     bool     indexer_kpool_select_tail = true;
+    // the cells a pooled selection holds once every pick is taken: the picked pools' plus
+    // the own pool's earlier members (the fork's tail)
+    uint32_t indexer_n_sel_cells() const {
+        const uint32_t n_top = indexer_top_k / indexer_kpool - (indexer_kpool_select_tail ? 1u : 0u);
+        return indexer_kpool * n_top + (indexer_kpool_select_tail ? indexer_kpool : 0u);
+    }
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;

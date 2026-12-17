@@ -396,6 +396,9 @@ extern "C" {
     // synchronous copy. The caller must not modify the input data until the graph has been computed
     // (ggml_backend_sched_synchronize) - llama.cpp does this before set_inputs when it enables this.
     GGML_API void                 ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool enable);
+    // place a graph input in the given backend's buffer instead of the default host staging
+    GGML_API void                 ggml_backend_sched_set_input_backend(ggml_backend_sched_t sched,
+                                      struct ggml_tensor * input, ggml_backend_t backend);
     // Issue each cross-backend copy right after the split that produces its source, on the producer's queue, and make the
     // consumer wait on an event instead of copying when it is submitted. Without this a copy is enqueued on the producer's
     // queue only when the consumer is submitted, i.e. behind whatever else was queued there meanwhile (the other lane

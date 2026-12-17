@@ -230,6 +230,10 @@ public:
 
     // get views of the current state of the cache, cells [lo, lo + n_kv)
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t lo = 0) const;
+
+    // a layer's whole K storage as one row per cell across the streams: [n_embd_k_gqa, size * n_stream], for
+    // a reader outside the graph API that holds absolute cell indices (the DFly2 drafter)
+    ggml_tensor * get_k_all_cells(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t lo = 0) const;
 
     // store k_cur and v_cur in the cache based on the provided head location

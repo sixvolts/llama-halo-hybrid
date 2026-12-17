@@ -1099,7 +1099,27 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        const bool spec_dfly2 = std::find(params_base.speculative.types.begin(),
+                                        params_base.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+
+        // Set the expert GEMM mode before loading the model. Backends read
+        // it at the first graph reserve.
+        if (spec_dfly2) {
+            if (getenv("GGML_CUDA_MMID_F16") == nullptr) {
+                common_set_env("GGML_CUDA_MMID_F16", "0");
+                SRV_INF("%s: DFly2 drafter: keeping GGML_CUDA_MMID_F16=0 for the prefill expert GEMM\n", __func__);
+            }
+            // the drafter's block reads the target's device tap rows: an async input copy on the target's stream made
+            // its picks/hidden stale and moved the no-think acceptance from 0.83 to 0.03. Keep the synchronous copy.
+            if (getenv("LLAMA_ASYNC_INPUTS") == nullptr) {
+                common_set_env("LLAMA_ASYNC_INPUTS", "0");
+                SRV_INF("%s: DFly2 drafter: keeping LLAMA_ASYNC_INPUTS=0 for the device tap rows\n", __func__);
+            }
+            // the draft block follows the target's M-RoPE layout (the drafter loader gets the same reference
+            // sections when the file has none), so no M-RoPE carve-out is needed and vision can use DFly2
+        }
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};

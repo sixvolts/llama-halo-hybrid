@@ -8,6 +8,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -38,6 +40,8 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
         case LLAMA_CONTEXT_TYPE_MTP    : return LLM_GRAPH_TYPE_DECODER_MTP;
+        case LLAMA_CONTEXT_TYPE_DFLY2_BLOCK : return LLM_GRAPH_TYPE_DECODER_DFLY2_BLOCK;
+        case LLAMA_CONTEXT_TYPE_DFLY2_HEAD  : return LLM_GRAPH_TYPE_DECODER_DFLY2_HEAD;
     }
     throw std::runtime_error("Unsupported ctx type");
 }
@@ -118,6 +122,12 @@ llama_context::llama_context(
 
     const auto & hparams = model.hparams;
 
+    if (model.arch == LLM_ARCH_HY_V4_FLASH_DFLY2 && hparams.dfly2_has_ac) {
+        const int64_t n_lat = hparams.n_lora_kv + hparams.n_rot();
+        dfly2_ac_kv.assign((size_t) n_lat * hparams.dfly2_block_size, 0.0f);
+        dfly2_ac_key.assign((size_t) n_lat, 0.0f);
+    }
+
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
@@ -184,6 +194,11 @@ llama_context::llama_context(
             }
             cparams.ctx_other = params.ctx_other;
         }
+    }
+
+    // the DFly2 block reads the target's frontier taps through ctx_other; the head pass does not need it
+    if (model.arch == LLM_ARCH_HY_V4_FLASH_DFLY2) {
+        cparams.ctx_other = params.ctx_other;
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -321,6 +336,9 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    // taps set before the reserve keep the first DFly2 target graph on the dense-mask path (without it
+    // the reserve builds the list-mode graph and llama_set_dfly2_taps re-reserves it on the first compute)
+    cparams.dfly2_taps = params.dfly2_taps;
 
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -1515,6 +1533,52 @@ float * llama_context::get_embeddings_nextn() {
     return embd_nextn.data;
 }
 
+float * llama_context::get_dfly2_hidden() {
+    synchronize();
+
+    return dfly2_hidden.data;
+}
+
+int32_t * llama_context::get_dfly2_picks_ith(int32_t i) {
+    synchronize();
+
+    if (i < 0 || i >= (int32_t) dfly2_picks.size()) {
+        return nullptr;
+    }
+
+    return dfly2_picks[i].data;
+}
+
+float * llama_context::get_dfly2_masks_ith(int32_t i) {
+    synchronize();
+
+    if (i < 0 || i >= (int32_t) dfly2_masks.size()) {
+        return nullptr;
+    }
+
+    return dfly2_masks[i].data;
+}
+
+size_t llama_context::get_dfly2_n_picks() const {
+    return model.hparams.indexer_kpool ? model.hparams.indexer_n_sel_cells() : 0;
+}
+
+ggml_tensor * llama_context::get_dfly2_pick_tensor(uint32_t i) const {
+    return i < dfly2_pick_tensors.size() ? dfly2_pick_tensors[i] : nullptr;
+}
+
+ggml_tensor * llama_context::get_dfly2_mask_tensor(uint32_t i) const {
+    return i < dfly2_mask_tensors.size() ? dfly2_mask_tensors[i] : nullptr;
+}
+
+ggml_backend_t llama_context::get_dfly2_pick_backend(uint32_t i) const {
+    return i < dfly2_pick_backends.size() ? dfly2_pick_backends[i] : nullptr;
+}
+
+ggml_backend_t llama_context::get_dfly2_mask_backend(uint32_t i) const {
+    return i < dfly2_mask_backends.size() ? dfly2_mask_backends[i] : nullptr;
+}
+
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
     output_reorder();
 
@@ -1749,6 +1813,26 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
+}
+
+void llama_context::set_dfly2_taps(bool value) {
+    if (cparams.dfly2_taps != value) {
+        cparams.dfly2_taps = value;
+        sched_need_reserve = true;
+    }
+}
+
+void llama_context::set_dfly2_tap_layers(const int32_t * layers, uint32_t n) {
+    if (n != cparams.dfly2_n_tap_layers ||
+            std::memcmp(layers, cparams.dfly2_tap_layers.data(), n * sizeof(int32_t)) != 0) {
+        cparams.dfly2_n_tap_layers = std::min<uint32_t>(n, cparams.dfly2_tap_layers.size());
+        std::copy_n(layers, cparams.dfly2_n_tap_layers, cparams.dfly2_tap_layers.begin());
+        sched_need_reserve = true;
+    }
+}
+
+void llama_context::set_dfly2_tap_row(int32_t row) {
+    cparams.dfly2_tap_row = std::max(0, row);
 }
 
 void llama_context::set_ubatch_done_callback(llama_ubatch_done_callback cb, void * user_data) {
@@ -2107,9 +2191,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     const auto & hparams = model.hparams;
 
-    if (batch_inp.n_embd > 0 && batch_inp.n_embd != hparams.n_embd_inp_enc()) {
+    size_t n_embd_enc = hparams.n_embd_inp_enc();
+    if (batch_inp.n_embd > 0 && batch_inp.n_embd != n_embd_enc) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the encoder input %u\n",
-                __func__, batch_inp.n_embd, hparams.n_embd_inp_enc());
+                __func__, batch_inp.n_embd, n_embd_enc);
         return -1;
     }
 
@@ -2255,6 +2340,21 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         const uint32_t n_embd = hparams.n_embd_out();
         GGML_ASSERT(n_tokens*n_embd <= (int64_t) embd_nextn.size);
         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_tokens*n_embd*sizeof(float));
+    }
+
+    if (auto * t = res->get_dfly2_conf()) {
+        auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        GGML_ASSERT(backend != nullptr);
+        GGML_ASSERT(n_tokens <= (int32_t) dfly2_conf.size);
+        ggml_backend_tensor_get_async(backend, t, dfly2_conf.data, 0, n_tokens*sizeof(float));
+    }
+
+    if (auto * t = res->get_dfly2_ac_key()) {
+        auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        GGML_ASSERT(backend != nullptr);
+        GGML_ASSERT((size_t) t->ne[0] == dfly2_ac_key.size());
+        ggml_backend_tensor_get_async(backend, t, dfly2_ac_key.data(), 0, dfly2_ac_key.size()*sizeof(float));
+        dfly2_ac_ready = true;
     }
 
     // TODO: hacky solution
@@ -2711,6 +2811,51 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
+            }
+        }
+
+        // the DFly2 taps: the last rows of the last ubatch of every batch, which is where the drafter's
+        // frontier (its last accepted position) is read from after this decode
+        if (cparams.dfly2_taps) {
+            dfly2_n_rows = std::min<uint32_t>(ubatch.n_tokens, LLAMA_DFLY2_TAP_ROWS);
+            dfly2_hidden_tensor = res->get_dfly2_hidden();
+            dfly2_hidden_backend = dfly2_hidden_tensor
+                ? ggml_backend_sched_get_tensor_backend(sched, dfly2_hidden_tensor) : nullptr;
+            dfly2_pick_tensors.assign(cparams.dfly2_n_tap_layers, nullptr);
+            dfly2_mask_tensors.assign(cparams.dfly2_n_tap_layers, nullptr);
+            dfly2_pick_backends.assign(cparams.dfly2_n_tap_layers, nullptr);
+            dfly2_mask_backends.assign(cparams.dfly2_n_tap_layers, nullptr);
+            if (!cparams.dfly2_device_taps) {
+                if (auto * t = dfly2_hidden_tensor) {
+                    GGML_ASSERT(dfly2_hidden_backend != nullptr);
+                    const size_t n = (size_t) t->ne[0] * t->ne[1];
+                    GGML_ASSERT(n <= dfly2_hidden.size);
+                    ggml_backend_tensor_get_async(dfly2_hidden_backend, t, dfly2_hidden.data, 0, n * sizeof(float));
+                }
+            }
+            for (uint32_t il = 0; il < cparams.dfly2_n_tap_layers; ++il) {
+                const int32_t layer = cparams.dfly2_tap_layers[il];
+                dfly2_pick_tensors[il] = res->get_dfly2_picks(layer);
+                dfly2_mask_tensors[il] = res->get_dfly2_masks(layer);
+                dfly2_pick_backends[il] = dfly2_pick_tensors[il]
+                    ? ggml_backend_sched_get_tensor_backend(sched, dfly2_pick_tensors[il]) : nullptr;
+                dfly2_mask_backends[il] = dfly2_mask_tensors[il]
+                    ? ggml_backend_sched_get_tensor_backend(sched, dfly2_mask_tensors[il]) : nullptr;
+                if (cparams.dfly2_device_taps) {
+                    continue;
+                }
+                if (auto * t = dfly2_pick_tensors[il]; t != nullptr && dfly2_picks[il].data != nullptr) {
+                    GGML_ASSERT(dfly2_pick_backends[il] != nullptr);
+                    const size_t n = (size_t) t->ne[0] * t->ne[1];
+                    GGML_ASSERT(n <= dfly2_picks[il].size);
+                    ggml_backend_tensor_get_async(dfly2_pick_backends[il], t, dfly2_picks[il].data, 0, n * sizeof(int32_t));
+                }
+                if (auto * t = dfly2_mask_tensors[il]; t != nullptr && dfly2_masks[il].data != nullptr) {
+                    GGML_ASSERT(dfly2_mask_backends[il] != nullptr);
+                    const size_t n = (size_t) t->ne[0] * t->ne[1];
+                    GGML_ASSERT(n <= dfly2_masks[il].size);
+                    ggml_backend_tensor_get_async(dfly2_mask_backends[il], t, dfly2_masks[il].data, 0, n * sizeof(float));
+                }
             }
         }
 
@@ -3437,6 +3582,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_float_count = 0;
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
+    size_t dfly2_bytes = 0;
 
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
@@ -3454,6 +3600,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         }
     }
 
+    // the DFly2 taps: the last rows' normed state and, per tapped layer, their picks with the mask over them
+    if (cparams.dfly2_taps) {
+        dfly2_bytes = LLAMA_DFLY2_TAP_ROWS * ((size_t) n_embd * sizeof(float) +
+            cparams.dfly2_n_tap_layers * get_dfly2_n_picks() * (sizeof(int32_t) + sizeof(float)));
+    }
+
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
     if (has_sampling) {
@@ -3467,9 +3619,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
+    dfly2_hidden.size = cparams.dfly2_taps ? (size_t) n_embd * LLAMA_DFLY2_TAP_ROWS : 0;
+    dfly2_conf.size = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DFLY2_HEAD ? n_batch : 0;
+
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count +
+         dfly2_conf.size + backend_float_count) * sizeof(float) +
+        dfly2_bytes +
+        (                                                   backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -3486,6 +3643,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             logits.data = nullptr;
             embd.data = nullptr;
             embd_nextn.data = nullptr;
+            dfly2_hidden.data = nullptr;
+            dfly2_conf.data = nullptr;
+            dfly2_picks.clear();
+            dfly2_masks.clear();
             for (auto & layer_inp : embd_layer_inp) {
                 layer_inp = {nullptr, 0};
             }
@@ -3519,6 +3680,26 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
     offset += embd_nextn.size * sizeof(float);
+
+    dfly2_hidden = cparams.dfly2_taps
+        ? buffer_view<float>{(float *) (base + offset), dfly2_hidden.size}
+        : buffer_view<float>{nullptr, 0};
+    offset += dfly2_hidden.size * sizeof(float);
+
+    dfly2_conf = dfly2_conf.size > 0
+        ? buffer_view<float>{(float *) (base + offset), dfly2_conf.size}
+        : buffer_view<float>{nullptr, 0};
+    offset += dfly2_conf.size * sizeof(float);
+
+    dfly2_picks.clear();
+    dfly2_masks.clear();
+    for (uint32_t il = 0; il < cparams.dfly2_n_tap_layers; ++il) {
+        const size_t rows = get_dfly2_n_picks() * LLAMA_DFLY2_TAP_ROWS;
+        dfly2_picks.push_back({(int32_t *) (base + offset), rows});
+        offset += rows * sizeof(int32_t);
+        dfly2_masks.push_back({(float *) (base + offset), rows});
+        offset += rows * sizeof(float);
+    }
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il]) {
@@ -3570,6 +3751,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     this->n_outputs = 0;
 
+    if (n_outputs_max > cparams.n_outputs_max) {
+        LLAMA_LOG_ERROR("%s: n_outputs %d (seqs %u) exceeds n_outputs_max %u\n", __func__, n_outputs,
+                cparams.n_seq_max, cparams.n_outputs_max);
+    }
     GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
 
     return n_outputs_max;
@@ -3713,6 +3898,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
         (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) ||
+        model.arch == LLM_ARCH_HY_V4_FLASH_DFLY2 ||
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
@@ -3927,6 +4113,8 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.dfly2_ac_kv =*/ dfly2_ac_kv.empty() ? nullptr : dfly2_ac_kv.data(),
+        /*.dfly2_ac_slot =*/ &dfly2_ac_slot,
     };
 }
 
@@ -5357,6 +5545,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.dfly2_taps                  =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -5616,6 +5805,46 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
     ctx->set_embeddings_layer_inp(lid, value);
 }
 
+void llama_set_dfly2_taps(llama_context * ctx, bool value) {
+    ctx->set_dfly2_taps(value);
+}
+
+void llama_set_dfly2_tap_layers(llama_context * ctx, const int32_t * layers, uint32_t n) {
+    ctx->set_dfly2_tap_layers(layers, n);
+}
+
+void llama_set_dfly2_device_taps(llama_context * ctx, bool value) {
+    ctx->set_dfly2_device_taps(value);
+}
+
+void llama_set_dfly2_causal(llama_context * ctx, bool value) {
+    ctx->set_dfly2_causal(value);
+}
+
+ggml_tensor * llama_dfly2_hidden_tensor(llama_context * ctx) {
+    return ctx->get_dfly2_hidden_tensor();
+}
+
+ggml_tensor * llama_dfly2_pick_tensor(llama_context * ctx, int32_t i) {
+    return i >= 0 ? ctx->get_dfly2_pick_tensor((uint32_t) i) : nullptr;
+}
+
+ggml_tensor * llama_dfly2_mask_tensor(llama_context * ctx, int32_t i) {
+    return i >= 0 ? ctx->get_dfly2_mask_tensor((uint32_t) i) : nullptr;
+}
+
+ggml_backend_t llama_dfly2_hidden_backend(llama_context * ctx) {
+    return ctx->get_dfly2_hidden_backend();
+}
+
+ggml_backend_t llama_dfly2_pick_backend(llama_context * ctx, int32_t i) {
+    return i >= 0 ? ctx->get_dfly2_pick_backend((uint32_t) i) : nullptr;
+}
+
+ggml_backend_t llama_dfly2_mask_backend(llama_context * ctx, int32_t i) {
+    return i >= 0 ? ctx->get_dfly2_mask_backend((uint32_t) i) : nullptr;
+}
+
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
@@ -5650,6 +5879,153 @@ float * llama_get_embeddings_nextn_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_embeddings_nextn_ith(i);
+}
+
+float * llama_get_dfly2_hidden(llama_context * ctx) {
+    ctx->synchronize();
+
+    return ctx->get_dfly2_hidden();
+}
+
+int32_t * llama_get_dfly2_picks_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_dfly2_picks_ith(i);
+}
+
+float * llama_get_dfly2_masks_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_dfly2_masks_ith(i);
+}
+
+uint32_t llama_get_dfly2_rows(const llama_context * ctx) {
+    return ctx->get_dfly2_n_rows();
+}
+
+float * llama_get_dfly2_conf(llama_context * ctx) {
+    ctx->synchronize();
+
+    return ctx->get_dfly2_conf();
+}
+
+uint32_t llama_get_dfly2_n_tap_layers(const llama_context * ctx) {
+    return ctx->get_dfly2_keys_n();
+}
+
+size_t llama_dfly2_n_picks(const llama_context * ctx) {
+    return ctx->get_dfly2_n_picks();
+}
+
+void llama_set_dfly2_tap_row(llama_context * ctx, int32_t row) {
+    ctx->set_dfly2_tap_row(row);
+}
+
+void llama_context::set_dfly2_ac(const float * kv, int32_t slot) {
+    if (dfly2_ac_kv.empty()) {
+        return;
+    }
+    std::copy_n(kv, dfly2_ac_kv.size(), dfly2_ac_kv.data());
+    dfly2_ac_slot = slot;
+    dfly2_ac_ready = false;
+}
+
+void llama_set_dfly2_ac(llama_context * ctx, const float * kv, int32_t slot) {
+    ctx->set_dfly2_ac(kv, slot);
+}
+
+const float * llama_get_dfly2_ac_key(llama_context * ctx) {
+    ctx->synchronize();
+    return ctx->get_dfly2_ac_key();
+}
+
+// the tapped sparse layer's K storage in the target's attention cache, [n_embd_k_mla, n_cells] f16:
+// the drafter's block graph gathers its picks from it on the device, as it would from its own cache
+ggml_tensor * llama_dfly2_target_k(llama_context * ctx, ggml_context * gctx, int32_t il) {
+    auto * mem = llama_get_memory(ctx);
+    auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
+    auto * dsa = iswa ? iswa->get_dsa() : nullptr;
+    if (!dsa || !dsa->get_mla()) {
+        LLAMA_LOG_ERROR("%s: the target has no sparse MLA cache for layer %d\n", __func__, il);
+        return nullptr;
+    }
+    ggml_tensor * k = dsa->get_mla()->get_k_all_cells(gctx, il);
+    if (!k) {
+        LLAMA_LOG_ERROR("%s: layer %d is not in the target's attention cache\n", __func__, il);
+    }
+    return k;
+}
+
+const void * llama_dfly2_target_k_host(llama_context * ctx, int32_t il) {
+    auto * mem = llama_get_memory(ctx);
+    auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
+    auto * dsa = iswa ? iswa->get_dsa() : nullptr;
+    return dsa && dsa->get_mla() ? dsa->get_mla()->get_stream_host(il) : nullptr;
+}
+
+ggml_backend_buffer_type_t llama_dfly2_target_k_buft(llama_context * ctx, int32_t il) {
+    auto * mem = llama_get_memory(ctx);
+    auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
+    auto * dsa = iswa ? iswa->get_dsa() : nullptr;
+    if (!dsa || !dsa->get_mla()) {
+        return nullptr;
+    }
+    ggml_tensor * k = dsa->get_mla()->get_k_storage(il);
+    return k && k->buffer ? ggml_backend_buffer_get_type(k->buffer) : nullptr;
+}
+
+size_t llama_dfly2_target_k_stride(llama_context * ctx) {
+    auto * mem = llama_get_memory(ctx);
+    auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
+    auto * dsa = iswa ? iswa->get_dsa() : nullptr;
+    return dsa && dsa->get_mla() ? dsa->get_mla()->get_stream_stride() : 0;
+}
+
+bool llama_dfly2_target_streamed(llama_context * ctx) {
+    auto * mem = llama_get_memory(ctx);
+    auto * iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem);
+    auto * dsa = iswa ? iswa->get_dsa() : nullptr;
+    return dsa && dsa->get_mla() && dsa->get_mla()->get_stream();
+}
+
+uint32_t llama_model_dfly2_n_target_layers(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 ? model->hparams.dfly2_n_target_layers : 0;
+}
+
+int32_t llama_model_dfly2_target_layer(const llama_model * model, uint32_t i) {
+    if (model->arch != LLM_ARCH_HY_V4_FLASH_DFLY2 || i >= model->hparams.dfly2_n_target_layers) {
+        return -1;
+    }
+    return model->hparams.dfly2_target_layers[i];
+}
+
+uint32_t llama_model_dfly2_topk(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 ? model->hparams.dfly2_topk() : 0;
+}
+
+llama_token llama_model_dfly2_mask_token(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 ? (llama_token) model->hparams.dfly2_mask_token : LLAMA_TOKEN_NULL;
+}
+
+uint32_t llama_model_dfly2_n_speculative(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 ? model->hparams.dfly2_n_speculative : 0;
+}
+
+uint32_t llama_model_dfly2_block_size(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 ? model->hparams.dfly2_block_size : 0;
+}
+
+bool llama_model_dfly2_has_confidence(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 && model->hparams.dfly2_has_confidence;
+}
+
+bool llama_model_dfly2_has_ac(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2 && model->hparams.dfly2_has_ac;
+}
+
+uint32_t llama_model_dfly2_n_latent(const llama_model * model) {
+    return model->arch == LLM_ARCH_HY_V4_FLASH_DFLY2
+        ? model->hparams.n_lora_kv + model->hparams.n_rot() : 0;
 }
 
 float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {

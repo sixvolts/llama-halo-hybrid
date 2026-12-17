@@ -2216,6 +2216,8 @@ struct llama_model_hy_v4_flash : public llama_model_base {
         ggml_tensor * build_indexer_rope(ggml_tensor * x, ggml_tensor * pos, int64_t n_idx,
                 float freq_base, int il) const;
 
+        // the cells each token attends to; returns the sparse mask for the dense-cache
+        // attention, or nullptr when the caller walks the picked cells (compact attention)
         ggml_tensor * build_pool_select(
                 ggml_tensor * cur,
                 ggml_tensor * qr,
@@ -2228,7 +2230,8 @@ struct llama_model_hy_v4_flash : public llama_model_base {
                 int il,
                 ggml_tensor ** cells_out = nullptr,
                 ggml_tensor ** score_out = nullptr,
-                ggml_tensor ** top_k_out = nullptr);
+                ggml_tensor ** top_k_out = nullptr,
+                bool build_mask = true);
 
         ggml_tensor * build_latent_moe(
                 const llama_model & model,
@@ -2246,6 +2249,26 @@ struct llama_model_hy_v4_flash : public llama_model_base {
     // NextN draft head: the block after the trunk on the draft context's caches, no hyper-connections or Engram
     struct graph_mtp : public graph {
         graph_mtp(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
+// Tencent's DFly2 block drafter for Hy4 Flash: five MLA layers that read the
+// target's tapped latent rows, then a correction and confidence/head pass per slot.
+struct llama_model_hy_v4_flash_dfly2 : public llama_model_base {
+    llama_model_hy_v4_flash_dfly2(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph_block : public llm_graph_context {
+        graph_block(const llama_model & model, const llm_graph_params & params);
+    };
+
+    struct graph_head : public llm_graph_context {
+        graph_head(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

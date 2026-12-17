@@ -197,6 +197,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-ple-gather.cpp)
     llama_test(test-ple-gather)
 
+    # needs a target and an exported DFly2 draft on the command line
+    llama_build(test-dfly2.cpp)
+    llama_build(test-dfly2-b6.cpp)
+
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
     file(MAKE_DIRECTORY "${MODEL_DIR}")
 

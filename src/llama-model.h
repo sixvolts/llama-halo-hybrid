@@ -685,6 +685,33 @@ struct llama_model {
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
 
+    // hy_v4_flash_dfly2: fusion, hidden correction, confidence and final norm
+    struct ggml_tensor * dfly2_fuse_enorm  = nullptr;
+    struct ggml_tensor * dfly2_fuse_hnorm  = nullptr;
+    struct ggml_tensor * dfly2_fuse_eh     = nullptr;
+    struct ggml_tensor * dfly2_fuse_gate   = nullptr;
+    struct ggml_tensor * dfly2_corr_hnorm  = nullptr;
+    struct ggml_tensor * dfly2_corr_enorm  = nullptr;
+    struct ggml_tensor * dfly2_corr_gate   = nullptr;
+    struct ggml_tensor * dfly2_corr_up     = nullptr;
+    struct ggml_tensor * dfly2_corr_down   = nullptr;
+    struct ggml_tensor * dfly2_final_norm  = nullptr;
+    struct ggml_tensor * dfly2_conf_w      = nullptr;
+    struct ggml_tensor * dfly2_conf_b      = nullptr;
+    // DFly2-B6 attentive correction
+    struct ggml_tensor * dfly2_ac_q_in         = nullptr;
+    struct ggml_tensor * dfly2_ac_q_a_norm     = nullptr;
+    struct ggml_tensor * dfly2_ac_q_b          = nullptr;
+    struct ggml_tensor * dfly2_ac_kv_in        = nullptr;
+    struct ggml_tensor * dfly2_ac_kv_a_norm    = nullptr;
+    struct ggml_tensor * dfly2_ac_kv_b         = nullptr;
+    struct ggml_tensor * dfly2_ac_o            = nullptr;
+    struct ggml_tensor * dfly2_ac_sinks        = nullptr;
+    struct ggml_tensor * dfly2_ac_block_gate      = nullptr;
+    struct ggml_tensor * dfly2_ac_block_gate_bias = nullptr;
+    struct ggml_tensor * dfly2_ac_block_rel_bias  = nullptr;
+    struct ggml_tensor * dfly2_ac_block_sink      = nullptr;
+
     // hrm-text initial low-cycle state
     struct ggml_tensor * hrm_z_l_init = nullptr;
 
