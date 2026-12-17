@@ -186,66 +186,77 @@ static __global__ void __launch_bounds__(HY4_CELL_LIST_NTHR) hy4_cell_list_kerne
         const int n_top, const int n_pool, const int n_planes, const int n_tokens,
         const int kpool, const int n_sel, const int n_sort) {
     extern __shared__ int32_t ids[];
-    const int t = blockIdx.x;
+    __shared__ int s_valid;
+    __shared__ int s_count;
+    const int tid = threadIdx.x;
+    const int t   = blockIdx.x;
 
     const int32_t * krow = top_k + (int64_t) t*tb1;
     const char    * srow = (const char *) score + (int64_t) t*sb1;
     int32_t       * drow = dst   + (int64_t) t*db1;
 
-    for (int i = threadIdx.x; i < n_sort; i += blockDim.x) {
-        ids[i] = i < n_top ? krow[i] : INT32_MAX;
+    if (tid == 0) {
+        s_valid = 0;
+    }
+    __syncthreads();
+
+    // Filter visibility before sorting: invalid/invisible picks become INT32_MAX so bitonic sort packs all live picks
+    // to ids[0..s_valid-1] in ascending pool order, matching the serial scan's output bit-for-bit.
+    const int32_t qt0 = pos_q[t];
+    const int32_t qt1 = n_planes > 1 ? pos_q[(int64_t) n_tokens + t] : 0;
+    const int32_t qt2 = n_planes > 2 ? pos_q[(int64_t) 2*n_tokens + t] : 0;
+    int my_valid = 0;
+    for (int i = tid; i < n_sort; i += HY4_CELL_LIST_NTHR) {
+        int32_t out = INT32_MAX;
+        if (i < n_top) {
+            const int32_t pool = krow[i];
+            if (pool >= 0 && pool < n_pool &&
+                    (hy4_score_at<SCORE16>(srow + (int64_t) pool*ss0) > -INFINITY) &&
+                    pool_pos[pool] <= qt0 &&
+                    (n_planes <= 1 || pool_pos[(int64_t) n_pool + pool] <= qt1) &&
+                    (n_planes <= 2 || pool_pos[(int64_t) 2*n_pool + pool] <= qt2)) {
+                out = pool;
+                ++my_valid;
+            }
+        }
+        ids[i] = out;
+    }
+    my_valid = warp_reduce_sum(my_valid);
+    if ((tid & (WARP_SIZE - 1)) == 0 && my_valid > 0) {
+        atomicAdd(&s_valid, my_valid);
     }
     __syncthreads();
 
     hy4_cell_list_sort(ids, n_sort);
 
-    if (threadIdx.x != 0) {
-        return;
-    }
-
-    // a pick scored -inf is not visible to this token; its pool starts after the query or is another sequence's
-    const int32_t qt = pos_q[t];
-    int count = 0;
-    for (int i = 0; i < n_top; ++i) {
-        const int32_t pool = ids[i];
-        if (pool < 0 || pool >= n_pool) {
-            continue;
-        }
-        if (!(hy4_score_at<SCORE16>(srow + pool*ss0) > -INFINITY)) {
-            continue;
-        }
-        const int32_t pt = pool_pos[pool];
-        if (pt > qt) {
-            continue;
-        }
-        bool vis = true;
-        for (int k = 1; k < n_planes && k < 3 && vis; ++k) {
-            vis = pool_pos[(int64_t) k*n_pool + pool] <= pos_q[(int64_t) k*n_tokens + t];
-        }
-        if (!vis) {
-            continue;
-        }
-        for (int m = 0; m < kpool; ++m) {
-            drow[1 + count++] = pool_idxs[(int64_t) pool*pb1 + m];
-        }
+    const int n_hist = s_valid * kpool;
+    for (int idx = tid; idx < n_hist; idx += HY4_CELL_LIST_NTHR) {
+        const int i = idx / kpool;
+        const int m = idx - i*kpool;
+        drow[1 + idx] = pool_idxs[(int64_t) ids[i]*pb1 + m];
     }
 
     // the tail is the token's own group, after every pick, and non-decreasing; only the token's own cell repeats
-    if (tail != nullptr) {
-        const int32_t * xrow = tail + (int64_t) t*xb1;
-        for (int m = 0; m < kpool; ++m) {
-            bool dup = false;
-            for (int j = 0; j < m; ++j) {
-                dup = dup || xrow[j] == xrow[m];
-            }
-            if (!dup) {
-                drow[1 + count++] = xrow[m];
+    if (tid == 0) {
+        int count = n_hist;
+        if (tail != nullptr) {
+            const int32_t * xrow = tail + (int64_t) t*xb1;
+            for (int m = 0; m < kpool; ++m) {
+                bool dup = false;
+                for (int j = 0; j < m; ++j) {
+                    dup = dup || xrow[j] == xrow[m];
+                }
+                if (!dup) {
+                    drow[1 + count++] = xrow[m];
+                }
             }
         }
+        drow[0] = count;
+        s_count = count;
     }
+    __syncthreads();
 
-    drow[0] = count;
-    for (int i = 1 + count; i <= n_sel; ++i) {
+    for (int i = 1 + s_count + tid; i <= n_sel; i += HY4_CELL_LIST_NTHR) {
         drow[i] = -1;
     }
 }

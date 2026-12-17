@@ -24,7 +24,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, int dst16
+        int64_t nem3, int dst16, float w_scale
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -50,7 +50,7 @@ static __global__ void lightning_indexer_kernel_wmma(
     __shared__ int2  q_shared_h[HEADS_PER_INNER_LOOP][N_EMBD_PADDED / 4];
 
     if (tid < N_HEAD) {
-        w_shared[tid] = w_base[tid];
+        w_shared[tid] = w_base[tid] * w_scale;
     }
 
     // total number of half4 elements in HEADS_PER_INNER_LOOP x N_EMBD Q tile
@@ -226,7 +226,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, int dst16
+        int64_t nem3, int dst16, float w_scale
     ) {
     GGML_UNUSED_VARS(Q, K, W, M, dst,
         n_stream, n_batch, n_kv,
@@ -234,7 +234,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         nbq1, nbq2, nbq3,
         nbk1, nbk2, nbk3,
         nbw1, nbw2, nbw3,
-        nem3, dst16);
+        nem3, dst16, w_scale);
     NO_DEVICE_CODE;
 }
 
@@ -257,7 +257,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, int dst16
+        int64_t nem3, int dst16, float w_scale
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -319,7 +319,7 @@ static __global__ void lightning_indexer_kernel_vec(
         __shared__ float4 q_shared_f[N_HEAD_INNER][N_EMBD / 4];
 
         if (tid < N_HEAD_INNER) {
-            w_shared[tid] = w_base[i_head_0 + tid];
+            w_shared[tid] = w_base[i_head_0 + tid] * w_scale;
         }
 
         constexpr int n_q = N_HEAD_INNER * (N_EMBD / 4);
@@ -408,7 +408,7 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, int dst16
+        int64_t nem3, int dst16, float w_scale
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -482,7 +482,7 @@ static __global__ void lightning_indexer_kernel_tile(
         const int h = tid / TOKENS_PER_BLOCK;
         const int r = tid % TOKENS_PER_BLOCK;
         w_shared[h][r] = start_batch + r < n_batch ?
-            ((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h] : 0.0f;
+            ((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h] * w_scale : 0.0f;
     }
 
     __syncthreads();
@@ -557,14 +557,15 @@ static __global__ void lightning_indexer_kernel_tile(
             nbk1, nbk2, nbk3,                                                               \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3, dst16                                                                     \
+            nem3, dst16, w_scale                                                            \
         );                                                                                  \
     } else
 
-void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * w_override, float w_scale) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * w = w_override ? w_override : dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);

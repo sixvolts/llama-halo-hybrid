@@ -1236,9 +1236,9 @@ static void mul_mat_vec_q_switch_fusion(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
                             fusion.tail_act != 0 || fusion.aux_dst != nullptr;
-    // halo-hybrid: fused gate/up + GLU up to 4 columns (the verify batch of an MTP draft); see
-    // ggml_cuda_should_fuse_mul_mat_vec_q for why
-    if constexpr (c_ncols_dst <= 4) {
+    // fused gate/up + GLU and matmul + add up to MMVQ_MAX_BATCH_SIZE (8) columns
+    // (the full verify batch of an MTP draft); see ggml_cuda_should_fuse_mul_mat_vec_q for why
+    if constexpr (c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, lv>, launch_params,
@@ -1249,7 +1249,7 @@ static void mul_mat_vec_q_switch_fusion(
         }
     }
 
-    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst<=4");
+    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst<=MMVQ_MAX_BATCH_SIZE");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, lv>, launch_params,
@@ -1419,24 +1419,237 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     float tmp[c_max_cols][c_rows_per_block]      = {{0.0f}};
     float tmp_gate[c_max_cols][c_rows_per_block] = {{0.0f}};
 
-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk/QK8_1);
-        const int kqs = vdr * (threadIdx.x % (qi/vdr));
-
+    const auto loop_vec_dot = [&](const int ncols) {
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (threadIdx.x % (qi/vdr));
 #pragma unroll
-        for (int j = 0; j < c_max_cols; ++j) {
-            if (j < cnt) {
+            for (int j = 0; j < c_max_cols; ++j) {
+                if (j < ncols) {
 #pragma unroll
-                for (int i = 0; i < c_rows_per_block; ++i) {
-                    tmp[j][i] += vec_dot_q_cuda(vx, &y[j][kby], kbx_offset + (i < row_last ? i : row_last)*stride_row_x + kbx, kqs);
-                    if constexpr (has_fusion) {
-                        if (use_gate) {
-                            tmp_gate[j][i] += vec_dot_q_cuda(vgate, &y[j][kby], kbx_offset + (i < row_last ? i : row_last)*stride_row_x + kbx, kqs);
+                    for (int i = 0; i < c_rows_per_block; ++i) {
+                        const int off = kbx_offset + (i < row_last ? i : row_last)*stride_row_x + kbx;
+                        tmp[j][i] += vec_dot_q_cuda(vx, &y[j][kby], off, kqs);
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_gate[j][i] += vec_dot_q_cuda(vgate, &y[j][kby], off, kqs);
+                            }
                         }
                     }
                 }
             }
         }
+    };
+
+    // Read all columns' activation blocks first, then do the codebook
+    // lookups, then advance the dot chains together. Keep each column's
+    // sum order so the result stays bit-identical. One column per expert
+    // keeps the simpler loop.
+    const auto loop_iq4_xs_shared = [&]() {
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (threadIdx.x % (qi/vdr));
+
+            int   q8[c_max_cols][8];
+            float d8[c_max_cols];
+#pragma unroll
+            for (int j = 0; j < c_max_cols; ++j) {
+                if (j < cnt) {
+                    const block_q8_1 & y8 = y[j][kby + kqs/4];
+#pragma unroll
+                    for (int i8 = 0; i8 < 8; ++i8) {
+                        q8[j][i8] = get_int_b4(y8.qs, i8);
+                    }
+                    d8[j] = __low2float(y8.ds);
+                }
+            }
+
+            // both rows' lookups first: each is a dependent permute chain, and the dots below need all of them
+            int2 v[c_rows_per_block][4];
+            int2 vg[c_rows_per_block][4] = {};
+            int   ls[c_rows_per_block]  = {};
+            int   lsg[c_rows_per_block] = {};
+            float dq[c_rows_per_block]  = {};
+            float dqg[c_rows_per_block] = {};
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                const int off = kbx_offset + (i < row_last ? i : row_last)*stride_row_x + kbx;
+                const block_iq4_xs * bq4 = (const block_iq4_xs *) vx + off;
+#pragma unroll
+                for (int j4 = 0; j4 < 4; ++j4) {
+                    v[i][j4] = get_int_from_table_16(get_int_b4(bq4->qs, kqs + j4), kvalues_iq4nl);
+                }
+                ls[i] = ((bq4->scales_l[kqs/8] >> (kqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (kqs/2)) & 0x03) << 4);
+                dq[i] = __half2float(bq4->d);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        const block_iq4_xs * bq4g = (const block_iq4_xs *) vgate + off;
+#pragma unroll
+                        for (int j4 = 0; j4 < 4; ++j4) {
+                            vg[i][j4] = get_int_from_table_16(get_int_b4(bq4g->qs, kqs + j4), kvalues_iq4nl);
+                        }
+                        lsg[i] = ((bq4g->scales_l[kqs/8] >> (kqs & 0x04)) & 0x0F) | (((bq4g->scales_h >> (kqs/2)) & 0x03) << 4);
+                        dqg[i] = __half2float(bq4g->d);
+                    }
+                }
+            }
+
+            // the dp4a chains of the rows x columns are independent; advancing them together hides each dot's latency.
+            // Per column the terms are added in the vec_dot's order (j4 ascending, x then y), so the sums are the same
+            int sumi[c_rows_per_block][c_max_cols] = {};
+            int sumg[c_rows_per_block][c_max_cols] = {};
+#pragma unroll
+            for (int j4 = 0; j4 < 4; ++j4) {
+#pragma unroll
+                for (int j = 0; j < c_max_cols; ++j) {
+                    if (j < cnt) {
+#pragma unroll
+                        for (int i = 0; i < c_rows_per_block; ++i) {
+                            sumi[i][j] = ggml_cuda_dp4a(v[i][j4].x, q8[j][j4 + 0], sumi[i][j]);
+                            sumi[i][j] = ggml_cuda_dp4a(v[i][j4].y, q8[j][j4 + 4], sumi[i][j]);
+                            if constexpr (has_fusion) {
+                                if (use_gate) {
+                                    sumg[i][j] = ggml_cuda_dp4a(vg[i][j4].x, q8[j][j4 + 0], sumg[i][j]);
+                                    sumg[i][j] = ggml_cuda_dp4a(vg[i][j4].y, q8[j][j4 + 4], sumg[i][j]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int j = 0; j < c_max_cols; ++j) {
+                if (j < cnt) {
+#pragma unroll
+                    for (int i = 0; i < c_rows_per_block; ++i) {
+                        const float d = dq[i] * d8[j];
+                        tmp[j][i]      += d * (sumi[i][j] * (ls[i] - 32));
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_gate[j][i] += (dqg[i] * d8[j]) * (sumg[i][j] * (lsg[i] - 32));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // q4_K / q5_K, an expert shared by several tokens: the same reorganization. The nibble unpacking and the scale/min
+    // extraction of a weight block do not depend on the column, and the activation sums of the min term
+    // (dot2 in vec_dot_q4_K_q8_1) depend on the column alone, so each is computed once. The dp4a results are
+    // integers and the float terms keep the vec_dot's order (i ascending, scale times dot, d8 times that, then
+    // dm.x * sum_d - dm.y * sum_m), so the sums are bit-identical.
+    const auto loop_kq_shared = [&]() {
+        constexpr bool is_q5 = type == GGML_TYPE_Q5_K;
+        constexpr int  qr    = is_q5 ? QR5_K : QR4_K;
+        using blk_kq_t = typename std::conditional<is_q5, block_q5_K, block_q4_K>::type;
+
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby        = kbx * (qk/QK8_1);
+            const int kqs        = vdr * (threadIdx.x % (qi/vdr));
+            const int bq8_offset = qr * ((kqs/2) / (QI8_1/2));
+            const int q8i        = (kqs/2) % 4;
+
+            int   u[c_max_cols][2*qr];
+            int   usum[c_max_cols][qr];
+            float d8[c_max_cols][qr];
+#pragma unroll
+            for (int j = 0; j < c_max_cols; ++j) {
+                if (j < cnt) {
+#pragma unroll
+                    for (int i = 0; i < qr; ++i) {
+                        const block_q8_1 & b8 = y[j][kby + bq8_offset + i];
+                        const int * q8 = (const int *) b8.qs + q8i;
+                        u[j][2*i + 0] = q8[0];
+                        u[j][2*i + 1] = q8[4];
+                        d8[j][i] = __low2float(b8.ds);
+                        usum[j][i] = ggml_cuda_dp4a(0x01010101, u[j][2*i + 1], ggml_cuda_dp4a(0x01010101, u[j][2*i + 0], 0));
+                    }
+                }
+            }
+
+            const auto matrix = [&](const void * wmx, const int i_row, const int off) {
+                const blk_kq_t * bq = (const blk_kq_t *) wmx + off;
+
+                const int * ql = (const int *) (bq->qs + 16 * bq8_offset + 4 * q8i);
+                int vl[2] = { ql[0], ql[4] };
+                int vh[2] = {};
+                if constexpr (is_q5) {
+                    const int * qh = (const int *) (bq->qh + 4 * q8i);
+                    vh[0] = qh[0] >> bq8_offset;
+                    vh[1] = qh[4] >> bq8_offset;
+                }
+
+                const uint16_t * scales = (const uint16_t *) bq->scales;
+                const int j  = bq8_offset/2;
+                const int jm = j & 1;
+                const uint32_t s0 = scales[jm + 0];
+                const uint32_t s2 = scales[jm + 2];
+                const uint32_t s4 = scales[jm + 4];
+                const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+                uint16_t aux[2];
+                aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+                aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+                const uint8_t * sc = (const uint8_t *) aux;
+                const uint8_t * m  = sc + 2;
+                const float2 dmf = __half22float2(bq->dm);
+
+#pragma unroll
+                for (int j2 = 0; j2 < c_max_cols; ++j2) {
+                    if (j2 < cnt) {
+                        float sumf_d = 0.0f;
+                        float sumf_m = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < qr; ++i) {
+                            const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
+                            const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
+                            int v0i = vl0i;
+                            int v1i = vl1i;
+                            if constexpr (is_q5) {
+                                v0i = vl0i | (((vh[0] >> i) << 4) & 0x10101010);
+                                v1i = vl1i | (((vh[1] >> i) << 4) & 0x10101010);
+                            }
+                            const int dot1 = ggml_cuda_dp4a(v0i, u[j2][2*i + 0], ggml_cuda_dp4a(v1i, u[j2][2*i + 1], 0));
+                            sumf_d += d8[j2][i] * ((float) sc[i] * (float) dot1);
+                            sumf_m += d8[j2][i] * ((float) m[i]  * (float) usum[j2][i]);
+                        }
+                        tmp[j2][i_row] += dmf.x * sumf_d - dmf.y * sumf_m;
+                    }
+                }
+            };
+
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                const int off = kbx_offset + (i < row_last ? i : row_last)*stride_row_x + kbx;
+                matrix(vx, i, off);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        float t[c_max_cols];
+#pragma unroll
+                        for (int j = 0; j < c_max_cols; ++j) { t[j] = tmp[j][i]; tmp[j][i] = tmp_gate[j][i]; tmp_gate[j][i] = t[j]; }
+                        matrix(vgate, i, off);
+#pragma unroll
+                        for (int j = 0; j < c_max_cols; ++j) { t[j] = tmp[j][i]; tmp[j][i] = tmp_gate[j][i]; tmp_gate[j][i] = t[j]; }
+                    }
+                }
+            }
+        }
+    };
+
+    if constexpr (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (cnt > 1) {
+            if constexpr (type == GGML_TYPE_IQ4_XS) {
+                loop_iq4_xs_shared();
+            } else {
+                loop_kq_shared();
+            }
+        } else {
+            loop_vec_dot(1);
+        }
+    } else {
+        loop_vec_dot(cnt);
     }
 
     ggml_cuda_pdl_lc();
@@ -1541,6 +1754,7 @@ bool ggml_cuda_mmvq_moe_grouped_enabled(ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
             return true;
         default:
             return false;
@@ -1604,6 +1818,7 @@ static void ggml_cuda_mul_mat_vec_q_moe_grouped(ggml_backend_cuda_context & ctx,
         MMVQ_GRP_CASE(GGML_TYPE_Q4_K)
         MMVQ_GRP_CASE(GGML_TYPE_Q5_K)
         MMVQ_GRP_CASE(GGML_TYPE_Q6_K)
+        MMVQ_GRP_CASE(GGML_TYPE_IQ4_XS)
         default:
             GGML_ABORT("grouped MoE GEMV: unsupported type %s", ggml_type_name(type));
     }
@@ -2233,6 +2448,10 @@ static void mul_mat_vec_q_group_ncols(const mmvq_group_args & a, const void * vy
         case 2: mul_mat_vec_q_group<type, 2><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
         case 3: mul_mat_vec_q_group<type, 3><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
         case 4: mul_mat_vec_q_group<type, 4><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 5: mul_mat_vec_q_group<type, 5><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 6: mul_mat_vec_q_group<type, 6><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 7: mul_mat_vec_q_group<type, 7><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 8: mul_mat_vec_q_group<type, 8><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
         default: GGML_ABORT("mul_mat_vec_q_group: ncols_dst %d", (int) ncols_dst);
     }
 }
@@ -2279,7 +2498,7 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
     const int64_t ne10 = src1->ne[0];
     const int64_t ne11 = src1->ne[1];
-    if (ne11 < 1 || ne11 > 4 || ne10 % ggml_blck_size(type) != 0) {
+    if (ne11 < 1 || ne11 > MMVQ_MAX_BATCH_SIZE || ne10 % ggml_blck_size(type) != 0) {
         return false;
     }
     mmvq_group_args a{};
@@ -2383,9 +2602,9 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc, dst->ne[1]));
-        // halo-hybrid: up to 4 columns (the kernel's epilogue is generic over ncols_dst; a fused ADD operand is
-        // either a [rows] bias or a [rows, n_tokens] tensor, see x_bias_stride_col)
-        GGML_ASSERT(  ids || dst->ne[1] <= 4);
+        // up to MMVQ_MAX_BATCH_SIZE (8) columns (the kernel's epilogue is generic over ncols_dst; a
+        // fused ADD operand is either a [rows] bias or a [rows, n_tokens] tensor, see x_bias_stride_col)
+        GGML_ASSERT(  ids || dst->ne[1] <= MMVQ_MAX_BATCH_SIZE);
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
@@ -2453,12 +2672,25 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
-    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    // Batched multi-head GEMVs (e.g. wk_b, ne10=192, ne12=64) do not read past ne10 and never use q8_side;
+    // skipping MATRIX_ROW_PADDING=512 avoids 2.67x wasted zero-padding work in quantize_q8_1.
+    const int64_t ne10_padded = (!src1_q8_1_pre && ne12 > 1 && ne10 % QK8_1 == 0) ? ne10 : GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     const char * src1_q8_1_d = src1_q8_1_pre;
     const bool side_ok = ne11 <= 8 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1);
     if (!src1_q8_1_d && side_ok) {
         src1_q8_1_d = ggml_cuda_q8_side_find(ctx, src1);   // a producer or an earlier GEMV already wrote the q8_1 copy
+    }
+    if (!src1_q8_1_d && !side_ok && ctx.mla_v_q8_src != nullptr &&
+            src1->type == GGML_TYPE_F32 && ne10 == 512 && ne10_padded == 512 &&
+            ne11 == ctx.mla_v_q8_ne1 && ne12 == ctx.mla_v_q8_ne2 && ne13 == 1 &&
+            src1->data == ctx.mla_v_q8_src->data &&
+            (src1->view_src == ctx.mla_v_q8_src || src1 == ctx.mla_v_q8_src) &&
+            src1->nb[0] == sizeof(float) &&
+            src1->nb[1] == (size_t) ne12 * 512 * sizeof(float) &&
+            src1->nb[2] == 512 * sizeof(float)) {
+        src1_q8_1_d = ctx.mla_v_q8_ptr;
+        ctx.mla_v_q8_src = nullptr;
     }
     if (!src1_q8_1_d) {
         // halo-hybrid: at decode and verify widths the same activation feeds several GEMVs (q/k/v/f/g/beta of a KDA

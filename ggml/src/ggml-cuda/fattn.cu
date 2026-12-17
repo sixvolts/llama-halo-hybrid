@@ -67,10 +67,9 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
         const half    * __restrict__ K_stream, const int32_t * __restrict__ lookup,
         const int32_t   n_first,             const half    * __restrict__ K_host,
         // the segment split: this block walks segment blockIdx.y of the list; n_seg > 1 writes, per query and
-        // segment, the heads' [acc(512), m, l] to partials instead of dst (the sink counts once, in segment 0)
-        const int n_seg, float * __restrict__ partials) {
+        // segment, acc(512) to partials (skipped when no tile was live) and [m, l, live, 0] to meta (the sink counts once, in segment 0)
+        const int n_seg, float * __restrict__ partials, float * __restrict__ meta) {
     constexpr int kThreads = HEADS*8;
-    constexpr int kPart    = kMlaDv + 2;
     const int     seg      = (int) blockIdx.y;
     __shared__ __align__(16) half kt[kMlaKeys*kMlaDk];
     __shared__ __align__(16) half probs[HEADS][kMlaProbPitch];
@@ -118,6 +117,7 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
     const int j_lo = std::min(seg*t_per_seg*kMlaKeys, count);
     const int j_hi = std::min((seg + 1)*t_per_seg*kMlaKeys, count);
 
+    bool any_live = false;
     for (int j0 = j_lo; j0 < j_hi; j0 += kMlaKeys) {
         if (tid < kMlaKeys) {
             int32_t k = -1;
@@ -156,6 +156,7 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
             __syncthreads();
             continue;
         }
+        any_live = true;
 
         // Stage 16 keys x 576 halves, one aligned 16-byte group per load.
         constexpr int kVecLoads = kMlaKeys * (kMlaDk/8);
@@ -252,59 +253,116 @@ static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
         __syncthreads();
     }
 
+    if (n_seg == 1 || any_live) {
 #pragma unroll
-    for (int c = 0; c < kMlaVSteps; ++c) {
+        for (int c = 0; c < kMlaVSteps; ++c) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int head = qg + i + 8*half_id;
-            const int d = sub*(kMlaDv/4) + c*16 + row;
-            if (n_seg == 1) {
-                const float inv = l_s[head] > 0.0f ? 1.0f/l_s[head] : 0.0f;
-                dst[int64_t(t)*nbd2 + int64_t(head)*nbd1 + d] = acc[c][i]*inv;
-            } else {
-                partials[((int64_t(t)*n_seg + seg)*HEADS + head)*kPart + d] = acc[c][i];
+            for (int i = 0; i < 8; ++i) {
+                const int head = qg + i + 8*half_id;
+                const int d = sub*(kMlaDv/4) + c*16 + row;
+                if (n_seg == 1) {
+                    const float inv = l_s[head] > 0.0f ? 1.0f/l_s[head] : 0.0f;
+                    dst[int64_t(t)*nbd2 + int64_t(head)*nbd1 + d] = acc[c][i]*inv;
+                } else {
+                    partials[((int64_t(t)*n_seg + seg)*HEADS + head)*kMlaDv + d] = acc[c][i];
+                }
             }
         }
     }
     if (n_seg > 1 && tid < HEADS) {
-        float * p = partials + ((int64_t(t)*n_seg + seg)*HEADS + tid)*kPart;
-        p[kMlaDv]     = m_s[tid];
-        p[kMlaDv + 1] = l_s[tid];
+        *(float4 *) (meta + ((int64_t(t)*HEADS + tid)*n_seg + seg)*4) =
+            make_float4(m_s[tid], l_s[tid], any_live ? 1.0f : 0.0f, 0.0f);
     }
 }
 
-// combines the n_seg partial softmaxes of one query (grid (n_q, heads*kMlaDv/256), block 256: one output element
-// per thread): m* = max_s m_s, l* = sum_s l_s exp(m_s - m*), out = sum_s acc_s exp(m_s - m*) / l*. A segment's
-// partial is [head][acc(kMlaDv), m, l]
+// combines the n_seg partial softmaxes of one query (grid (n_q, heads), block 128: one float4 per thread):
+// m* = max_s m_s, l* = sum_s l_s exp(m_s - m*), out = sum_{live s} acc_s exp(m_s - m*) / l*.
+// Metadata is contiguous per (t, head) across segments, and masked-out segments (v.z == 0) skip reading partials.
 template <int HEADS>
-static __global__ void __launch_bounds__(256, 1) mla_merge(
-        const float * __restrict__ partials, float * __restrict__ dst,
-        const int n_seg, const int64_t nbd1, const int64_t nbd2) {
-    constexpr int kPart = kMlaDv + 2;
+static __global__ void __launch_bounds__(128, 2) mla_merge(
+        const float * __restrict__ partials, const float * __restrict__ meta, float * __restrict__ dst,
+        block_q8_1  * __restrict__ v_q8,
+        const int n_q, const int n_seg, const int64_t nbd1, const int64_t nbd2) {
     const int t    = blockIdx.x;
-    const int head = blockIdx.y / (kMlaDv/256);
-    const int d    = (blockIdx.y % (kMlaDv/256))*256 + threadIdx.x;
+    const int head = blockIdx.y;
 
-    const float * base = partials + ((int64_t(t)*n_seg)*HEADS + head)*kPart;
-    const float * p    = base + d;          // acc_s[d]
-    const float * p_m  = base + kMlaDv;     // m_s, then l_s
-    float m = -FLT_MAX/2.0f, l = 0.0f;
-    for (int s = 0; s < n_seg; ++s) {
-        const float m_s = p_m[s*HEADS*kPart];
-        const float l_s = p_m[s*HEADS*kPart + 1];
-        if (m_s > m) {
-            l = l*mla_exp(m - m_s) + l_s;
-            m = m_s;
-        } else {
-            l += l_s*mla_exp(m_s - m);
+    __shared__ float s_w[64];
+    __shared__ int   s_idx[64];
+    __shared__ float s_inv;
+    __shared__ int   s_nact;
+
+    if (threadIdx.x == 0) {
+        const float4 * mrow = (const float4 *) meta + (int64_t(t)*HEADS + head)*n_seg;
+        float m = -FLT_MAX/2.0f, l = 0.0f;
+        for (int s = 0; s < n_seg; ++s) {
+            const float4 v = mrow[s];
+            const float m_s = v.x;
+            const float l_s = v.y;
+            if (m_s > m) {
+                l = l*mla_exp(m - m_s) + l_s;
+                m = m_s;
+            } else {
+                l += l_s*mla_exp(m_s - m);
+            }
+        }
+        int nact = 0;
+        for (int s = 0; s < n_seg; ++s) {
+            const float4 v = mrow[s];
+            if (v.z != 0.0f) {
+                s_idx[nact] = s;
+                s_w[nact]   = mla_exp(v.x - m);
+                ++nact;
+            }
+        }
+        s_nact = nact;
+        s_inv  = l > 0.0f ? 1.0f/l : 0.0f;
+    }
+    __syncthreads();
+
+    const int   nact = s_nact;
+    const float inv  = s_inv;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 * base = (const float4 *) (partials + (int64_t(t)*n_seg*HEADS + head)*kMlaDv) + threadIdx.x;
+    const int64_t seg_stride = (int64_t) HEADS * (kMlaDv / 4);
+    for (int k = 0; k < nact; ++k) {
+        const float  w = s_w[k];
+        const float4 p = base[s_idx[k]*seg_stride];
+        acc.x += p.x*w;
+        acc.y += p.y*w;
+        acc.z += p.z*w;
+        acc.w += p.w*w;
+    }
+    acc.x *= inv; acc.y *= inv; acc.z *= inv; acc.w *= inv;
+    float * out = dst + int64_t(t)*nbd2 + int64_t(head)*nbd1 + 4*threadIdx.x;
+    if (((uintptr_t) out & 15) == 0) {
+        *(float4 *) out = acc;
+    } else {
+        out[0] = acc.x; out[1] = acc.y; out[2] = acc.z; out[3] = acc.w;
+    }
+    if (v_q8) {
+        // 8 consecutive threads own 32 consecutive elements = 1 block_q8_1; written in wv_b's [head, token, 512] layout
+        const int lane8 = threadIdx.x & 7;
+        const int blk   = threadIdx.x >> 3;
+        float amax = fmaxf(fmaxf(fabsf(acc.x), fabsf(acc.y)), fmaxf(fabsf(acc.z), fabsf(acc.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 1, 32));
+        const float d = amax / 127.0f;
+        int8_t qs[4];
+        qs[0] = amax == 0.0f ? 0 : (int8_t) roundf(acc.x / d);
+        qs[1] = amax == 0.0f ? 0 : (int8_t) roundf(acc.y / d);
+        qs[2] = amax == 0.0f ? 0 : (int8_t) roundf(acc.z / d);
+        qs[3] = amax == 0.0f ? 0 : (int8_t) roundf(acc.w / d);
+        int sumq = (int) qs[0] + (int) qs[1] + (int) qs[2] + (int) qs[3];
+        sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, 4, 32);
+        sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, 2, 32);
+        sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, 1, 32);
+        block_q8_1 * b = v_q8 + ((int64_t) head * n_q + t) * (kMlaDv / QK8_1) + blk;
+        *(int32_t *) (b->qs + 4 * lane8) = *(const int32_t *) qs;
+        if (lane8 == 0) {
+            b->ds = make_half2(d, d * sumq);
         }
     }
-    float acc = 0.0f;
-    for (int s = 0; s < n_seg; ++s) {
-        acc += p[s*HEADS*kPart]*mla_exp(p_m[s*HEADS*kPart] - m);
-    }
-    const float inv = l > 0.0f ? 1.0f/l : 0.0f;
-    dst[int64_t(t)*nbd2 + int64_t(head)*nbd1 + d] = acc*inv;
 }
 
 } // namespace
@@ -334,12 +392,9 @@ static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
     // (including the 1-token MTP draft steps).
     int sparse_min_q = ggml_get_op_params_i32(dst, 10);
     if (sparse_min_q <= 0) {
-        sparse_min_q = 2;
+        sparse_min_q = 1;
     }
-    int sparse_ratio = ggml_get_op_params_i32(dst, 11);
-    if (sparse_ratio <= 0) {
-        sparse_ratio = 4;
-    }
+    const int sparse_ratio = ggml_get_op_params_i32(dst, 11);
     // KV streaming: the cache's rows past the card-resident prefix live in host memory, so there is no dense
     // fallback (it would copy the whole view) and the list walk is the only path, at any row count
     const ggml_tensor * stream = dst->src[6];
@@ -445,11 +500,21 @@ static bool ggml_cuda_flash_attn_ext_mla64(ggml_backend_cuda_context & ctx, ggml
     const int n_q = (int) Q->ne[1];
     const int heads = (int) Q->ne[2];
 
-    ggml_cuda_pool_alloc<half> q16(ctx.pool(), size_t(n_q)*heads*kMlaDk);
-    const dim3 q_blocks(n_q*heads, 1, 1);
-    const auto q_launch = ggml_cuda_kernel_launch_params(q_blocks, dim3(128, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(mla_q_to_f16, q_launch, (const float *) Q->data, q16.ptr, scale, heads,
-        Q->nb[1], Q->nb[2], (int64_t) heads*kMlaDk, (int64_t) kMlaDk);
+    const int64_t q_nelem = (int64_t) n_q * heads * kMlaDk;
+    ggml_cuda_pool_alloc<half> q16_pool(ctx.pool());
+    const half * q16_ptr = nullptr;
+    if (ctx.mla_q16_buf != nullptr && ctx.mla_q16_src == Q->data && ctx.mla_q16_nelem == q_nelem &&
+            Q->nb[2] == kMlaDk*sizeof(float) && Q->nb[1] == (size_t) heads*kMlaDk*sizeof(float)) {
+        q16_ptr = ctx.mla_q16_buf;
+        ctx.mla_q16_src = nullptr;
+    } else {
+        q16_pool.alloc((size_t) q_nelem);
+        const dim3 q_blocks(n_q*heads, 1, 1);
+        const auto q_launch = ggml_cuda_kernel_launch_params(q_blocks, dim3(128, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(mla_q_to_f16, q_launch, (const float *) Q->data, q16_pool.ptr, scale, heads,
+            Q->nb[1], Q->nb[2], (int64_t) heads*kMlaDk, (int64_t) kMlaDk);
+        q16_ptr = q16_pool.ptr;
+    }
 
     // the graph's list is already compact; otherwise the sparse mask is compacted per call
     const int list_cap = list ? (int) list->ne[0] - 1 : (int) std::min<int64_t>(n_kv_max, K->ne[1]);
@@ -478,33 +543,59 @@ static bool ggml_cuda_flash_attn_ext_mla64(ggml_backend_cuda_context & ctx, ggml
     if (split_max > 0 && n_q <= 16) {
         n_seg = std::max(1, std::min({ split_max, std::min(32, split_max/n_q), (n_tiles_max + 1)/2 }));
     }
-    ggml_cuda_pool_alloc<float> part(ctx.pool(), n_seg > 1 ? size_t(n_q)*n_seg*heads*(kMlaDv + 2) : 0);
+    const size_t n_acc  = size_t(n_q)*n_seg*heads*kMlaDv;
+    const size_t n_meta = size_t(n_q)*heads*n_seg*4;
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), n_seg > 1 ? n_acc + n_meta : 0);
+    float * meta_ptr = n_seg > 1 ? part.ptr + n_acc : nullptr;
     const auto launch = ggml_cuda_kernel_launch_params(dim3(n_q, n_seg, 1), dim3(heads*8, 1, 1), 0, ctx.stream());
     if (heads == 64) {
-        ggml_cuda_kernel_launch(flash_attn_mla64<64>, launch, q16.ptr, (const half *) K->data,
+        ggml_cuda_kernel_launch(flash_attn_mla64<64>, launch, q16_ptr, (const half *) K->data,
             mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
             (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
             K->nb[1]/sizeof(half), nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
-            k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr);
+            k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
     } else {
-        ggml_cuda_kernel_launch(flash_attn_mla64<32>, launch, q16.ptr, (const half *) K->data,
+        ggml_cuda_kernel_launch(flash_attn_mla64<32>, launch, q16_ptr, (const half *) K->data,
             mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
             (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
             K->nb[1]/sizeof(half), nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
-            k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr);
+            k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
     }
     if (n_seg > 1) {
-        const auto merge = ggml_cuda_kernel_launch_params(dim3(n_q, heads*(kMlaDv/256), 1), dim3(256, 1, 1), 0, ctx.stream());
+        block_q8_1 * v_q8 = nullptr;
+        if (n_q <= 8 && ctx.q8_arena != nullptr &&
+                dst->nb[1] == kMlaDv * sizeof(float) && dst->nb[2] == (size_t) heads * kMlaDv * sizeof(float)) {
+            const size_t bytes = (size_t) (kMlaDv / QK8_1) * n_q * heads * sizeof(block_q8_1);
+            const size_t off   = (ctx.q8_arena_used + 255) & ~(size_t) 255;
+            if (off + bytes <= ctx.q8_arena_size) {
+                ctx.q8_arena_used = off + bytes;
+                v_q8 = (block_q8_1 *) (ctx.q8_arena + off);
+                ctx.mla_v_q8_ptr = (const char *) v_q8;
+                ctx.mla_v_q8_src = dst;
+                ctx.mla_v_q8_ne1 = n_q;
+                ctx.mla_v_q8_ne2 = heads;
+            }
+        }
+        const auto merge = ggml_cuda_kernel_launch_params(dim3(n_q, heads, 1), dim3(128, 1, 1), 0, ctx.stream());
         if (heads == 64) {
-            ggml_cuda_kernel_launch(mla_merge<64>, merge, part.ptr, (float *) dst->data, n_seg,
+            ggml_cuda_kernel_launch(mla_merge<64>, merge, part.ptr, meta_ptr, (float *) dst->data, v_q8, n_q, n_seg,
                 dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
         } else {
-            ggml_cuda_kernel_launch(mla_merge<32>, merge, part.ptr, (float *) dst->data, n_seg,
+            ggml_cuda_kernel_launch(mla_merge<32>, merge, part.ptr, meta_ptr, (float *) dst->data, v_q8, n_q, n_seg,
                 dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
         }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool ggml_cuda_flash_attn_ext_mla64_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    return fa_mla64_fits(ctx, dst);
+}
+#else
+bool ggml_cuda_flash_attn_ext_mla64_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, dst);
+    return false;
 }
 #endif // defined(GGML_USE_HIP)
 

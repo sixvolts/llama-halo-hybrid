@@ -1560,6 +1560,20 @@ struct ggml_backend_cuda_context {
     size_t              f16_side_cap  = 0;          // elements
     const ggml_tensor * f16_side_prod = nullptr;
 
+    // F16 query side copy written directly by hy4_mla_q_prep and consumed by flash_attn_mla64
+    // (skipping mla_q_to_f16). Allocated once before capture (ggml_cuda_mla_q16_init); reset per graph.
+    half *              mla_q16_buf   = nullptr;
+    size_t              mla_q16_cap   = 0;          // half elements
+    const void *        mla_q16_src   = nullptr;
+    int64_t             mla_q16_nelem = 0;
+
+    // q8_1 copy of MLA attention output in [head, token, 512] layout written by mla_merge into
+    // q8_arena and consumed directly by wv_b (skipping quantize_q8_1). One slot, reset per graph.
+    const char *        mla_v_q8_ptr  = nullptr;
+    const ggml_tensor * mla_v_q8_src  = nullptr;
+    int64_t             mla_v_q8_ne1  = 0;          // n_tokens
+    int64_t             mla_v_q8_ne2  = 0;          // n_heads
+
     // halo-hybrid: the bf16 copy of an f32 input that several bf16 cuBLAS GEMMs read (qwen4exp's indexer q and k
     // projections of one input): converted by the first, reused by the next while no node in between wrote over its
     // source (ggml-cuda.cu, ggml_cuda_bf16_side). One slot, reset per graph. eval_graph / eval_node: the evaluator's

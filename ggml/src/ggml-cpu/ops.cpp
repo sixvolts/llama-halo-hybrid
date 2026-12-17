@@ -11672,14 +11672,18 @@ void ggml_compute_forward_dsv4_hc_mix(
     const int64_t n_embd      = x->ne[0];
     const int64_t n_tokens    = x->ne[2];
     const int64_t hc_dim      = hc*n_embd;
+    const int64_t mix_dim     = hc_fn->ne[1];
+    const int32_t comb        = ggml_get_op_params_i32(dst, 5);
 
     GGML_ASSERT(x->ne[1] == hc);
-    GGML_ASSERT(hc_fn->ne[0] == hc_dim && hc_fn->ne[1] == hc_mix_dim);
-    GGML_ASSERT(dst->ne[0] == n_embd + hc + hc*hc && dst->ne[1] == n_tokens);
+    GGML_ASSERT(hc_fn->ne[0] == hc_dim && (mix_dim == 2*hc || mix_dim == hc_mix_dim));
+    GGML_ASSERT(dst->ne[0] == n_embd + hc + (comb ? hc*hc : 0) && dst->ne[1] == n_tokens);
 
     const float   eps_norm = ggml_get_op_params_f32(dst, 0);
     const float   eps_hc   = ggml_get_op_params_f32(dst, 1);
     const int32_t n_iter   = ggml_get_op_params_i32(dst, 2);
+    const float   magnitude = ggml_get_op_params_f32(dst, 3);
+    const float   post_eps  = ggml_get_op_params_f32(dst, 4);
 
     const size_t nbx1 = x->nb[1], nbx2 = x->nb[2];
     const size_t nbs0 = scale->nb[0], nbb0 = base->nb[0];
@@ -11713,7 +11717,7 @@ void ggml_compute_forward_dsv4_hc_mix(
 
         // mixes = hc_fn . xn
         float mixes[hc_mix_dim];
-        for (int64_t r = 0; r < hc_mix_dim; ++r) {
+        for (int64_t r = 0; r < mix_dim; ++r) {
             const float * w;
             if (to_float) {
                 to_float((const char *) hc_fn->data + r*hc_fn->nb[1], wrow.data(), hc_dim);
@@ -11730,7 +11734,7 @@ void ggml_compute_forward_dsv4_hc_mix(
 
         const float scale_pre  = *(const float *) ((const char *) scale->data + 0*nbs0);
         const float scale_post = *(const float *) ((const char *) scale->data + 1*nbs0);
-        const float scale_comb = *(const float *) ((const char *) scale->data + 2*nbs0);
+        const float scale_comb = comb ? *(const float *) ((const char *) scale->data + 2*nbs0) : 0.0f;
         auto basev = [&](int64_t i) { return *(const float *) ((const char *) base->data + i*nbb0); };
         auto sigmoid = [](float v) { return 1.0f / (1.0f + expf(-v)); };
 
@@ -11739,38 +11743,49 @@ void ggml_compute_forward_dsv4_hc_mix(
         float pre[hc];
         for (int64_t h = 0; h < hc; ++h) {
             pre[h] = sigmoid(mixes[h]*scale_pre + basev(h)) + eps_hc;
-            drow[n_embd + h] = 2.0f*sigmoid(mixes[hc + h]*scale_post + basev(hc + h));
+            drow[n_embd + h] = magnitude*sigmoid(mixes[hc + h]*scale_post + basev(hc + h)) + post_eps;
         }
 
-        float comb[hc*hc];
+        if (!comb) {
+            for (int64_t i = 0; i < n_embd; ++i) {
+                float sum = 0.0f;
+                for (int64_t h = 0; h < hc; ++h) {
+                    sum += pre[h] * *(const float *) ((const char *) x->data + i*sizeof(float) + h*nbx1 + it*nbx2);
+                }
+                drow[i] = sum;
+            }
+            continue;
+        }
+
+        float combv[hc*hc];
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
             float max = -INFINITY;
             for (int64_t idst = 0; idst < hc; ++idst) {
                 const int64_t idx = idst + hc*isrc;
                 const float v = mixes[2*hc + idx]*scale_comb + basev(2*hc + idx);
-                comb[idx] = v;
+                combv[idx] = v;
                 max = MAX(max, v);
             }
             float sum = 0.0f;
             for (int64_t idst = 0; idst < hc; ++idst) {
                 const int64_t idx = idst + hc*isrc;
-                const float v = expf(comb[idx] - max);
-                comb[idx] = v;
+                const float v = expf(combv[idx] - max);
+                combv[idx] = v;
                 sum += v;
             }
             const float inv_sum = 1.0f / sum;
             for (int64_t idst = 0; idst < hc; ++idst) {
                 const int64_t idx = idst + hc*isrc;
-                comb[idx] = comb[idx] * inv_sum + eps_hc;
+                combv[idx] = combv[idx] * inv_sum + eps_hc;
             }
         }
-        ggml_dsv4_hc_comb_norm_cols(comb, eps_hc);
+        ggml_dsv4_hc_comb_norm_cols(combv, eps_hc);
         for (int32_t i = 1; i < n_iter; ++i) {
-            ggml_dsv4_hc_comb_norm_rows(comb, eps_hc);
-            ggml_dsv4_hc_comb_norm_cols(comb, eps_hc);
+            ggml_dsv4_hc_comb_norm_rows(combv, eps_hc);
+            ggml_dsv4_hc_comb_norm_cols(combv, eps_hc);
         }
         for (int64_t idx = 0; idx < hc*hc; ++idx) {
-            drow[n_embd + hc + idx] = comb[idx];
+            drow[n_embd + hc + idx] = combv[idx];
         }
 
         // out = sum_h pre[h] * x[:, h, t]  (raw x)

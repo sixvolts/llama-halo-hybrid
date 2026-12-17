@@ -54,6 +54,7 @@ struct llama_cparams {
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool fused_dsv4_hc_mix;    // halo-hybrid: whole prologue (norm + hc_fn + gates + comb + pre) as one op at decode
+    bool fused_hy4_hc;         // use that op for Hy4's no-comb prologue (default on; reorders the mix sums)
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask (halo-hybrid opt-in)
     bool auto_ftkm;

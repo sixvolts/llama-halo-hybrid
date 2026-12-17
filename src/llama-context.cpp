@@ -275,6 +275,7 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.fused_dsv4_hc_mix  = !ggml_env_flag("LLAMA_NO_HC_MIX", false);
+    cparams.fused_hy4_hc       = !ggml_env_flag("LLAMA_NO_HC_MIX", false);
     cparams.auto_fhc           = true;
 
     // opt-in: the expanded-cells path stays the default until the fused mask is verified on every backend
@@ -1072,9 +1073,11 @@ void llama_context::sched_reserve() {
 
     // halo-hybrid: stream-ordered host input copies without the second lane (LLAMA_ASYNC_INPUTS=1). Every split
     // that reads a host-resident input otherwise pays a host wait for that device plus a synchronous copy;
-    // GLM-5.3-Flash's sparse-attention pool inputs are read by dozens of splits per token.
+    // GLM-5.3-Flash's sparse-attention pool inputs and Hy4's MTP draft inputs otherwise pay ~10 syncs per step.
+    // Enabled by default for local GPU contexts (backends.size() > 1, no remote); LLAMA_ASYNC_INPUTS=0 disables.
     {
-        if (ggml_env_flag("LLAMA_ASYNC_INPUTS", false) && !model.hparams.no_alloc) {
+        const bool default_async = !has_remote_backend && backends.size() > 1;
+        if (ggml_env_flag("LLAMA_ASYNC_INPUTS", default_async) && !model.hparams.no_alloc) {
             async_inputs = true;
             ggml_backend_sched_set_async_inputs(sched.get(), true);
             LLAMA_LOG_INFO("%s: stream-ordered graph input copies enabled (LLAMA_ASYNC_INPUTS)\n", __func__);

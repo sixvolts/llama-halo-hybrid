@@ -215,7 +215,13 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
-                selection_wt[max_expert / WARP_SIZE] = -INFINITY;
+                const int slot = max_expert / WARP_SIZE;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        selection_wt[i] = -INFINITY;
+                    }
+                }
             }
         } else {
 #pragma unroll
@@ -238,12 +244,24 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
-                wt[max_expert / WARP_SIZE] = -INFINITY;
+                const int slot = max_expert / WARP_SIZE;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        wt[i] = -INFINITY;
+                    }
+                }
             }
         }
 
         if ((k & (WARP_SIZE - 1)) == threadIdx.x) {
-            output_weights[k / WARP_SIZE] = max_val;
+            const int slot = k / WARP_SIZE;
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                if (i == slot) {
+                    output_weights[i] = max_val;
+                }
+            }
         }
 
         if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
@@ -259,6 +277,7 @@ __global__ void topk_moe_cuda(const float *         logits,
         wt_sum              = max(wt_sum, clamp_val);
         const float inv_sum = 1.0f / wt_sum;
 
+#pragma unroll
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] *= inv_sum;
         }
@@ -273,6 +292,126 @@ __global__ void topk_moe_cuda(const float *         logits,
         const int idx = i * WARP_SIZE + threadIdx.x;
         if (idx < n_expert_used) {
             weights[idx] = output_weights[i] * scale_val;
+        }
+    }
+}
+
+// 16-warp (512-thread, 1 expert/thread) 4-barrier warp-bitonic top-16 merge for 512-expert sigmoid
+// routing at decode widths (n_rows <= 16, n_expert_used <= 16). Each warp bitonic-sorts its 32 experts in registers
+// (0 barriers) to keep its top-16, then 4 tree-merge levels (each 1 warp doing 5 shuffles) produce the exact global
+// top-16 with identical tie-breaking (smaller id wins) and lane-bucketed wt_sum reduction (0 ulp vs topk_moe_cuda).
+static __device__ __forceinline__ void topk512_cmp_swap(float & s, int & id, const int lane, const int mask, const bool dir_desc) {
+    const float os  = __shfl_xor_sync(0xFFFFFFFF, s,  mask, 32);
+    const int   oid = __shfl_xor_sync(0xFFFFFFFF, id, mask, 32);
+    const bool partner_better = (os > s) || (os == s && oid < id);
+    const bool is_hi = (lane & mask) != 0;
+    const bool swap  = dir_desc ? (is_hi ? !partner_better : partner_better)
+                                : (is_hi ? partner_better : !partner_better);
+    if (swap) {
+        s  = os;
+        id = oid;
+    }
+}
+
+template <bool has_bias>
+__launch_bounds__(512, 1)
+static __global__ void topk_moe_cuda_512_fast(
+        const float * __restrict__ logits,
+        float       * __restrict__ weights,
+        int32_t     * __restrict__ ids,
+        const float * __restrict__ bias,
+        const int                  n_expert_used,
+        const float                clamp_val,
+        const float                scale_val,
+        const bool                 with_norm) {
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int wv   = threadIdx.y;
+    const int tid  = wv * 32 + lane;
+
+    logits  += 512 * row;
+    weights += n_expert_used * row;
+    ids     += 512 * row;
+
+    float wt = 1.0f / (1.0f + expf(-logits[tid]));
+    if (__isnanf(wt)) { wt = -FLT_MAX; }
+    float sel = has_bias ? (wt + bias[tid]) : wt;
+    int   idx = tid;
+
+    __shared__ float s_wt[512];
+    __shared__ float s_sel[256];
+    __shared__ int   s_idx[256];
+
+    s_wt[tid] = wt;
+
+    // 1. Intra-warp bitonic sort of 32 elements -> descending order (0 barriers)
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool dir_desc = (lane & k) == 0;
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            topk512_cmp_swap(sel, idx, lane, j, dir_desc);
+        }
+    }
+
+    // Store each warp's top-16 into shared memory; barrier 1 also ensures all 512 logits are read before outputs write
+    if (lane < 16) {
+        s_sel[wv * 16 + lane] = sel;
+        s_idx[wv * 16 + lane] = idx;
+    }
+    __syncthreads();
+
+    // 2. Tree-merge 16 sorted runs of 16 -> 8 -> 4 -> 2 -> 1 (only 3 more barriers!)
+    auto merge_runs = [&](const int n_out_warps) {
+        if (wv < n_out_warps) {
+            const int src_run = (lane < 16) ? (2 * wv) : (2 * wv + 1);
+            const int src_off = (lane < 16) ? lane : (31 - lane);   // A desc in [0..15], B asc in [16..31] -> bitonic!
+            float ms = s_sel[src_run * 16 + src_off];
+            int   mi = s_idx[src_run * 16 + src_off];
+#pragma unroll
+            for (int j = 16; j > 0; j >>= 1) {
+                topk512_cmp_swap(ms, mi, lane, j, true);
+            }
+            if (lane < 16) {
+                s_sel[wv * 16 + lane] = ms;
+                s_idx[wv * 16 + lane] = mi;
+            }
+        }
+    };
+
+    merge_runs(8); __syncthreads();
+    merge_runs(4); __syncthreads();
+    merge_runs(2); __syncthreads();
+
+    if (wv == 0) {
+        const int src_run = (lane < 16) ? 0 : 1;
+        const int src_off = (lane < 16) ? lane : (31 - lane);
+        float ms = s_sel[src_run * 16 + src_off];
+        int   mi = s_idx[src_run * 16 + src_off];
+#pragma unroll
+        for (int j = 16; j > 0; j >>= 1) {
+            topk512_cmp_swap(ms, mi, lane, j, true);
+        }
+
+        const float my_w = (lane < n_expert_used) ? s_wt[mi] : 0.0f;
+        if (lane < n_expert_used) {
+            ids[lane] = mi;
+        }
+        // Match topk_moe_cuda's exact lane-bucketed wt_sum reduction (0 ulp)
+        float inv_sum = 1.0f;
+        if (with_norm) {
+            float lane_sum = 0.0f;
+            for (int k = 0; k < n_expert_used; ++k) {
+                const int   ek = __shfl_sync(0xFFFFFFFF, mi,   k, 32);
+                const float wk = __shfl_sync(0xFFFFFFFF, my_w, k, 32);
+                if ((ek & 31) == lane) {
+                    lane_sum += wk;
+                }
+            }
+            float wt_sum = warp_reduce_sum(lane_sum);
+            wt_sum  = max(wt_sum, clamp_val);
+            inv_sum = 1.0f / wt_sum;
+        }
+        if (lane < n_expert_used) {
+            weights[lane] = (my_w * inv_sum) * scale_val;
         }
     }
 }
@@ -339,8 +478,14 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 512:
-            ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
-                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+            if (WARP_SIZE == 32 && n_rows <= 16 && config.use_sigmoid && !config.delayed_softmax && n_expert_used <= 16) {
+                const auto fast_lp = ggml_cuda_kernel_launch_params(dim3(n_rows, 1, 1), dim3(32, 16, 1), 0, stream);
+                ggml_cuda_kernel_launch(topk_moe_cuda_512_fast<has_bias>, fast_lp,
+                    logits, weights, ids, bias, n_expert_used, clamp_val, scale_val, config.with_norm);
+            } else {
+                ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
+                    logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+            }
             break;
         case 576:
             ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,

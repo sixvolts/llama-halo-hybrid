@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
 #include "hc.cuh"
+#include "mmq.cuh"
 #include "norm.cuh"
 
 
@@ -332,7 +333,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 //     NORM: the following RMS_NORM + MUL(w) runs on the finished pre-mix row in LDS in rms_norm_f32's order and
 //           also writes the q8_1 copy of the result for the GEMVs that consume it
 struct dsv4_hc_mix_ext {
-    const float * px;   int64_t spx1;                   // hc_post x [n_embd, nt]
+    const float * px;   int64_t spx1;                   // hc_post x (or raw pre-norm x when pnw != null) [n_embd, nt]
+    const float * pnw;  float peps_rms;                 // optional post_norm weight [n_embd] + eps before hc_post
     const float * pres; int64_t spr1, spr2;             // hc_post residual [n_embd, hc, nt]
     const float * ppost; int64_t spp0, spp1;            // hc_post post [hc, nt]
     const float * pcomb; int64_t spc0, spc1, spc2;      // hc_post comb [hc, hc, nt]
@@ -340,6 +342,8 @@ struct dsv4_hc_mix_ext {
     const float * nw;                                   // norm weight [n_embd]
     float * ndst; int64_t snd1;                         // MUL dst [n_embd, nt]
     block_q8_1 * q8;                                    // q8_1 copy of ndst, [nt][n_embd/32] blocks; may be null
+    block_q8_1_mmq * mmq;                               // MMQ q8_1<D4> copy of ndst for n=5..8 on RDNA4; may be null
+    int nt;
     float eps_rms;
     int write_out;                                      // also write the un-normed pre-mix row into dst
 };
@@ -349,10 +353,10 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
         const float * __restrict__ x, const void * __restrict__ w, const float * __restrict__ scale, const float * __restrict__ base,
         float * __restrict__ dst,
         const int n_embd, const int64_t sx1, const int64_t sx2, const int64_t ss0, const int64_t sb0, const int64_t sd1,
-        const float eps_norm, const float eps_hc, const int n_iter, const dsv4_hc_mix_ext ext) {
-    constexpr int hc      = DSV4_HC;
-    constexpr int mix_dim = (2 + hc)*hc;
-    constexpr int NL      = DSV4_HC_MIX_PER_THREAD;
+        const float eps_norm, const float eps_hc, const int n_iter, const int mix_dim, const int comb,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext ext) {
+    constexpr int hc = DSV4_HC;
+    constexpr int NL = DSV4_HC_MIX_PER_THREAD;
     const int hc_dim = hc*n_embd;
     const int tid    = threadIdx.x;
     const int lane   = tid % 32;
@@ -366,49 +370,95 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
     float * pre     = mixes + mix_dim;             // [hc]
     float * redss   = pre + hc;                    // [32]
 
-    // this thread's 16 consecutive elements: flat index i0 = 16*tid, all in stream h (n_embd % 16 == 0)
+    // this thread's 16 consecutive elements: flat index i0 = 16*tid. A narrower row leaves the tail threads idle.
     const int i0 = NL*tid;
-    const int h  = i0 / n_embd;
+    const bool on = i0 < hc_dim;
+    const int h  = on ? i0 / n_embd : 0;
     const int j0 = i0 - h*n_embd;
     // 1. load (4 x float4, consecutive threads read consecutive 64-byte runs)
     float xv[NL];
     float ss = 0.0f;
     if constexpr (POST) {
-        // new_residual[h][j] = x[j]*post[h] + sum_src res[src][j]*comb[h][src], as dsv4_hc_post_f32 does it
-        const float ph = ext.ppost[h*ext.spp0 + it*ext.spp1];
-        float ch[hc];
-#pragma unroll
-        for (int isrc = 0; isrc < hc; ++isrc) { ch[isrc] = ext.pcomb[h*ext.spc0 + isrc*ext.spc1 + it*ext.spc2]; }
-        const float4 * pxt = (const float4 *) (ext.px + it*ext.spx1 + j0);
-#pragma unroll
-        for (int q = 0; q < NL/4; ++q) {
-            const float4 v = pxt[q];
-            xv[4*q + 0] = __fmul_rn(v.x, ph); xv[4*q + 1] = __fmul_rn(v.y, ph);
-            xv[4*q + 2] = __fmul_rn(v.z, ph); xv[4*q + 3] = __fmul_rn(v.w, ph);
+        float post_scl = 1.0f;
+        if (ext.pnw) {
+            float pss = 0.0f;
+            const float * raw = ext.px + it*ext.spx1;
+            for (int c = 4*tid; c < n_embd; c += 4*DSV4_HC_MIX_THREADS) {
+                const float4 q = *(const float4 *) (raw + c);
+                pss += q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+            }
+            pss = block_reduce<block_reduce_method::SUM, DSV4_HC_MIX_THREADS>(pss, redss);
+            __syncthreads();
+            post_scl = rsqrtf(pss / (float) n_embd + ext.peps_rms);
         }
+        // new_residual[h][j] = x[j]*post[h] + sum_src res[src][j]*comb[h][src], as dsv4_hc_post_f32 does it
+        if (on) {
+            const float ph = ext.ppost[h*ext.spp0 + it*ext.spp1];
+            const float4 * pxt = (const float4 *) (ext.px + it*ext.spx1 + j0);
+            if (ext.pnw) {
+                const float4 * pwt = (const float4 *) (ext.pnw + j0);
 #pragma unroll
-        for (int isrc = 0; isrc < hc; ++isrc) {
-            const float4 * rt = (const float4 *) (ext.pres + it*ext.spr2 + isrc*ext.spr1 + j0);
+                for (int q = 0; q < NL/4; ++q) {
+                    const float4 v  = pxt[q];
+                    const float4 pw = pwt[q];
+                    xv[4*q + 0] = __fmul_rn((post_scl * v.x) * pw.x, ph);
+                    xv[4*q + 1] = __fmul_rn((post_scl * v.y) * pw.y, ph);
+                    xv[4*q + 2] = __fmul_rn((post_scl * v.z) * pw.z, ph);
+                    xv[4*q + 3] = __fmul_rn((post_scl * v.w) * pw.w, ph);
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < NL/4; ++q) {
+                    const float4 v = pxt[q];
+                    xv[4*q + 0] = __fmul_rn(v.x, ph); xv[4*q + 1] = __fmul_rn(v.y, ph);
+                    xv[4*q + 2] = __fmul_rn(v.z, ph); xv[4*q + 3] = __fmul_rn(v.w, ph);
+                }
+            }
+            if (ext.pcomb) {
+                float ch[hc];
+#pragma unroll
+                for (int isrc = 0; isrc < hc; ++isrc) { ch[isrc] = ext.pcomb[h*ext.spc0 + isrc*ext.spc1 + it*ext.spc2]; }
+#pragma unroll
+                for (int isrc = 0; isrc < hc; ++isrc) {
+                    const float4 * rt = (const float4 *) (ext.pres + it*ext.spr2 + isrc*ext.spr1 + j0);
+#pragma unroll
+                    for (int q = 0; q < NL/4; ++q) {
+                        const float4 r = rt[q];
+                        xv[4*q + 0] = __fmaf_rn(r.x, ch[isrc], xv[4*q + 0]); xv[4*q + 1] = __fmaf_rn(r.y, ch[isrc], xv[4*q + 1]);
+                        xv[4*q + 2] = __fmaf_rn(r.z, ch[isrc], xv[4*q + 2]); xv[4*q + 3] = __fmaf_rn(r.w, ch[isrc], xv[4*q + 3]);
+                    }
+                }
+            } else {
+                const float4 * rt = (const float4 *) (ext.pres + it*ext.spr2 + h*ext.spr1 + j0);
+#pragma unroll
+                for (int q = 0; q < NL/4; ++q) {
+                    const float4 r = rt[q];
+                    xv[4*q + 0] = __fadd_rn(xv[4*q + 0], r.x); xv[4*q + 1] = __fadd_rn(xv[4*q + 1], r.y);
+                    xv[4*q + 2] = __fadd_rn(xv[4*q + 2], r.z); xv[4*q + 3] = __fadd_rn(xv[4*q + 3], r.w);
+                }
+            }
+            float4 * ot = (float4 *) (ext.pdst + it*sx2 + h*sx1 + j0);
 #pragma unroll
             for (int q = 0; q < NL/4; ++q) {
-                const float4 r = rt[q];
-                xv[4*q + 0] = __fmaf_rn(r.x, ch[isrc], xv[4*q + 0]); xv[4*q + 1] = __fmaf_rn(r.y, ch[isrc], xv[4*q + 1]);
-                xv[4*q + 2] = __fmaf_rn(r.z, ch[isrc], xv[4*q + 2]); xv[4*q + 3] = __fmaf_rn(r.w, ch[isrc], xv[4*q + 3]);
+                ot[q] = make_float4(xv[4*q + 0], xv[4*q + 1], xv[4*q + 2], xv[4*q + 3]);
+                ss += xv[4*q + 0]*xv[4*q + 0] + xv[4*q + 1]*xv[4*q + 1] + xv[4*q + 2]*xv[4*q + 2] + xv[4*q + 3]*xv[4*q + 3];
             }
-        }
-        float4 * ot = (float4 *) (ext.pdst + it*sx2 + h*sx1 + j0);
+        } else {
 #pragma unroll
-        for (int q = 0; q < NL/4; ++q) {
-            ot[q] = make_float4(xv[4*q + 0], xv[4*q + 1], xv[4*q + 2], xv[4*q + 3]);
-            ss += xv[4*q + 0]*xv[4*q + 0] + xv[4*q + 1]*xv[4*q + 1] + xv[4*q + 2]*xv[4*q + 2] + xv[4*q + 3]*xv[4*q + 3];
+            for (int k = 0; k < NL; ++k) { xv[k] = 0.0f; }
         }
     } else {
-        const float4 * xt = (const float4 *) (x + it*sx2 + h*sx1 + j0);
+        if (on) {
+            const float4 * xt = (const float4 *) (x + it*sx2 + h*sx1 + j0);
 #pragma unroll
-        for (int q = 0; q < NL/4; ++q) {
-            const float4 v = xt[q];
-            xv[4*q + 0] = v.x; xv[4*q + 1] = v.y; xv[4*q + 2] = v.z; xv[4*q + 3] = v.w;
-            ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            for (int q = 0; q < NL/4; ++q) {
+                const float4 v = xt[q];
+                xv[4*q + 0] = v.x; xv[4*q + 1] = v.y; xv[4*q + 2] = v.z; xv[4*q + 3] = v.w;
+                ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < NL; ++k) { xv[k] = 0.0f; }
         }
     }
     // 2. rms
@@ -429,22 +479,23 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
     const int half = (i0 % QK8_0) / 16;   // = tid%2
 #pragma unroll 4
     for (int r = 0; r < mix_dim; ++r) {
-        float part;
-        if constexpr (WQ8) {
-            const block_q8_0 * b = (const block_q8_0 *) w + (int64_t) r * (hc_dim / QK8_0) + blk;
-            const int4 qv = *(const int4 *) (b->qs + 16*half);
-            const int8_t * q = (const int8_t *) &qv;
-            float acc_q = 0.0f;
+        float part = 0.0f;
+        if (on) {
+            if constexpr (WQ8) {
+                const block_q8_0 * b = (const block_q8_0 *) w + (int64_t) r * (hc_dim / QK8_0) + blk;
+                const int4 qv = *(const int4 *) (b->qs + 16*half);
+                const int8_t * q = (const int8_t *) &qv;
+                float acc_q = 0.0f;
 #pragma unroll
-            for (int k = 0; k < NL; ++k) { acc_q += (float) q[k] * xv[k]; }
-            part = __half2float(b->d) * acc_q;
-        } else {
-            const float4 * wr = (const float4 *) ((const float *) w + (int64_t) r * hc_dim + i0);
-            part = 0.0f;
+                for (int k = 0; k < NL; ++k) { acc_q += (float) q[k] * xv[k]; }
+                part = __half2float(b->d) * acc_q;
+            } else {
+                const float4 * wr = (const float4 *) ((const float *) w + (int64_t) r * hc_dim + i0);
 #pragma unroll
-            for (int q = 0; q < NL/4; ++q) {
-                const float4 v = wr[q];
-                part += v.x*xv[4*q] + v.y*xv[4*q + 1] + v.z*xv[4*q + 2] + v.w*xv[4*q + 3];
+                for (int q = 0; q < NL/4; ++q) {
+                    const float4 v = wr[q];
+                    part += v.x*xv[4*q] + v.y*xv[4*q + 1] + v.z*xv[4*q + 2] + v.w*xv[4*q + 3];
+                }
             }
         }
         part = warp_reduce_sum(part);
@@ -459,30 +510,33 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
     }
     __syncthreads();
 
-    // 4. gates and the 4x4 sinkhorn on one thread; post and comb go straight to dst
+    // 4. gates and the optional sinkhorn on one thread; post and comb go straight to dst
     float * drow = dst + it*sd1;
     if (tid == 0) {
-        const float scale_pre = scale[0], scale_post = scale[ss0], scale_comb = scale[2*ss0];
+        const float scale_pre = scale[0], scale_post = scale[ss0];
+        const float scale_comb = comb ? scale[2*ss0] : 0.0f;
         for (int hh = 0; hh < hc; ++hh) {
             pre[hh] = 1.0f / (1.0f + expf(-(mixes[hh]*scale_pre + base[hh*sb0]))) + eps_hc;
-            drow[n_embd + hh] = 2.0f / (1.0f + expf(-(mixes[hc + hh]*scale_post + base[(hc + hh)*sb0])));
+            drow[n_embd + hh] = magnitude / (1.0f + expf(-(mixes[hc + hh]*scale_post + base[(hc + hh)*sb0]))) + post_eps;
         }
-        float comb[hc*hc];
-        for (int isrc = 0; isrc < hc; ++isrc) {
-            float max = -INFINITY;
-            for (int idst = 0; idst < hc; ++idst) {
-                const int idx = idst + hc*isrc;
-                const float v = mixes[2*hc + idx]*scale_comb + base[(2*hc + idx)*sb0];
-                comb[idx] = v; max = fmaxf(max, v);
+        if (comb) {
+            float combv[hc*hc];
+            for (int isrc = 0; isrc < hc; ++isrc) {
+                float max = -INFINITY;
+                for (int idst = 0; idst < hc; ++idst) {
+                    const int idx = idst + hc*isrc;
+                    const float v = mixes[2*hc + idx]*scale_comb + base[(2*hc + idx)*sb0];
+                    combv[idx] = v; max = fmaxf(max, v);
+                }
+                float sum = 0.0f;
+                for (int idst = 0; idst < hc; ++idst) { const int idx = idst + hc*isrc; const float v = expf(combv[idx] - max); combv[idx] = v; sum += v; }
+                const float inv_sum = 1.0f / sum;
+                for (int idst = 0; idst < hc; ++idst) { const int idx = idst + hc*isrc; combv[idx] = combv[idx]*inv_sum + eps_hc; }
             }
-            float sum = 0.0f;
-            for (int idst = 0; idst < hc; ++idst) { const int idx = idst + hc*isrc; const float v = expf(comb[idx] - max); comb[idx] = v; sum += v; }
-            const float inv_sum = 1.0f / sum;
-            for (int idst = 0; idst < hc; ++idst) { const int idx = idst + hc*isrc; comb[idx] = comb[idx]*inv_sum + eps_hc; }
+            dsv4_hc_comb_norm_cols(combv, eps_hc);
+            for (int i = 1; i < n_iter; ++i) { dsv4_hc_comb_norm_rows(combv, eps_hc); dsv4_hc_comb_norm_cols(combv, eps_hc); }
+            for (int idx = 0; idx < hc*hc; ++idx) { drow[n_embd + hc + idx] = combv[idx]; }
         }
-        dsv4_hc_comb_norm_cols(comb, eps_hc);
-        for (int i = 1; i < n_iter; ++i) { dsv4_hc_comb_norm_rows(comb, eps_hc); dsv4_hc_comb_norm_cols(comb, eps_hc); }
-        for (int idx = 0; idx < hc*hc; ++idx) { drow[n_embd + hc + idx] = comb[idx]; }
     }
     for (int j = tid; j < n_embd; j += DSV4_HC_MIX_THREADS) { acc[j] = 0.0f; }
     __syncthreads();
@@ -490,7 +544,7 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
     // 5. out = sum_h pre[h] * x[:, h]: 4 ordered passes; in pass hh only the threads of stream hh write, each its
     //    own 16 consecutive slots
     for (int hh = 0; hh < hc; ++hh) {
-        if (h == hh) {
+        if (on && h == hh) {
             const float ph = pre[hh];
 #pragma unroll
             for (int k = 0; k < NL; ++k) { acc[j0 + k] += ph * xv[k]; }
@@ -528,25 +582,27 @@ static __global__ void __launch_bounds__(DSV4_HC_MIX_THREADS) dsv4_hc_mix_f32(
 template <bool WQ8, bool POST, bool NORM>
 static void dsv4_hc_mix_launch(const dim3 grid, const dim3 block, const size_t smem, cudaStream_t stream,
         const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * scale, const ggml_tensor * base, ggml_tensor * dst,
-        const float eps_norm, const float eps_hc, const int32_t n_iter, const dsv4_hc_mix_ext & ext) {
+        const float eps_norm, const float eps_hc, const int32_t n_iter, const int mix_dim, const int comb,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext & ext) {
     dsv4_hc_mix_f32<WQ8, POST, NORM><<<grid, block, smem, stream>>>(
         (const float *) x->data, w->data, (const float *) scale->data, (const float *) base->data, (float *) dst->data,
         (int) x->ne[0], x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float),
-        dst->nb[1] / sizeof(float), eps_norm, eps_hc, n_iter, ext);
+        dst->nb[1] / sizeof(float), eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
 }
 
 template <bool WQ8>
 static void dsv4_hc_mix_dispatch(bool post, bool norm, const dim3 grid, const dim3 block, const size_t smem, cudaStream_t stream,
         const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * scale, const ggml_tensor * base, ggml_tensor * dst,
-        const float eps_norm, const float eps_hc, const int32_t n_iter, const dsv4_hc_mix_ext & ext) {
+        const float eps_norm, const float eps_hc, const int32_t n_iter, const int mix_dim, const int comb,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext & ext) {
     if (post && norm) {
-        dsv4_hc_mix_launch<WQ8, true,  true >(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_launch<WQ8, true,  true >(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else if (post) {
-        dsv4_hc_mix_launch<WQ8, true,  false>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_launch<WQ8, true,  false>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else if (norm) {
-        dsv4_hc_mix_launch<WQ8, false, true >(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_launch<WQ8, false, true >(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else {
-        dsv4_hc_mix_launch<WQ8, false, false>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_launch<WQ8, false, false>(grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     }
 }
 
@@ -606,18 +662,17 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
         const float * __restrict__ x, const void * __restrict__ w, const float * __restrict__ scale, const float * __restrict__ base,
         float * __restrict__ dst,
         const int n_embd, const int64_t sx1, const int64_t sx2, const int64_t ss0, const int64_t sb0, const int64_t sd1,
-        const float eps_norm, const float eps_hc, const int n_iter, const dsv4_hc_mix_ext ext,
+        const float eps_norm, const float eps_hc, const int n_iter, const int mix_dim, const int comb,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext ext,
         float * part, unsigned int * counters) {
     constexpr int hc      = DSV4_HC;
-    constexpr int mix_dim = (2 + hc)*hc;
     constexpr int T       = DSV4_HC_SPLIT_T;
     constexpr int KS      = DSV4_HC_SPLIT_KS;
     constexpr int PS      = DSV4_HC_SPLIT_PS;
     constexpr int NW      = T/WARP_SIZE;          // waves; wave wv owns rows wv, wv + NW, wv + 2*NW
     constexpr int NL      = 16;                   // elements per lane in the dot stage and per thread in the tail
+    constexpr int NRMAX   = (2 + hc)*hc/NW;
     static_assert(KS == WARP_SIZE*NL, "one wave spans the slice");
-    static_assert(mix_dim % NW == 0, "rows split evenly over the waves");
-    static_assert(mix_dim + 1 <= PS, "partial record");
     static_assert(2*NL == QK8_1, "a q8_1 block is two threads' columns");
 
     const int hc_dim = hc*n_embd;
@@ -630,7 +685,8 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
 
     __shared__ float xs[KS];
     __shared__ float red[NW];
-    __shared__ float sums[mix_dim + 1];
+    __shared__ float pred[NW];
+    __shared__ float sums[PS];
     __shared__ float pre[hc];
     __shared__ int   s_last;
 
@@ -642,14 +698,13 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
     const int jb = k0 - h*n_embd;
 
     // 0. the q8_0 quants of this lane's rows first: their latency overlaps the activation load below
-    constexpr int NR = mix_dim/NW;
+    const int NR = mix_dim/NW;
     const int i0   = k0 + NL*lane;
     const int blk  = i0 / QK8_0;
     const int half = (i0 % QK8_0) / 16;
-    int4  wq[NR];
-    float wd[NR];
+    int4  wq[NRMAX];
+    float wd[NRMAX];
     if constexpr (WQ8) {
-#pragma unroll
         for (int rr = 0; rr < NR; ++rr) {
             const block_q8_0 * b = (const block_q8_0 *) w + (int64_t) (wv + NW*rr) * (hc_dim / QK8_0) + blk;
             wq[rr] = *(const int4 *) (b->qs + 16*half);
@@ -662,14 +717,34 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
         const int e = 2*tid;
         float2 v;
         if constexpr (POST) {
+            float post_scl = 1.0f;
+            if (ext.pnw) {
+                float pss = 0.0f;
+                const float * raw = ext.px + it*ext.spx1;
+                for (int c = 4*tid; c < n_embd; c += 4*T) {
+                    const float4 q = *(const float4 *) (raw + c);
+                    pss += q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+                }
+                pss = block_reduce<block_reduce_method::SUM, T>(pss, pred);
+                post_scl = rsqrtf(pss / (float) n_embd + ext.peps_rms);
+            }
             const float ph = ext.ppost[h*ext.spp0 + it*ext.spp1];
-            const float2 p = *(const float2 *) (ext.px + it*ext.spx1 + jb + e);
+            float2 p = *(const float2 *) (ext.px + it*ext.spx1 + jb + e);
+            if (ext.pnw) {
+                const float2 pw = *(const float2 *) (ext.pnw + jb + e);
+                p.x = (post_scl * p.x) * pw.x;
+                p.y = (post_scl * p.y) * pw.y;
+            }
             v.x = __fmul_rn(p.x, ph); v.y = __fmul_rn(p.y, ph);
-#pragma unroll
-            for (int isrc = 0; isrc < hc; ++isrc) {
-                const float c  = ext.pcomb[h*ext.spc0 + isrc*ext.spc1 + it*ext.spc2];
-                const float2 r = *(const float2 *) (ext.pres + it*ext.spr2 + isrc*ext.spr1 + jb + e);
-                v.x = __fmaf_rn(r.x, c, v.x); v.y = __fmaf_rn(r.y, c, v.y);
+            if (ext.pcomb) {
+                for (int isrc = 0; isrc < hc; ++isrc) {
+                    const float c  = ext.pcomb[h*ext.spc0 + isrc*ext.spc1 + it*ext.spc2];
+                    const float2 r = *(const float2 *) (ext.pres + it*ext.spr2 + isrc*ext.spr1 + jb + e);
+                    v.x = __fmaf_rn(r.x, c, v.x); v.y = __fmaf_rn(r.y, c, v.y);
+                }
+            } else {
+                const float2 r = *(const float2 *) (ext.pres + it*ext.spr2 + h*ext.spr1 + jb + e);
+                v.x = __fadd_rn(v.x, r.x); v.y = __fadd_rn(v.y, r.y);
             }
             *(float2 *) (ext.pdst + it*sx2 + h*sx1 + jb + e) = v;
         } else {
@@ -690,8 +765,7 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
             const float4 v = *(const float4 *) (xs + NL*lane + 4*q);
             xv[4*q + 0] = v.x; xv[4*q + 1] = v.y; xv[4*q + 2] = v.z; xv[4*q + 3] = v.w;
         }
-        float p[NR];
-#pragma unroll
+        float p[NRMAX];
         for (int rr = 0; rr < NR; ++rr) {
             const int r = wv + NW*rr;
             if constexpr (WQ8) {
@@ -711,14 +785,12 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
                 p[rr] = s;
             }
         }
-#pragma unroll
         for (int rr = 0; rr < NR; ++rr) {
             const float s = warp_reduce_sum(p[rr]);
             if (lane == 0) { tpart[(wv + NW*rr)*nb + kb] = s; }
         }
         if (tid == 0) {
             float s = 0.0f;
-#pragma unroll
             for (int i = 0; i < NW; ++i) { s += red[i]; }
             tpart[mix_dim*nb + kb] = s;
         }
@@ -742,13 +814,18 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
     // 4. this thread's 16 consecutive columns of all 4 streams, loaded before the reduction needs them
     const float * xrow = (POST ? (const float *) ext.pdst : x) + it*sx2;
     const int j0 = NL*tid;
+    const bool on = j0 < n_embd;
     float xr[hc][NL];
-#pragma unroll
     for (int hh = 0; hh < hc; ++hh) {
+        if (on) {
 #pragma unroll
-        for (int q = 0; q < NL/4; ++q) {
-            const float4 v = *(const float4 *) (xrow + hh*sx1 + j0 + 4*q);
-            xr[hh][4*q + 0] = v.x; xr[hh][4*q + 1] = v.y; xr[hh][4*q + 2] = v.z; xr[hh][4*q + 3] = v.w;
+            for (int q = 0; q < NL/4; ++q) {
+                const float4 v = *(const float4 *) (xrow + hh*sx1 + j0 + 4*q);
+                xr[hh][4*q + 0] = v.x; xr[hh][4*q + 1] = v.y; xr[hh][4*q + 2] = v.z; xr[hh][4*q + 3] = v.w;
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < NL; ++k) { xr[hh][k] = 0.0f; }
         }
     }
 
@@ -761,54 +838,57 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
     }
     __syncthreads();
 
-    // 6. gates and the 4x4 sinkhorn on wave 0, one comb element per lane (lanes 16..31 mirror 0..15); every sum is
-    //    taken in the serial loop's order, so all lanes of a row/column agree on its normaliser
+    // 6. gates and the optional sinkhorn on wave 0, one comb element per lane (lanes 16..31 mirror 0..15); every
+    //    sum is taken in the serial loop's order, so all lanes of a row/column agree on its normaliser
     float * drow = dst + it*sd1;
     if (wv == 0) {
         const float rms_inv = rsqrtf(sums[mix_dim] / (float) hc_dim + eps_norm);
-        const float scale_pre = scale[0], scale_post = scale[ss0], scale_comb = scale[2*ss0];
+        const float scale_pre = scale[0], scale_post = scale[ss0];
+        const float scale_comb = comb ? scale[2*ss0] : 0.0f;
         if (lane < hc) {
             pre[lane] = 1.0f / (1.0f + expf(-((sums[lane]*rms_inv)*scale_pre + base[lane*sb0]))) + eps_hc;
         } else if (lane < 2*hc) {
-            drow[n_embd + lane - hc] = 2.0f / (1.0f + expf(-((sums[lane]*rms_inv)*scale_post + base[lane*sb0])));
+            drow[n_embd + lane - hc] = magnitude / (1.0f + expf(-((sums[lane]*rms_inv)*scale_post + base[lane*sb0]))) + post_eps;
         }
-        const int idx  = lane & (hc*hc - 1);
-        const int isrc = idx / hc;
-        float c = (sums[2*hc + idx]*rms_inv)*scale_comb + base[(2*hc + idx)*sb0];
-        // row isrc = the 4 lanes of a quad: element k of the row is a quad broadcast of lane k. column idst = lanes
-        // idst + 4*s' of the 16-lane row: element k is at lane ^ 4*(k ^ isrc)
-        float mx = -INFINITY;
+        if (comb) {
+            const int idx  = lane & (hc*hc - 1);
+            const int isrc = idx / hc;
+            float c = (sums[2*hc + idx]*rms_inv)*scale_comb + base[(2*hc + idx)*sb0];
+            // row isrc = the 4 lanes of a quad: element k of the row is a quad broadcast of lane k. column idst = lanes
+            // idst + 4*s' of the 16-lane row: element k is at lane ^ 4*(k ^ isrc)
+            float mx = -INFINITY;
 #pragma unroll
-        for (int k = 0; k < hc; ++k) { mx = fmaxf(mx, dsv4_quad_bcast(c, k)); }
-        c = expf(c - mx);
-        {
-            float sum = 0.0f;
+            for (int k = 0; k < hc; ++k) { mx = fmaxf(mx, dsv4_quad_bcast(c, k)); }
+            c = expf(c - mx);
+            {
+                float sum = 0.0f;
 #pragma unroll
-            for (int k = 0; k < hc; ++k) { sum += dsv4_quad_bcast(c, k); }
-            const float inv_sum = 1.0f / sum;
-            c = c*inv_sum + eps_hc;
-        }
-        auto norm_cols = [&]() {
-            const float x1 = dsv4_row_xmask<4>(c), x2 = dsv4_row_xmask<8>(c), x3 = dsv4_row_xmask<12>(c);
-            float sum = eps_hc;
-#pragma unroll
-            for (int k = 0; k < hc; ++k) {
-                const int j = k ^ isrc;
-                sum += j == 0 ? c : (j == 1 ? x1 : (j == 2 ? x2 : x3));
+                for (int k = 0; k < hc; ++k) { sum += dsv4_quad_bcast(c, k); }
+                const float inv_sum = 1.0f / sum;
+                c = c*inv_sum + eps_hc;
             }
-            const float inv_sum = dsv4_rcp(sum);
-            c *= inv_sum;
-        };
-        auto norm_rows = [&]() {
-            float sum = eps_hc;
+            auto norm_cols = [&]() {
+                const float x1 = dsv4_row_xmask<4>(c), x2 = dsv4_row_xmask<8>(c), x3 = dsv4_row_xmask<12>(c);
+                float sum = eps_hc;
 #pragma unroll
-            for (int k = 0; k < hc; ++k) { sum += dsv4_quad_bcast(c, k); }
-            const float inv_sum = dsv4_rcp(sum);
-            c *= inv_sum;
-        };
-        norm_cols();
-        for (int i = 1; i < n_iter; ++i) { norm_rows(); norm_cols(); }
-        if (lane < hc*hc) { drow[n_embd + hc + idx] = c; }
+                for (int k = 0; k < hc; ++k) {
+                    const int j = k ^ isrc;
+                    sum += j == 0 ? c : (j == 1 ? x1 : (j == 2 ? x2 : x3));
+                }
+                const float inv_sum = dsv4_rcp(sum);
+                c *= inv_sum;
+            };
+            auto norm_rows = [&]() {
+                float sum = eps_hc;
+#pragma unroll
+                for (int k = 0; k < hc; ++k) { sum += dsv4_quad_bcast(c, k); }
+                const float inv_sum = dsv4_rcp(sum);
+                c *= inv_sum;
+            };
+            norm_cols();
+            for (int i = 1; i < n_iter; ++i) { norm_rows(); norm_cols(); }
+            if (lane < hc*hc) { drow[n_embd + hc + idx] = c; }
+        }
     }
     __syncthreads();
 
@@ -822,7 +902,7 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
 #pragma unroll
         for (int k = 0; k < NL; ++k) { o[k] += ph * xr[hh][k]; }
     }
-    if (!NORM || ext.write_out) {
+    if (on && (!NORM || ext.write_out)) {
 #pragma unroll
         for (int q = 0; q < NL/4; ++q) {
             *(float4 *) (drow + j0 + 4*q) = make_float4(o[4*q + 0], o[4*q + 1], o[4*q + 2], o[4*q + 3]);
@@ -832,43 +912,60 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
         // 8. RMS_NORM + MUL(w) on the finished row, from registers; a q8_1 block (32 columns) is this thread's 16 and
         //    its neighbour's, quantized as q8_side_store does it (amax/127, roundf, the block sum in ds.y)
         float tmp = 0.0f;
+        if (on) {
 #pragma unroll
-        for (int k = 0; k < NL; ++k) { tmp += o[k] * o[k]; }
+            for (int k = 0; k < NL; ++k) { tmp += o[k] * o[k]; }
+        }
         tmp = block_reduce<block_reduce_method::SUM, T>(tmp, red);
         const float mean = tmp / n_embd;
         const float scl  = rsqrtf(mean + ext.eps_rms);
-        float v[NL];
-        float amax = 0.0f;
+        if (on) {
+            float v[NL];
+            float amax = 0.0f;
 #pragma unroll
-        for (int q = 0; q < NL/4; ++q) {
-            const float4 nw4 = *(const float4 *) (ext.nw + j0 + 4*q);
-            v[4*q + 0] = scl * o[4*q + 0] * nw4.x; v[4*q + 1] = scl * o[4*q + 1] * nw4.y;
-            v[4*q + 2] = scl * o[4*q + 2] * nw4.z; v[4*q + 3] = scl * o[4*q + 3] * nw4.w;
-        }
-        float * nrow = ext.ndst + it*ext.snd1;
-#pragma unroll
-        for (int q = 0; q < NL/4; ++q) {
-            *(float4 *) (nrow + j0 + 4*q) = make_float4(v[4*q + 0], v[4*q + 1], v[4*q + 2], v[4*q + 3]);
-        }
-        if (ext.q8) {
-#pragma unroll
-            for (int k = 0; k < NL; ++k) { amax = fmaxf(amax, fabsf(v[k])); }
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, WARP_SIZE));
-            const float d = amax / 127.0f;
-            const int64_t col0 = (int64_t) it*n_embd + j0;
-            block_q8_1 * b = ext.q8 + col0 / QK8_1;
-            int8_t qs[NL];
-            int sumq = 0;   // s = d*sum(q), as quantize_q8_1 (quantize.cu)
-#pragma unroll
-            for (int k = 0; k < NL; ++k) { qs[k] = amax == 0.0f ? 0 : (int8_t) roundf(v[k] / d); sumq += qs[k]; }
-            sumq += __shfl_xor_sync(0xffffffff, sumq, 1, WARP_SIZE);
-            const float sum = d*sumq;
-#pragma unroll
-            for (int k = 0; k < NL/4; ++k) {   // qs is only 4-byte aligned in block_q8_1
-                *(int *) (b->qs + col0 % QK8_1 + 4*k) = *(const int *) (qs + 4*k);
+            for (int q = 0; q < NL/4; ++q) {
+                const float4 nw4 = *(const float4 *) (ext.nw + j0 + 4*q);
+                v[4*q + 0] = scl * o[4*q + 0] * nw4.x; v[4*q + 1] = scl * o[4*q + 1] * nw4.y;
+                v[4*q + 2] = scl * o[4*q + 2] * nw4.z; v[4*q + 3] = scl * o[4*q + 3] * nw4.w;
             }
-            if (col0 % QK8_1 == 0) {
-                b->ds = make_half2(d, sum);
+            float * nrow = ext.ndst + it*ext.snd1;
+#pragma unroll
+            for (int q = 0; q < NL/4; ++q) {
+                *(float4 *) (nrow + j0 + 4*q) = make_float4(v[4*q + 0], v[4*q + 1], v[4*q + 2], v[4*q + 3]);
+            }
+            if (ext.q8 || ext.mmq) {
+#pragma unroll
+                for (int k = 0; k < NL; ++k) { amax = fmaxf(amax, fabsf(v[k])); }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, WARP_SIZE));
+                const float d = amax / 127.0f;
+                int8_t qs[NL];
+                int sumq = 0;   // s = d*sum(q), as quantize_q8_1 (quantize.cu)
+#pragma unroll
+                for (int k = 0; k < NL; ++k) { qs[k] = amax == 0.0f ? 0 : (int8_t) roundf(v[k] / d); sumq += qs[k]; }
+                if (ext.q8) {
+                    const int64_t col0 = (int64_t) it*n_embd + j0;
+                    block_q8_1 * b = ext.q8 + col0 / QK8_1;
+                    sumq += __shfl_xor_sync(0xffffffff, sumq, 1, WARP_SIZE);
+                    const float sum = d*sumq;
+#pragma unroll
+                    for (int k = 0; k < NL/4; ++k) {   // qs is only 4-byte aligned in block_q8_1
+                        *(int *) (b->qs + col0 % QK8_1 + 4*k) = *(const int *) (qs + 4*k);
+                    }
+                    if (col0 % QK8_1 == 0) {
+                        b->ds = make_half2(d, sum);
+                    }
+                }
+                if (ext.mmq) {
+                    block_q8_1_mmq * ym = ext.mmq + (j0 / QK8_1_MMQ)*ext.nt + it;
+                    const int iq = j0 % QK8_1_MMQ;
+#pragma unroll
+                    for (int k = 0; k < NL/4; ++k) {
+                        *(int *) (ym->qs + iq + 4*k) = *(const int *) (qs + 4*k);
+                    }
+                    if (iq % 32 == 0) {
+                        ym->d4[iq / 32] = d;
+                    }
+                }
             }
         }
     }
@@ -877,27 +974,29 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
 template <bool WQ8, bool POST, bool NORM>
 static void dsv4_hc_mix_split_launch(const int nt, cudaStream_t stream, float * part, unsigned int * counters,
         const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * scale, const ggml_tensor * base, ggml_tensor * dst,
-        const float eps_norm, const float eps_hc, const int32_t n_iter, const dsv4_hc_mix_ext & ext) {
+        const float eps_norm, const float eps_hc, const int32_t n_iter, const int mix_dim, const int comb,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext & ext) {
     const int n_embd = (int) x->ne[0];
     const dim3 grid(DSV4_HC*n_embd / DSV4_HC_SPLIT_KS, nt, 1);
     dsv4_hc_mix_split_f32<WQ8, POST, NORM><<<grid, DSV4_HC_SPLIT_T, 0, stream>>>(
         (const float *) x->data, w->data, (const float *) scale->data, (const float *) base->data, (float *) dst->data,
         n_embd, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), scale->nb[0] / sizeof(float), base->nb[0] / sizeof(float),
-        dst->nb[1] / sizeof(float), eps_norm, eps_hc, n_iter, ext, part, counters);
+        dst->nb[1] / sizeof(float), eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext, part, counters);
 }
 
 template <bool WQ8>
 static void dsv4_hc_mix_split_dispatch(bool post, bool norm, const int nt, cudaStream_t stream, float * part, unsigned int * counters,
         const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * scale, const ggml_tensor * base, ggml_tensor * dst,
-        const float eps_norm, const float eps_hc, const int32_t n_iter, const dsv4_hc_mix_ext & ext) {
+        const float eps_norm, const float eps_hc, const int32_t n_iter, const int mix_dim, const int comb,
+        const float magnitude, const float post_eps, const dsv4_hc_mix_ext & ext) {
     if (post && norm) {
-        dsv4_hc_mix_split_launch<WQ8, true,  true >(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_split_launch<WQ8, true,  true >(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else if (post) {
-        dsv4_hc_mix_split_launch<WQ8, true,  false>(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_split_launch<WQ8, true,  false>(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else if (norm) {
-        dsv4_hc_mix_split_launch<WQ8, false, true >(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_split_launch<WQ8, false, true >(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else {
-        dsv4_hc_mix_split_launch<WQ8, false, false>(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_split_launch<WQ8, false, false>(nt, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     }
 }
 
@@ -916,7 +1015,8 @@ void ggml_cuda_dsv4_hc_mix_scratch_init(ggml_backend_cuda_context & ctx) {
 }
 
 void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * hc_post, const ggml_tensor * rms_norm, ggml_tensor * mul, bool write_out) {
+        const ggml_tensor * hc_post, const ggml_tensor * rms_norm, ggml_tensor * mul, bool write_out,
+        const ggml_tensor * post_rms, const ggml_tensor * post_mul) {
     const ggml_tensor * x     = dst->src[0];
     const ggml_tensor * w     = dst->src[1];
     const ggml_tensor * scale = dst->src[2];
@@ -930,24 +1030,40 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
     const int     n_embd   = (int) x->ne[0];
     const int     n_tokens = (int) x->ne[2];
     const int     hc_dim   = DSV4_HC*n_embd;
+    const int     mix_dim  = (int) w->ne[1];
     GGML_ASSERT(x->ne[1] == DSV4_HC);
-    GGML_ASSERT(hc_dim == DSV4_HC_MIX_THREADS * DSV4_HC_MIX_PER_THREAD);   // 4 x 4096 today; other widths need a second instance
+    GGML_ASSERT(mix_dim == 2*DSV4_HC || mix_dim == (2 + DSV4_HC)*DSV4_HC);
+    GGML_ASSERT(n_embd % DSV4_HC_MIX_PER_THREAD == 0);
+    GGML_ASSERT(hc_dim <= DSV4_HC_MIX_THREADS * DSV4_HC_MIX_PER_THREAD);
     GGML_ASSERT(x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0 && ((uintptr_t) x->data) % 16 == 0);
 
     const float   eps_norm = ((const float *) dst->op_params)[0];
     const float   eps_hc   = ((const float *) dst->op_params)[1];
     const int32_t n_iter   = ggml_get_op_params_i32(dst, 2);
+    const float   magnitude = ggml_get_op_params_f32(dst, 3);
+    const float   post_eps  = ggml_get_op_params_f32(dst, 4);
+    const int32_t comb      = ggml_get_op_params_i32(dst, 5);
 
     dsv4_hc_mix_ext ext = {};
     ext.write_out = 1;
     if (hc_post) {
-        // the matcher (ggml_cuda_dsv4_hc_mix_fusable) has checked shapes, contiguity and alignment
+        // the matcher (ggml_cuda_try_fuse_hc_norm) has checked shapes, contiguity and alignment
         GGML_ASSERT(hc_post == x || hc_post == x->view_src);
         const ggml_tensor * px = hc_post->src[0], * pr = hc_post->src[1], * pp = hc_post->src[2], * pc = hc_post->src[3];
-        ext.px    = (const float *) px->data; ext.spx1 = px->nb[1] / sizeof(float);
+        if (post_rms && post_mul) {
+            const ggml_tensor * raw_px = post_rms->src[0];
+            const ggml_tensor * pnw    = post_mul->src[0] == post_rms ? post_mul->src[1] : post_mul->src[0];
+            ext.px  = (const float *) raw_px->data; ext.spx1 = raw_px->nb[1] / sizeof(float);
+            ext.pnw = (const float *) pnw->data;
+            memcpy(&ext.peps_rms, post_rms->op_params, sizeof(float));
+        } else {
+            ext.px = (const float *) px->data; ext.spx1 = px->nb[1] / sizeof(float);
+        }
         ext.pres  = (const float *) pr->data; ext.spr1 = pr->nb[1] / sizeof(float); ext.spr2 = pr->nb[2] / sizeof(float);
         ext.ppost = (const float *) pp->data; ext.spp0 = pp->nb[0] / sizeof(float); ext.spp1 = pp->nb[1] / sizeof(float);
-        ext.pcomb = (const float *) pc->data; ext.spc0 = pc->nb[0] / sizeof(float); ext.spc1 = pc->nb[1] / sizeof(float); ext.spc2 = pc->nb[2] / sizeof(float);
+        if (pc) {
+            ext.pcomb = (const float *) pc->data; ext.spc0 = pc->nb[0] / sizeof(float); ext.spc1 = pc->nb[1] / sizeof(float); ext.spc2 = pc->nb[2] / sizeof(float);
+        }
         ext.pdst  = (float *) x->data;
     }
     if (mul) {
@@ -960,29 +1076,39 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
         ext.write_out = write_out ? 1 : 0;
     }
 
-    constexpr int mix_dim = (2 + DSV4_HC)*DSV4_HC;
     const size_t smem = (n_embd + 32*mix_dim + mix_dim + DSV4_HC + 32) * sizeof(float);
 
     cudaStream_t stream = ctx.stream();
-    if (ctx.hc_mix_scratch != nullptr && n_tokens <= DSV4_HC_SPLIT_MAXT && n_embd == DSV4_HC_SPLIT_T*16 &&
-            n_embd % DSV4_HC_SPLIT_KS == 0 && hc_dim / DSV4_HC_SPLIT_KS <= DSV4_HC_SPLIT_MAXB &&
+    const int split_nw = DSV4_HC_SPLIT_T / WARP_SIZE;
+    const bool use_split = ctx.hc_mix_scratch != nullptr && n_tokens <= DSV4_HC_SPLIT_MAXT &&
+            n_embd <= DSV4_HC_SPLIT_T*DSV4_HC_MIX_PER_THREAD && n_embd % DSV4_HC_SPLIT_KS == 0 &&
+            n_embd % DSV4_HC_MIX_PER_THREAD == 0 && hc_dim / DSV4_HC_SPLIT_KS <= DSV4_HC_SPLIT_MAXB &&
+            mix_dim % split_nw == 0 && mix_dim + 1 <= DSV4_HC_SPLIT_PS &&
             dst->nb[1] % 16 == 0 && ((uintptr_t) dst->data) % 16 == 0 &&
-            (!mul || (((uintptr_t) ext.nw) % 16 == 0 && ((uintptr_t) ext.ndst) % 16 == 0 && ext.snd1 % 4 == 0))) {
+            (!ext.pnw || ((uintptr_t) ext.pnw) % 16 == 0) &&
+            (!mul || (((uintptr_t) ext.nw) % 16 == 0 && ((uintptr_t) ext.ndst) % 16 == 0 && ext.snd1 % 4 == 0));
+    if (use_split) {
+        if (mul && n_tokens > 4 && n_tokens <= 8 && n_embd % QK8_1_MMQ == 0 && ggml_is_contiguous(mul) &&
+                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+            ext.mmq = ggml_cuda_mmq_side_reserve(ctx, mul, n_embd, n_tokens);
+            ext.nt  = n_tokens;
+        }
         unsigned int * counters = (unsigned int *) ctx.hc_mix_scratch;
         float * part = (float *) ((char *) ctx.hc_mix_scratch + 256);
         if (w->type == GGML_TYPE_Q8_0) {
-            dsv4_hc_mix_split_dispatch<true >(hc_post != nullptr, mul != nullptr, n_tokens, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+            dsv4_hc_mix_split_dispatch<true >(hc_post != nullptr, mul != nullptr, n_tokens, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
         } else {
-            dsv4_hc_mix_split_dispatch<false>(hc_post != nullptr, mul != nullptr, n_tokens, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+            dsv4_hc_mix_split_dispatch<false>(hc_post != nullptr, mul != nullptr, n_tokens, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
         }
         return;
     }
+    GGML_ASSERT(hc_dim <= DSV4_HC_MIX_THREADS * DSV4_HC_MIX_PER_THREAD);   // the one-block kernel's width
     const dim3 grid(n_tokens, 1, 1);
     const dim3 block(DSV4_HC_MIX_THREADS, 1, 1);
     if (w->type == GGML_TYPE_Q8_0) {
-        dsv4_hc_mix_dispatch<true >(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_dispatch<true >(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     } else {
-        dsv4_hc_mix_dispatch<false>(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
+        dsv4_hc_mix_dispatch<false>(hc_post != nullptr, mul != nullptr, grid, block, smem, stream, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, mix_dim, comb, magnitude, post_eps, ext);
     }
 }
 

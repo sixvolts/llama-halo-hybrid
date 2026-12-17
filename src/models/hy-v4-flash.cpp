@@ -759,6 +759,20 @@ llama_model_hy_v4_flash::graph::build_hc_pre(
     const int64_t nt = x->ne[2];
     GGML_ASSERT(x->ne[0] == n_embd && x->ne[1] == hc);
 
+    // at decode widths the whole prologue (flat norm, 2*hc projection, gates, reduce) is one op; the
+    // post view is the same layout, so the hc_post and the following norm can be fused into it by the backend too
+    if (cparams.fused_hy4_hc && cparams.fused_dsv4_hc_mix && il >= 0 && nt <= 8 && hc_fn->ne[1] == 2*hc &&
+            (hc_fn->type == GGML_TYPE_Q8_0 || hc_fn->type == GGML_TYPE_F32)) {
+        ggml_tensor * mix = ggml_dsv4_hc_mix_nocomb(ctx0, x, hc_fn, hc_scale, hc_base,
+                hparams.f_norm_rms_eps, hparams.dsv4_hc_eps, hparams.hc_magnitude);
+        cb(mix, "hc_mix", il);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, mix, il});
+
+        ggml_tensor * post = ggml_view_2d(ctx0, mix, hc, nt, mix->nb[1], n_embd*sizeof(float));
+        cb(post, "hc_post_gate", il);
+        return { ggml_view_2d(ctx0, mix, n_embd, nt, mix->nb[1], 0), post };
+    }
+
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc * n_embd, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, hparams.f_norm_rms_eps);
     ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, flat_norm);
@@ -931,7 +945,7 @@ struct hy_v4_flash_mla64_gate {
 
 static hy_v4_flash_mla64_gate hy_v4_flash_gate(const llama_cparams & cparams) {
     GGML_UNUSED(cparams);
-    return { 2, 2, 4 };
+    return { 2, 1, 0 };
 }
 
 static bool hy_v4_flash_sparse_list(const llama_cparams & cparams, const llama_hparams & hparams,
@@ -1295,11 +1309,15 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
         cb(moe_out, "ffn_moe_up", il);
     }
 
-    ggml_tensor * shexp = build_ffn(cur,
-            layer.ffn_up_shexp,   NULL, NULL,
-            layer.ffn_gate_shexp, NULL, NULL,
-            layer.ffn_down_shexp, NULL, NULL,
-            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+    // gate first: the grouped GEMV and its fused SwiGLU take (gate, up, GLU) in that order, and build_ffn emits up
+    // first. Same arithmetic and same nodes, only the order.
+    ggml_tensor * shexp_gate = build_lora_mm(layer.ffn_gate_shexp, cur);
+    cb(shexp_gate, "ffn_gate", il);
+    ggml_tensor * shexp_up = build_lora_mm(layer.ffn_up_shexp, cur);
+    cb(shexp_up, "ffn_up", il);
+    ggml_tensor * shexp = ggml_swiglu_split(ctx0, shexp_gate, shexp_up);
+    cb(shexp, "ffn_swiglu", il);
+    shexp = build_lora_mm(layer.ffn_down_shexp, shexp);
     cb(shexp, "ffn_shexp", il);
 
     return ggml_add(ctx0, moe_out, shexp);
@@ -1323,7 +1341,10 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
 
     llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // At decode/verify widths where every token is output, out_ids is identity [0..n-1]; omitting get_rows lets
+    // output_norm's q8_side copy feed the output head directly (allow_reuse checks n_outputs).
+    ggml_tensor * inp_out_ids = (!cparams.pipeline_parallel && n_outputs == n_tokens && n_tokens <= 8)
+            ? nullptr : build_inp_out_ids();
 
     // Engram gathers go before the token embeddings, so the mixed embd copies after them land on the GPU
     // and the host split keeps only small single threaded lookups
@@ -1497,7 +1518,10 @@ llama_model_hy_v4_flash::graph_mtp::graph_mtp(const llama_model & model, const l
         inp_pos = hy_v4_flash_pos(ctx0, inp_pos, n_tokens);
     }
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // At decode/verify widths where every token is output, out_ids is identity [0..n-1]; omitting get_rows lets
+    // shared_head_norm's q8_side copy feed the output head directly (allow_reuse checks n_outputs).
+    ggml_tensor * inp_out_ids = (!cparams.pipeline_parallel && n_outputs == n_tokens && n_tokens <= 8)
+            ? nullptr : build_inp_out_ids();
 
     // the block's own caches: the draft context's memory holds this layer alone
     list_attn = hy_v4_flash_list_attn(cparams, hparams,

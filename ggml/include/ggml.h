@@ -2861,6 +2861,18 @@ extern "C" {
             float                 eps_hc,
             int32_t               n_iter);
 
+    // the same prologue without a comb: post = magnitude*sigmoid(...) + eps_hc, no sinkhorn
+    // result [n_embd + hc, n_tokens] f32: per token [out | post]
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_mix_nocomb(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * hc_fn,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 eps_norm,
+            float                 eps_hc,
+            float                 magnitude);
+
     // keep the cells of the live picks and the extra cells of each row, set the rest to -inf
     //   mask:   [n_kv,   m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
     //   top_k:  [n_top,  m1,  m2,  m3]  i32, picks of each row
