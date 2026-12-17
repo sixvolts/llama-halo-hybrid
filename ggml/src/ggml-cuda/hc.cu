@@ -115,7 +115,7 @@ const char * ggml_cuda_q8_side_find(ggml_backend_cuda_context & ctx, const ggml_
 
 
 
-// halo-hybrid: producer-side MMQ copies (see ggml_backend_cuda_context::mmq_side_*). GGML_CUDA_NO_MMQ_SIDE=1 disables.
+// producer-side MMQ copies (see ggml_backend_cuda_context::mmq_side_*). GGML_CUDA_NO_MMQ_SIDE=1 disables.
 static bool mmq_side_disabled() {
     static const bool d = ggml_env_flag("GGML_CUDA_NO_MMQ_SIDE", false);
     return d;
