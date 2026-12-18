@@ -258,6 +258,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+        ggml_tensor * routed_latent = nullptr;
+        if (shortcut && l.ffn_norm) {
+            // Submit routed MoE BEFORE GDP/DSA + shared expert so that when ffn_{up,down}_exps live
+            // on ROCm1 (APU) and attention/GDP + shared live on ROCm0 (R9700), ggml_backend_sched
+            // (with overlap_cut) runs ROCm1 MoE in parallel with ROCm0 GDP/DSA + shared expert!
+            auto * logits = build_lora_mm(l.ffn_gate_inp, shortcut);
+            auto * latent = build_lora_mm(l.ffn_latent_down, shortcut);
+            routed_latent = build_moe_ffn(latent,
+                    l.ffn_gate_inp,
+                    l.ffn_up_exps,
+                    nullptr,
+                    l.ffn_down_exps,
+                    l.ffn_exp_probs_b,
+                    hparams.n_expert, hparams.n_expert_used(il),
+                    LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                    hparams.expert_weights_scale,
+                    (llama_expert_gating_func_type) hparams.expert_gating_func,
+                    il, logits);
+            ggml_build_forward_expand(gf, routed_latent);
+        }
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
         if (hparams.is_recr(il)) {
@@ -268,8 +288,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         write(l.hc_attn_mix, l.hc_attn_write, cur);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
-            if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+            if (routed_latent) {
+                // Compute shared expert on ROCm0 before consuming routed_latent so the entire
+                // GDP/DSA + shared expert work overlaps with ROCm1 routed MoE.
+                auto * shared = build_ffn(cur,
+                        l.ffn_up_shexp,   nullptr, nullptr,
+                        nullptr,          nullptr, nullptr,
+                        l.ffn_down_shexp, nullptr, nullptr,
+                        nullptr,
+                        LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                ggml_build_forward_expand(gf, shared);
+                auto * routed = build_norm(routed_latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+                cur = ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, routed));
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr, nullptr,
