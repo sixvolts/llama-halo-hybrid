@@ -4190,7 +4190,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_CONCAT) {
-        const int skip = ggml_cuda_try_fuse_kda_conv_rows(cuda_ctx, cgraph, i);
+        int skip = ggml_cuda_try_fuse_gdp_conv_front(cuda_ctx, cgraph, i);
+        if (skip == 0) {
+            skip = ggml_cuda_try_fuse_kda_conv_rows(cuda_ctx, cgraph, i);
+        }
         if (skip > 0) {
             return skip;
         }
@@ -5859,6 +5862,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
             }
+        }
+    }
+
+    // halo-hybrid: keep q/k/v/states of the NemoChonk GDP conv front alive until its last fused output
+    if (!disable_fusion && !ggml_cuda_kda_conv_rows_disabled() && !ggml_cuda_gdn_conv_front_disabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_gdp_conv_front_match m;
+            if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_cuda_gdp_conv_front_find(cgraph, i, m)) {
+                continue;
+            }
+            ggml_tensor * until = cgraph->nodes[m.last];
+            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.q_proj, until);
+            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.k_proj, until);
+            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.v_proj, until);
+            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.states, until);
+            i = m.last;
         }
     }
 

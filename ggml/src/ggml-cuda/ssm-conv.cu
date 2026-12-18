@@ -631,3 +631,179 @@ void ggml_cuda_op_gdn_conv_front_tiles(ggml_backend_cuda_context & ctx, const gg
     }
 #undef GDN_CONV_FRONT_TILES_LAUNCH
 }
+
+// halo-hybrid: fused NemoChonk GDP conv front (decode, MTP verify, and prefill)
+template <int d_conv, int TILE_T>
+static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32(
+        const float * __restrict__ q_proj, const int64_t q_st,
+        const float * __restrict__ k_proj, const int64_t k_st,
+        const float * __restrict__ v_proj, const int64_t v_st,
+        const char  * __restrict__ st,     const int64_t nbs0, const int64_t nbs1,
+        const float * __restrict__ w,      const int64_t stride_w,
+        float * __restrict__ q_out,
+        float * __restrict__ k_out,
+        float * __restrict__ v_out,        const int64_t v_out_st, const bool v_into_mixed,
+        const int C_q, const int C_k, const int C_v, const int nt,
+        const float eps_rms, const float qk_scale,
+        const int n_dst, const gdn_conv_front_dst out) {
+    constexpr int D  = GDN_CONV_FRONT_HEAD;
+    constexpr int ns = d_conv - 1;
+    static_assert(D == 4 * WARP_SIZE, "one head = four warps");
+
+    __shared__ float s_y[TILE_T][D];
+
+    const int tid   = (int) threadIdx.x;
+    const int bid_c = (int) blockIdx.x;
+    const int bid_t = (int) blockIdx.y;
+    const int c0    = bid_c * D;
+    const int c     = c0 + tid;
+    const int t0    = bid_t * TILE_T;
+    const int n     = nt - t0 < TILE_T ? nt - t0 : TILE_T;
+
+    const int region = (c0 < C_q) ? 0 : (c0 < C_q + C_k) ? 1 : 2;
+    const float * __restrict__ src_p = (region == 0) ? q_proj : (region == 1) ? k_proj : v_proj;
+    const int64_t src_st             = (region == 0) ? q_st   : (region == 1) ? k_st   : v_st;
+    const int lc0                    = (region == 0) ? c0     : (region == 1) ? (c0 - C_q) : (c0 - C_q - C_k);
+    const int lc                     = lc0 + tid;
+
+    float wr[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; ++j) {
+        wr[j] = w[(int64_t) c * stride_w + j];
+    }
+
+    float hist[ns];
+    if (bid_t == 0) {
+        const char * srow = st + (int64_t) c * nbs1;
+#pragma unroll
+        for (int p = 0; p < ns; ++p) {
+            hist[p] = *(const float *) (srow + (int64_t) p * nbs0);
+        }
+    }
+
+    auto tap = [&](int pos) -> float {
+        if (pos < 0) {
+            float val = 0.0f;
+            const int hp = pos + ns;
+#pragma unroll
+            for (int p = 0; p < ns; ++p) {
+                val = (hp == p) ? hist[p] : val;
+            }
+            return val;
+        }
+        return src_p[(int64_t) pos * src_st + lc];
+    };
+
+    float win[d_conv];
+#pragma unroll
+    for (int j = 0; j < ns; ++j) {
+        win[j] = tap(t0 - ns + j);
+    }
+
+    for (int i = 0; i < n; ++i) {
+        win[ns] = src_p[(int64_t) (t0 + i) * src_st + lc];
+        const float y = gdn_conv_silu<d_conv>(win, wr);
+        if (region < 2) {
+            s_y[i][tid] = y;
+        } else {
+            v_out[(int64_t) (t0 + i) * v_out_st + (v_into_mixed ? c : lc)] = y;
+        }
+#pragma unroll
+        for (int j = 0; j < ns; ++j) {
+            win[j] = win[j + 1];
+        }
+    }
+
+    if (bid_t == 0) {
+        for (int k = 0; k < n_dst; ++k) {
+            float * d = out.d[k] + (int64_t) c * ns;
+            const int s = out.s_idx[k];
+#pragma unroll
+            for (int p = 0; p < ns; ++p) {
+                const int pos = s + p;
+                if (pos < ns) {
+                    float val = 0.0f;
+#pragma unroll
+                    for (int q = 0; q < ns; ++q) {
+                        val = (pos == q) ? hist[q] : val;
+                    }
+                    d[p] = val;
+                } else {
+                    d[p] = src_p[(int64_t) (pos - ns) * src_st + lc];
+                }
+            }
+        }
+    }
+
+    if (region == 2) {
+        return;
+    }
+    __syncthreads();
+
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    float * __restrict__ o = (region == 0) ? q_out : k_out;
+    const int64_t out_st   = (region == 0) ? (int64_t) C_q : (int64_t) C_k;
+    for (int i = warp; i < n; i += D / WARP_SIZE) {
+        float sum_sq = s_y[i][lane] * s_y[i][lane];
+#pragma unroll
+        for (int col = lane + WARP_SIZE; col < D; col += WARP_SIZE) {
+            const float xi = s_y[i][col];
+            sum_sq = fmaf(xi, xi, sum_sq);
+        }
+        sum_sq = warp_reduce_sum(sum_sq);
+        const float sc = rsqrtf(sum_sq / (float) D + eps_rms) * qk_scale;
+        float * __restrict__ row = o + (int64_t) (t0 + i) * out_st + lc0;
+#pragma unroll
+        for (int col = lane; col < D; col += WARP_SIZE) {
+            row[col] = sc * s_y[i][col];
+        }
+    }
+}
+
+void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cuda_gdp_conv_front_args & a) {
+    const int64_t d_conv = a.w->ne[0];
+    const int64_t C_q    = a.q_proj->ne[0];
+    const int64_t C_k    = a.k_proj->ne[0];
+    const int64_t C_v    = a.v_proj->ne[0];
+    const int64_t C      = C_q + C_k + C_v;
+    const int64_t nt     = a.q_proj->ne[1];
+    GGML_ASSERT((d_conv == 3 || d_conv == 4) && C_q % GDN_CONV_FRONT_HEAD == 0 &&
+                C_k % GDN_CONV_FRONT_HEAD == 0 && C_v % GDN_CONV_FRONT_HEAD == 0);
+    GGML_ASSERT(a.w->ne[1] == C && a.n_dst >= 0 && a.n_dst <= GDN_CONV_FRONT_MAX_DST);
+
+    gdn_conv_front_dst out = {};
+    for (int k = 0; k < a.n_dst; ++k) {
+        out.d[k]     = a.dst[k];
+        out.s_idx[k] = a.s_idx[k];
+    }
+
+    const int64_t q_st     = (int64_t) (a.q_proj->nb[1] / sizeof(float));
+    const int64_t k_st     = (int64_t) (a.k_proj->nb[1] / sizeof(float));
+    const int64_t v_st     = (int64_t) (a.v_proj->nb[1] / sizeof(float));
+    const int64_t v_out_st = a.v_into_mixed ? (int64_t) (a.v_out->nb[1] / sizeof(float)) : C_v;
+
+    constexpr int TILE_T = 16;
+    const dim3 blocks((unsigned int) (C / GDN_CONV_FRONT_HEAD), (unsigned int) ((nt + TILE_T - 1) / TILE_T), 1);
+    cudaStream_t stream = ctx.stream();
+
+    if (d_conv == 4) {
+        gdp_conv_front_f32<4, TILE_T><<<blocks, GDN_CONV_FRONT_HEAD, 0, stream>>>(
+            (const float *) a.q_proj->data, q_st,
+            (const float *) a.k_proj->data, k_st,
+            (const float *) a.v_proj->data, v_st,
+            (const char *) a.states->data, a.states->nb[0], a.states->nb[1],
+            (const float *) a.w->data, a.w->nb[1] / sizeof(float),
+            (float *) a.q_out->data, (float *) a.k_out->data, (float *) a.v_out->data, v_out_st, a.v_into_mixed,
+            (int) C_q, (int) C_k, (int) C_v, (int) nt, a.eps_rms, a.qk_scale, a.n_dst, out);
+    } else {
+        gdp_conv_front_f32<3, TILE_T><<<blocks, GDN_CONV_FRONT_HEAD, 0, stream>>>(
+            (const float *) a.q_proj->data, q_st,
+            (const float *) a.k_proj->data, k_st,
+            (const float *) a.v_proj->data, v_st,
+            (const char *) a.states->data, a.states->nb[0], a.states->nb[1],
+            (const float *) a.w->data, a.w->nb[1] / sizeof(float),
+            (float *) a.q_out->data, (float *) a.k_out->data, (float *) a.v_out->data, v_out_st, a.v_into_mixed,
+            (int) C_q, (int) C_k, (int) C_v, (int) nt, a.eps_rms, a.qk_scale, a.n_dst, out);
+    }
+}

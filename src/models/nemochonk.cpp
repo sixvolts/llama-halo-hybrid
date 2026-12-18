@@ -462,6 +462,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
+    auto * v_arg = (t == 1) ? value : ggml_cont_4d(ctx0, value, v, h, t*r, s);
+    // Keep q, k, and (when t > 1) v_arg strictly consecutive right after mixed so CUDA fuses
+    // concat(q,k,v) + conv_state + ssm_conv + silu + l2_norm(q,k) + v_pack into a single launch.
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, k);
+    if (t > 1) {
+        ggml_build_forward_expand(gf, v_arg);
+    }
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha_raw, l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     // keep beta sigmoid immediately after gdn_gate (ADD->SOFTPLUS->MUL) so CUDA fuses both into one launch
@@ -486,7 +494,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, compact_qg ? t : t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            t == 1 ? value : ggml_cont_4d(ctx0, value, v, h, t*r, s),
+            v_arg,
             ggml_reshape_4d(ctx0, g,     1, h, compact_qg ? t : t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);

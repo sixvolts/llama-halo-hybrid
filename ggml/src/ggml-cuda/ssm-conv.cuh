@@ -45,6 +45,26 @@ void ggml_cuda_op_gdn_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
 // last d_conv-1 of the batch.
 void ggml_cuda_op_gdn_conv_front_tiles(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_front_args & args, int tile);
 
+// halo-hybrid: fused NemoChonk GDP conv front (decode, MTP verify, AND prefill) as one launch:
+// concat(q_proj, k_proj, v_proj) + concat(states, x^T) + K*cpy(slots) + ssm_conv + silu + l2_norm(q) + l2_norm(k) + v_pack.
+struct ggml_cuda_gdp_conv_front_args {
+    const ggml_tensor * q_proj;       // [C_q, nt]
+    const ggml_tensor * k_proj;       // [C_k, nt]
+    const ggml_tensor * v_proj;       // [C_v, nt]
+    const ggml_tensor * states;       // [d_conv-1, C, 1]
+    const ggml_tensor * w;            // [d_conv, C]
+    ggml_tensor       * q_out;        // contiguous [128, H_q, 1, nt]  (C_q = 128*H_q)
+    ggml_tensor       * k_out;        // contiguous [128, H_k, r, nt]  (C_k = 128*H_k*r)
+    ggml_tensor       * v_out;        // contiguous v_cont [C_v, nt] if !v_into_mixed, else mixed [C, nt]
+    bool                v_into_mixed; // true at nt == 1 when v is read as a view into mixed at offset C_q + C_k
+    float               eps_rms;
+    float               qk_scale;
+    int                 n_dst;
+    float             * dst[GDN_CONV_FRONT_MAX_DST];
+    int                 s_idx[GDN_CONV_FRONT_MAX_DST];
+};
+void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cuda_gdp_conv_front_args & args);
+
 #include "unary.cuh"
 
 // conv taps + SiLU and the l2 scale of one 128-wide head row, shared by the conv front kernels and the GEMM epilogue so
