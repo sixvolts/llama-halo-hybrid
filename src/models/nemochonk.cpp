@@ -248,6 +248,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        ggml_build_forward_expand(gf, update);
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));

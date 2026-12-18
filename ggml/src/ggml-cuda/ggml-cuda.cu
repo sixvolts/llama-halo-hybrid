@@ -4170,7 +4170,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT) {
-        int skip = ggml_cuda_try_fuse_qsa_score(cuda_ctx, cgraph, i);
+        int skip = ggml_cuda_try_fuse_hc_stream_read(cuda_ctx, cgraph, i);
+        if (skip == 0) {
+            skip = ggml_cuda_try_fuse_hc_stream_write(cuda_ctx, cgraph, i);
+        }
+        if (skip == 0) {
+            skip = ggml_cuda_try_fuse_qsa_score(cuda_ctx, cgraph, i);
+        }
         if (skip == 0) {
             skip = ggml_cuda_try_fuse_kda_gate(cuda_ctx, cgraph, i);
         }

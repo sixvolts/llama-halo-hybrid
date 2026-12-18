@@ -989,3 +989,211 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_dsv4_hc_mix_fused(ctx, dst, nullptr, nullptr, nullptr, true);
 }
+
+// ============================================================================
+// Small-stream hyper-connection read+RMSNorm and write (e.g. NemoChonk S=3)
+// ============================================================================
+
+template <int S, int BLOCK_SIZE, int MAX_PER_THREAD>
+static __global__ void __launch_bounds__(BLOCK_SIZE) hc_stream_read_rms_norm_f32(
+        const float * __restrict__ weights,
+        const float * __restrict__ streams,
+        const float * __restrict__ norm_w,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8,
+        int n_embd,
+        float eps) {
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    float w[S];
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+        w[s] = weights[s];
+    }
+
+    const float * __restrict__ st_tok = streams + (int64_t) tok * n_embd * S;
+    float * __restrict__ out_tok      = dst     + (int64_t) tok * n_embd;
+
+    float sum_sq = 0.0f;
+    if (n_embd <= BLOCK_SIZE * MAX_PER_THREAD) {
+        float vals[MAX_PER_THREAD];
+        int it = 0;
+        for (int j = tid; j < n_embd; j += BLOCK_SIZE) {
+            const float * p = st_tok + j * S;
+            float v = 0.0f;
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                v += w[s] * p[s];
+            }
+            vals[it++] = v;
+            sum_sq += v * v;
+        }
+
+        sum_sq = warp_reduce_sum(sum_sq);
+        __shared__ float smem[BLOCK_SIZE / WARP_SIZE];
+        const int wid  = tid / WARP_SIZE;
+        const int lane = tid % WARP_SIZE;
+        if (lane == 0) {
+            smem[wid] = sum_sq;
+        }
+        __syncthreads();
+        float total = (tid < BLOCK_SIZE / WARP_SIZE) ? smem[tid] : 0.0f;
+        if (wid == 0) {
+            total = warp_reduce_sum(total);
+            if (lane == 0) {
+                smem[0] = rsqrtf(total / (float) n_embd + eps);
+            }
+        }
+        __syncthreads();
+        const float inv_rms = smem[0];
+
+        it = 0;
+        for (int j = tid; j < n_embd; j += BLOCK_SIZE) {
+            const float out_v = vals[it++] * inv_rms * norm_w[j];
+            out_tok[j] = out_v;
+            if (q8) {
+                q8_side_store(q8, (int64_t) tok * n_embd + j, out_v);
+            }
+        }
+    } else {
+        for (int j = tid; j < n_embd; j += BLOCK_SIZE) {
+            const float * p = st_tok + j * S;
+            float v = 0.0f;
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                v += w[s] * p[s];
+            }
+            sum_sq += v * v;
+        }
+
+        sum_sq = warp_reduce_sum(sum_sq);
+        __shared__ float smem[BLOCK_SIZE / WARP_SIZE];
+        const int wid  = tid / WARP_SIZE;
+        const int lane = tid % WARP_SIZE;
+        if (lane == 0) {
+            smem[wid] = sum_sq;
+        }
+        __syncthreads();
+        float total = (tid < BLOCK_SIZE / WARP_SIZE) ? smem[tid] : 0.0f;
+        if (wid == 0) {
+            total = warp_reduce_sum(total);
+            if (lane == 0) {
+                smem[0] = rsqrtf(total / (float) n_embd + eps);
+            }
+        }
+        __syncthreads();
+        const float inv_rms = smem[0];
+
+        for (int j = tid; j < n_embd; j += BLOCK_SIZE) {
+            const float * p = st_tok + j * S;
+            float v = 0.0f;
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                v += w[s] * p[s];
+            }
+            const float out_v = v * inv_rms * norm_w[j];
+            out_tok[j] = out_v;
+            if (q8) {
+                q8_side_store(q8, (int64_t) tok * n_embd + j, out_v);
+            }
+        }
+    }
+}
+
+template <int S>
+static __global__ void hc_stream_write_f32(
+        const float * __restrict__ mix,
+        const float * __restrict__ streams,
+        const float * __restrict__ weights,
+        const float * __restrict__ update,
+        float * __restrict__ dst,
+        int64_t N) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N) {
+        return;
+    }
+
+    float m[S][S];
+    float w[S];
+#pragma unroll
+    for (int r = 0; r < S; ++r) {
+        w[r] = weights[r];
+#pragma unroll
+        for (int c = 0; c < S; ++c) {
+            m[r][c] = mix[r * S + c];
+        }
+    }
+
+    const float * __restrict__ sp = streams + idx * S;
+    float s_in[S];
+#pragma unroll
+    for (int c = 0; c < S; ++c) {
+        s_in[c] = sp[c];
+    }
+    const float u = update[idx];
+
+    float * __restrict__ dp = dst + idx * S;
+#pragma unroll
+    for (int r = 0; r < S; ++r) {
+        float acc = w[r] * u;
+#pragma unroll
+        for (int c = 0; c < S; ++c) {
+            acc += m[r][c] * s_in[c];
+        }
+        dp[r] = acc;
+    }
+}
+
+void ggml_cuda_hc_stream_read_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * weights, const ggml_tensor * streams, const ggml_tensor * norm_w,
+        ggml_tensor * dst, float eps) {
+    const int S        = (int) weights->ne[0];
+    const int n_embd   = (int) dst->ne[0];
+    const int n_tokens = (int) dst->ne[1];
+    cudaStream_t stream = ctx.stream();
+
+    block_q8_1 * q8 = (n_embd % QK8_1 == 0 && ggml_is_contiguous(dst))
+        ? ggml_cuda_q8_side_reserve_rows(ctx, dst, n_embd, n_tokens, n_embd)
+        : nullptr;
+
+    constexpr int BLOCK = 1024;
+    const dim3 grid(n_tokens, 1, 1);
+    const dim3 block(BLOCK, 1, 1);
+    const float * w_d  = (const float *) weights->data;
+    const float * st_d = (const float *) streams->data;
+    const float * nw_d = (const float *) norm_w->data;
+    float * dst_d      = (float *) dst->data;
+
+    switch (S) {
+        case 2: hc_stream_read_rms_norm_f32<2, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, n_embd, eps); break;
+        case 3: hc_stream_read_rms_norm_f32<3, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, n_embd, eps); break;
+        case 4: hc_stream_read_rms_norm_f32<4, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, n_embd, eps); break;
+        default: GGML_ABORT("unsupported hc_stream S=%d", S);
+    }
+}
+
+void ggml_cuda_hc_stream_write(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mix, const ggml_tensor * streams,
+        const ggml_tensor * weights, const ggml_tensor * update,
+        ggml_tensor * dst) {
+    const int S     = (int) mix->ne[0];
+    const int64_t N = streams->ne[1];
+    cudaStream_t stream = ctx.stream();
+
+    constexpr int BLOCK = 256;
+    const dim3 grid((unsigned int) ((N + BLOCK - 1) / BLOCK), 1, 1);
+    const dim3 block(BLOCK, 1, 1);
+    const float * m_d  = (const float *) mix->data;
+    const float * st_d = (const float *) streams->data;
+    const float * w_d  = (const float *) weights->data;
+    const float * u_d  = (const float *) update->data;
+    float * dst_d      = (float *) dst->data;
+
+    switch (S) {
+        case 2: hc_stream_write_f32<2><<<grid, block, 0, stream>>>(m_d, st_d, w_d, u_d, dst_d, N); break;
+        case 3: hc_stream_write_f32<3><<<grid, block, 0, stream>>>(m_d, st_d, w_d, u_d, dst_d, N); break;
+        case 4: hc_stream_write_f32<4><<<grid, block, 0, stream>>>(m_d, st_d, w_d, u_d, dst_d, N); break;
+        default: GGML_ABORT("unsupported hc_stream S=%d", S);
+    }
+}

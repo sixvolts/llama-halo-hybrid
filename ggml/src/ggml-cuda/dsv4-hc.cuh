@@ -15,3 +15,12 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
 // halo-hybrid: allocates and zeroes ctx.hc_mix_scratch once (graph-compute start, before capture); the split
 // DSV4_HC_MIX kernel falls back to the one-block-per-token kernel while it is null
 void ggml_cuda_dsv4_hc_mix_scratch_init(ggml_backend_cuda_context & ctx);
+
+// halo-hybrid: fused small-stream (S <= 8, e.g. NemoChonk S=3) hyper-connection read+RMSNorm and write
+void ggml_cuda_hc_stream_read_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * weights, const ggml_tensor * streams, const ggml_tensor * norm_w,
+        ggml_tensor * dst, float eps);
+void ggml_cuda_hc_stream_write(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mix, const ggml_tensor * streams,
+        const ggml_tensor * weights, const ggml_tensor * update,
+        ggml_tensor * dst);
