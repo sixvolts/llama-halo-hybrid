@@ -1053,6 +1053,96 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
 
+// halo-hybrid: multi-column Q6_K x Q8_1 dot product for MMVQ ncols_dst > 1.
+// Hoists weight loads, 6-bit unpack, and d*scale out of the ncols_dst loop so Q6_K stays DRAM-bound at n=2..8.
+template <int ncols_dst, int rows_per_cuda_block>
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const int stride_col_y, const int kbx, const int iqs,
+    const int row_i, float (&tmp)[ncols_dst][rows_per_cuda_block]) {
+
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+
+    const int vl = get_int_b2(bq6_K->ql, iqs);
+    const int vh = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+
+    const float d = __half2float(bq6_K->d);
+    const int8_t * scales = bq6_K->scales + scale_offset;
+
+    int   vi[QR6_K];
+    float ds[QR6_K];
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
+        vi[i] = __vsub4((vil | vih), 0x20202020);
+        ds[i] = d * (float) scales[4*i];
+    }
+
+    const int y_iqs = iqs % QI8_1;
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * yj = bq8_1 + j * stride_col_y + bq8_offset;
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int u    = get_int_b4(yj[2*i].qs, y_iqs);
+            const float d8 = __low2float(yj[2*i].ds);
+            const int sumi = ggml_cuda_dp4a(vi[i], u, 0);
+            sumf = fmaf(ds[i] * d8, (float) sumi, sumf);
+        }
+        tmp[j][row_i] += sumf;
+    }
+}
+
+template <int ncols_dst>
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_ncols_1d(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const int stride_col_y, const int kbx, const int iqs,
+    float (&tmp)[ncols_dst]) {
+
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+
+    const int vl = get_int_b2(bq6_K->ql, iqs);
+    const int vh = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+
+    const float d = __half2float(bq6_K->d);
+    const int8_t * scales = bq6_K->scales + scale_offset;
+
+    int   vi[QR6_K];
+    float ds[QR6_K];
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
+        vi[i] = __vsub4((vil | vih), 0x20202020);
+        ds[i] = d * (float) scales[4*i];
+    }
+
+    const int y_iqs = iqs % QI8_1;
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * yj = bq8_1 + j * stride_col_y + bq8_offset;
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int u    = get_int_b4(yj[2*i].qs, y_iqs);
+            const float d8 = __low2float(yj[2*i].ds);
+            const int sumi = ggml_cuda_dp4a(vi[i], u, 0);
+            sumf = fmaf(ds[i] * d8, (float) sumi, sumf);
+        }
+        tmp[j] += sumf;
+    }
+}
+
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2
 

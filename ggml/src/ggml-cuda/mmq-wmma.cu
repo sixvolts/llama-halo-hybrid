@@ -771,7 +771,20 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         else          { MMQW_LAUNCH32(64, 128, 64, 2, 2, 1, 1); }
         return true;
     }
-    if (narrow && M <= 640 && GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    constexpr bool is_kq = (WT == GGML_TYPE_Q4_K || WT == GGML_TYPE_Q5_K || WT == GGML_TYPE_Q6_K);
+    if constexpr (is_kq) {
+        if (M < 128 && GGML_CUDA_CC_IS_RDNA4(cc)) {
+            const half * x16 = ggml_cuda_f16_side_find(ctx, src1);
+            if (x16 != nullptr) {
+                MMQW_LAUNCH16(16, 64, 64, 1, 2, 1, 1);
+            } else {
+                MMQW_LAUNCH32(16, 64, 64, 1, 2, 1, 1);
+            }
+            return true;
+        }
+    }
+    if (narrow && ((M <= 640 && GGML_CUDA_CC_IS_RDNA3(cc)) || (is_kq && M <= 768 && GGML_CUDA_CC_IS_RDNA4(cc)))) {
         // a producer-side f16 copy (the hc boundary's xn) is the conversion the f32 load does at the LDS store
         const half * x16 = ggml_cuda_f16_side_find(ctx, src1);
         if (x16 != nullptr) {
@@ -965,7 +978,8 @@ static bool mmqw_accepts(const ggml_backend_cuda_context & ctx, const ggml_tenso
     const int64_t K = src0->ne[0];
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
-    if (K % (kq ? 256 : 64) != 0 || N < 64 || M < 128 || M > (1 << 30) || N > (1 << 30)) {
+    const int64_t min_m = (kq && GGML_CUDA_CC_IS_RDNA4(cc)) ? 16 : 128;
+    if (K % (kq ? 256 : 64) != 0 || N < 64 || M < min_m || M > (1 << 30) || N > (1 << 30)) {
         return false;
     }
     return true;

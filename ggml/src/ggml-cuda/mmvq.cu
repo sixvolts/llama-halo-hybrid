@@ -927,15 +927,27 @@ static __global__ void mul_mat_vec_q(
             }
 #endif
 
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
+            if constexpr (type == GGML_TYPE_Q6_K && ncols_dst > 1) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    tmp[j][i] += vec_dot_q_cuda(
-                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    vec_dot_q6_K_q8_1_ncols<ncols_dst, rows_per_cuda_block>(
+                        vx, y + kby, stride_col_y, kbx_offset + i*stride_row_x + kbx, kqs, i, tmp);
                     if constexpr (has_fusion && with_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        vec_dot_q6_K_q8_1_ncols<ncols_dst, rows_per_cuda_block>(
+                            vgate, y + kby, stride_col_y, kbx_offset + i*stride_row_x + kbx, kqs, i, tmp_gate);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                    for (int i = 0; i < rows_per_cuda_block; ++i) {
+                        tmp[j][i] += vec_dot_q_cuda(
+                            vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        if constexpr (has_fusion && with_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
@@ -2180,10 +2192,15 @@ mul_mat_vec_q_group(const mmvq_group_args a, const void * __restrict__ vy,
         }
         for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
             const int kby = kbx * (qk/QK8_1);
+            if constexpr (type == GGML_TYPE_Q6_K && ncols_dst > 1) {
+                vec_dot_q6_K_q8_1_ncols_1d<ncols_dst>(a.vx[e],  y + kby, stride_col_y, row*a.stride_row[e] + kbx, kqs, tmp);
+                vec_dot_q6_K_q8_1_ncols_1d<ncols_dst>(a.vx2[e], y + kby, stride_col_y, row*a.stride_row[e] + kbx, kqs, tmp2);
+            } else {
 #pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                tmp[j]  += vec_dot_q_cuda(a.vx[e],  &y[j*stride_col_y + kby], row*a.stride_row[e] + kbx, kqs);
-                tmp2[j] += vec_dot_q_cuda(a.vx2[e], &y[j*stride_col_y + kby], row*a.stride_row[e] + kbx, kqs);
+                for (int j = 0; j < ncols_dst; ++j) {
+                    tmp[j]  += vec_dot_q_cuda(a.vx[e],  &y[j*stride_col_y + kby], row*a.stride_row[e] + kbx, kqs);
+                    tmp2[j] += vec_dot_q_cuda(a.vx2[e], &y[j*stride_col_y + kby], row*a.stride_row[e] + kbx, kqs);
+                }
             }
         }
 #pragma unroll
@@ -2199,9 +2216,13 @@ mul_mat_vec_q_group(const mmvq_group_args a, const void * __restrict__ vy,
     }
     for (int kbx = lane / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1);
+        if constexpr (type == GGML_TYPE_Q6_K && ncols_dst > 1) {
+            vec_dot_q6_K_q8_1_ncols_1d<ncols_dst>(a.vx[e], y + kby, stride_col_y, row*a.stride_row[e] + kbx, kqs, tmp);
+        } else {
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
-            tmp[j] += vec_dot_q_cuda(a.vx[e], &y[j*stride_col_y + kby], row*a.stride_row[e] + kbx, kqs);
+            for (int j = 0; j < ncols_dst; ++j) {
+                tmp[j] += vec_dot_q_cuda(a.vx[e], &y[j*stride_col_y + kby], row*a.stride_row[e] + kbx, kqs);
+            }
         }
     }
 #pragma unroll
