@@ -97,7 +97,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int64_t              step_stride = 1);
 };
 
 struct llm_build_rwkv6_base : public llm_graph_context {

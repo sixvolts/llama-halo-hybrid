@@ -213,7 +213,27 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    if (draft) {
+        const int64_t n_rows = model.output->ne[1];
+        const int64_t dv_n   = cparams.draft_vocab_prefix;
+        const int64_t dv_t   = std::min<int64_t>(std::max<int64_t>(cparams.draft_vocab_tail, dv_n), n_rows);
+        if (dv_n > 0 && dv_n < dv_t) {
+            ggml_tensor * w_pre = ggml_view_2d(ctx0, model.output, model.output->ne[0], dv_n, model.output->nb[1], 0);
+            ggml_tensor * logits = build_lora_mm(w_pre, x);
+            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, dv_t - dv_n, x->ne[1]);
+            pad = ggml_fill_inplace(ctx0, pad, -INFINITY);
+            logits = ggml_concat(ctx0, logits, pad, 0);
+            if (dv_t < n_rows) {
+                ggml_tensor * w_tail = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_rows - dv_t, model.output->nb[1], dv_t * model.output->nb[1]);
+                logits = ggml_concat(ctx0, logits, build_lora_mm(w_tail, x), 0);
+            }
+            res->t_logits = logits;
+        } else {
+            res->t_logits = build_lora_mm(model.output, x);
+        }
+    } else {
+        res->t_logits = build_lora_mm(model.output, x);
+    }
     cb(res->t_logits, "result_output", -1);
     ggml_build_forward_expand(gf, res->t_logits);
 }
@@ -416,7 +436,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
