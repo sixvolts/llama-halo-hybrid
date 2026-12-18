@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Export the NextN/MTP block (blk.<n_layer>) of a GGUF into a draft-only GGUF that borrows the target's
-token_embd/output/output_norm (halo loader: <arch>.nextn_shared_target_tensors = true). Pure Python, no numpy.
-usage: export_mtp.py <model.gguf, any shard of a split model, or a directory of its shards> <out.gguf>"""
+token_embd/output/output_norm (halo loader: <arch>.nextn_shared_target_tensors = true).
+usage: export_mtp.py <model.gguf, any shard of a split model, or a directory of its shards> <out.gguf>
+                      [--block-from mtp.gguf] [--quantize q8_0]
+--block-from takes the block's tensors from a file that ships the block alone (the Hy4-flash Maya set's
+Hy4-Flash-mtp-BF16.gguf, written for another engine: no vocabulary, the hy_v4_flash.* keys of the whole model);
+the model then only lends the vocabulary and the keys the block file lacks. --quantize uses libggml-base.so's
+ggml_bf16_to_fp32_row / ggml_quantize_chunk on the BF16 matrices; norms and other tensors stay as they are."""
 import argparse
+import ctypes
 import glob
 import os
 import re
@@ -18,6 +24,46 @@ TS = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 
       18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2),
       26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 39: (32, 17),
       40: (64, 36), 41: (128, 18), 42: (64, 18)}
+
+
+LONG_LIST = 4096  # a list of more values than this is a vocabulary's: not the block's
+T_Q8_0 = 8
+T_BF16 = 30
+
+
+def load_quantizer():
+    path = os.environ.get('GGML_LIB') or os.path.join(os.path.dirname(__file__), '..', '..', 'build', 'bin', 'libggml-base.so')
+    if not os.path.isfile(path):
+        raise SystemExit(f'{path}: libggml-base.so not found; set GGML_LIB or build the fork')
+    g = ctypes.CDLL(path)
+    g.ggml_bf16_to_fp32_row.argtypes = (ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_float), ctypes.c_int64)
+    g.ggml_quantize_chunk.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p,
+                                      ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p)
+    g.ggml_quantize_chunk.restype = ctypes.c_size_t
+    return g
+
+
+def write_q8_0(g, fi, src_off, ne0, nrows, out):
+    if ne0 % 32:
+        raise SystemExit(f'Q8_0 needs a row length divisible by 32, got {ne0}')
+    rows_chunk = max(1, 1_000_000 // ne0)
+    start = 0
+    fi.seek(src_off)
+    while start < nrows:
+        nr = min(rows_chunk, nrows - start)
+        n = nr*ne0
+        raw = fi.read(n*2)
+        if len(raw) != n*2:
+            raise SystemExit('truncated BF16 tensor')
+        src = (ctypes.c_uint16*n).from_buffer_copy(raw)
+        f32 = (ctypes.c_float*n)()
+        g.ggml_bf16_to_fp32_row(src, f32, n)
+        q8 = (ctypes.c_uint8*(nr*(ne0//32)*34))()
+        got = g.ggml_quantize_chunk(T_Q8_0, f32, q8, 0, nr, ne0, None)
+        if got != len(q8):
+            raise SystemExit(f'ggml_quantize_chunk wrote {got} of {len(q8)} bytes')
+        out.write(q8)
+        start += nr
 
 
 def read_gguf(path):
@@ -102,34 +148,69 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="the model GGUF, any shard of a split model, or a directory holding its shards")
     ap.add_argument("out", help="the draft GGUF to write")
+    ap.add_argument("--block-from", metavar="F",
+                    help="a GGUF that ships the block alone; the model then lends the vocabulary and the keys it lacks")
+    ap.add_argument("--quantize", choices=("q8_0",),
+                    help="quantize the block's BF16 matrices to Q8_0 with libggml-base")
     a = ap.parse_args()
+
+    def scalar(kv, key, default=None):
+        return next((v for k, t, v in kv if k == key), default)
 
     shards = shard_paths(a.src)
     if not shards:
         raise SystemExit(f"{a.src}: no GGUF files")
-    kv0, _, _, align, _ = read_gguf(shards[0])
-    n_layer_all = [v for k, t, v in kv0 if k.endswith('.block_count')][0]
-    n_nextn = next((v for k, t, v in kv0 if k.endswith('.nextn_predict_layers')), 0)
-    if n_nextn == 0:
-        raise SystemExit(f"{shards[0]}: no nextn_predict_layers; the model has no MTP block")
-    arch = [v for k, t, v in kv0 if k == 'general.architecture'][0].decode()
-    prefix = f'blk.{n_layer_all - n_nextn}.'
-    print(f"arch {arch}, block_count {n_layer_all}, nextn {n_nextn}: exporting {prefix}*")  # noqa: NP100
+    kv_model, _, _, align, _ = read_gguf(shards[0])
+    arch = scalar(kv_model, 'general.architecture').decode()
+    n_nextn = scalar(kv_model, f'{arch}.nextn_predict_layers', 0)
 
-    # tensors of the block, from every shard
+    # the block's tensors: every shard of the model, or the block file alone
     picked = []
-    for path in shards:
-        kv, tensors, data_start, al, f = read_gguf(path)
+    if a.block_from:
+        kv_block, tensors, data_start, align_block, _ = read_gguf(a.block_from)
+        if scalar(kv_block, 'general.architecture').decode() != arch:
+            raise SystemExit(f"{a.block_from}: not a {arch} file")
+        n_layer_all, n_nextn = scalar(kv_block, f'{arch}.block_count'), scalar(kv_block, f'{arch}.nextn_predict_layers', 0)
+        if n_nextn != 1 or n_layer_all - n_nextn != scalar(kv_model, f'{arch}.block_count'):
+            raise SystemExit(f"{a.block_from}: block {n_layer_all - n_nextn} of {n_layer_all} is not the block after " 
+                             f"block {scalar(kv_model, f'{arch}.block_count') - 1} of {shards[0]}")
+        align = align_block
         for name, dims, ty, off in tensors:
-            if name.startswith(prefix):
-                picked.append((name, dims, ty, path, data_start + off))
+            if name.startswith(f'blk.{n_layer_all - n_nextn}.'):
+                picked.append((name, dims, ty, a.block_from, data_start + off))
+        if any(not name.startswith(f'blk.{n_layer_all - n_nextn}.') for name, *_ in tensors):
+            raise SystemExit(f"{a.block_from}: not the block alone")
+    else:
+        n_layer_all = scalar(kv_model, f'{arch}.block_count')
+        for path in shards:
+            kv, tensors, data_start, al, f = read_gguf(path)
+            for name, dims, ty, off in tensors:
+                if name.startswith(f'blk.{n_layer_all - n_nextn}.'):
+                    picked.append((name, dims, ty, path, data_start + off))
+    if n_nextn == 0:
+        raise SystemExit(f"{shards[0]}: no {arch}.nextn_predict_layers; the model has no MTP block")
     if not picked:
-        raise SystemExit(f"{a.src}: no {prefix}* tensors")
+        raise SystemExit(f"{a.src}: no blk.{n_layer_all - n_nextn}.* tensors")
+    print(f"arch {arch}, block_count {n_layer_all}, nextn {n_nextn}: exporting blk.{n_layer_all - n_nextn}.*")  # noqa: NP100
     print("tensors:", len(picked), "bytes:", sum(nbytes(n, d, t) for n, d, t, _, _ in picked) // 1000000, "MB")  # noqa: NP100
 
-    # metadata: copy, drop split.*, add the shared flag
-    out_kv = [(k, t, v) for k, t, v in kv0 if not k.startswith('split.')]
+    # metadata: the model's, drop split.*, add the shared flag. A block file declares the whole stack's keys
+    # (block_count, nextn_predict_layers, the per-layer lists): those and its names replace the model's; the
+    # vocabulary and the vocabulary-length lists stay the model's
+    out_kv = [(k, t, v) for k, t, v in kv_model if not k.startswith('split.')]
+    if a.block_from:
+        block = [(k, t, v) for k, t, v in kv_block
+                 if k in ('general.name', 'general.description')
+                 or (k.startswith(arch + '.') and not (t == T_ARR and len(v[1]) > LONG_LIST))]
+        for k, t, v in block:
+            out_kv = [e for e in out_kv if e[0] != k] + [(k, t, v)]
     out_kv.append((f'{arch}.nextn_shared_target_tensors', T_BOOL, True))
+    quantize = a.quantize == 'q8_0'
+    g = load_quantizer() if quantize else None
+    if quantize:
+        out_kv = [(k, T_U32, T_Q8_0) if k == 'general.file_type' else (k, t, v) for k, t, v in out_kv]
+        if not any(k == 'general.file_type' for k, _, _ in out_kv):
+            out_kv.append(('general.file_type', T_U32, T_Q8_0))
     hdr = GGUF_MAGIC + struct.pack('<IQQ', 3, len(picked), len(out_kv))
     for k, t, v in out_kv:
         hdr += wstr(k.encode()) + struct.pack('<I', t) + wval(t, v)
@@ -137,29 +218,36 @@ def main():
     infos = b''
     layout = []
     for name, dims, ty, path, src_off in picked:
-        infos += wstr(name.encode()) + struct.pack('<I', len(dims)) + b''.join(struct.pack('<Q', d) for d in dims) + struct.pack('<IQ', ty, off)
-        n = nbytes(name, dims, ty)
-        layout.append((path, src_off, n, off))
+        qty = T_Q8_0 if quantize and ty == T_BF16 else ty
+        infos += wstr(name.encode()) + struct.pack('<I', len(dims)) + b''.join(struct.pack('<Q', d) for d in dims) + struct.pack('<IQ', qty, off)
+        n = nbytes(name, dims, qty)
+        layout.append((path, src_off, n, off, ty, dims))
         off = (off + n + align - 1) // align * align
     hdr += infos
     data_start = (len(hdr) + align - 1) // align * align
     with open(a.out, 'wb') as o:
         o.write(hdr)
         o.write(b'\0' * (data_start - len(hdr)))
-        for path, src_off, n, dst in layout:
+        for path, src_off, n, dst, ty, dims in layout:
             o.seek(data_start + dst)
-            f = open(path, 'rb')
-            f.seek(src_off)
-            left = n
-            while left > 0:
-                chunk = f.read(min(left, 64 << 20))
-                if not chunk:
-                    raise SystemExit(f"{path}: truncated tensor data")
-                o.write(chunk)
-                left -= len(chunk)
+            with open(path, 'rb') as f:
+                if quantize and ty == T_BF16:
+                    nrows = 1
+                    for d in dims[1:]:
+                        nrows *= d
+                    write_q8_0(g, f, src_off, dims[0], nrows, o)
+                else:
+                    f.seek(src_off)
+                    left = n
+                    while left > 0:
+                        chunk = f.read(min(left, 64 << 20))
+                        if not chunk:
+                            raise SystemExit(f"{path}: truncated tensor data")
+                        o.write(chunk)
+                        left -= len(chunk)
         o.truncate(data_start + off)
     print("wrote", a.out, os.path.getsize(a.out) // 1000000, "MB")  # noqa: NP100
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -1028,6 +1028,193 @@ std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtm
     return result;
 }
 
+// A cached prompt's tokens may spell the same text as the new prompt with different ids:
+// a sampled sequence such as '.' + '\n\n' re-tokenizes as one '.\n\n' token. Match the
+// cached pieces against the prompt text instead of its token ids, so the KV prefix stays
+// valid (llama.cpp issue 16632). A token with an empty piece is only accepted as the
+// leading BOS; any other empty piece ends the match.
+static bool cached_text_prefix(
+        const llama_vocab * vocab,
+        const llama_tokens & cached,
+        const std::string & text,
+        size_t & n_chars,
+        llama_tokens & prefix) {
+    n_chars = 0;
+    prefix.clear();
+
+    size_t i = 0;
+    if (i < cached.size() && cached[i] == llama_vocab_bos(vocab) && llama_vocab_get_add_bos(vocab)) {
+        prefix.push_back(cached[i]);
+        // Some chat templates include the BOS marker in the rendered text; others rely on
+        // the tokenizer adding it. Only consume characters when the text actually has it.
+        const std::string bos_piece = common_token_to_piece(vocab, cached[i], true);
+        if (!bos_piece.empty() && text.compare(0, bos_piece.size(), bos_piece) == 0) {
+            n_chars += bos_piece.size();
+        }
+        ++i;
+    }
+
+    for (; i < cached.size(); ++i) {
+        const llama_token token = cached[i];
+        if (token == LLAMA_TOKEN_NULL) {
+            break;
+        }
+        const std::string piece = common_token_to_piece(vocab, token, true);
+        if (piece.empty() || n_chars + piece.size() > text.size()) {
+            break;
+        }
+        if (text.compare(n_chars, piece.size(), piece) != 0) {
+            break;
+        }
+        prefix.push_back(token);
+        n_chars += piece.size();
+    }
+
+    return !prefix.empty() && n_chars > 0;
+}
+
+server_tokens tokenize_with_cache(
+        const llama_vocab * vocab,
+        const std::string & text,
+        const std::vector<llama_tokens> & cached_list,
+        bool add_special,
+        bool parse_special,
+        size_t * matched_chars) {
+    if (matched_chars) {
+        *matched_chars = 0;
+    }
+
+    llama_tokens best_prefix;
+    size_t best_chars = 0;
+
+    for (const auto & cached : cached_list) {
+        size_t n_chars = 0;
+        llama_tokens prefix;
+        if (cached_text_prefix(vocab, cached, text, n_chars, prefix) && n_chars > best_chars) {
+            best_chars = n_chars;
+            best_prefix = std::move(prefix);
+        }
+    }
+
+    if (best_prefix.empty()) {
+        if (matched_chars) {
+            *matched_chars = best_chars;
+        }
+        return server_tokens(common_tokenize(vocab, text, add_special, parse_special), false);
+    }
+
+    if (matched_chars) {
+        *matched_chars = best_chars;
+    }
+
+    const bool cached_bos = !best_prefix.empty() && best_prefix.front() == llama_vocab_bos(vocab);
+
+    // Fast path: tokenize only the text after the reused prefix. A tokenizer that prepends a
+    // space to a substring fails the detokenize check and falls through to the full-text path.
+    if (cached_bos == llama_vocab_get_add_bos(vocab)) {
+        llama_tokens tokens = best_prefix;
+        const std::string remainder = text.substr(best_chars);
+        const llama_tokens tail = common_tokenize(vocab, remainder, false, parse_special);
+        tokens.insert(tokens.end(), tail.begin(), tail.end());
+
+        // The cached pieces were checked against the prompt text above; only the tail needs
+        // the detokenize check. A tokenizer that prepends a space to a substring fails here
+        // and falls through to the full-text path.
+        if (common_detokenize(vocab, tail, true) == remainder) {
+            return server_tokens(tokens, false);
+        }
+    }
+
+    const llama_tokens normal = common_tokenize(vocab, text, add_special, parse_special);
+
+    const bool normal_bos = !normal.empty() && normal.front() == llama_vocab_bos(vocab);
+    if (cached_bos != normal_bos) {
+        if (matched_chars) {
+            *matched_chars = 0;
+        }
+        return server_tokens(normal, false);
+    }
+
+    // Cumulative character positions of the tokens after any leading BOS. Only positions
+    // that exist in both tokenizations are safe boundaries: the cached prefix and the normal
+    // tail must meet on the same text offset, or the prompt changes under the model.
+    std::vector<std::pair<size_t, size_t>> cached_cum; // (chars, token index)
+    std::vector<std::pair<size_t, size_t>> normal_cum;
+
+    size_t n_chars = 0;
+    for (size_t i = cached_bos ? 1 : 0; i < best_prefix.size(); ++i) {
+        const std::string piece = common_token_to_piece(vocab, best_prefix[i], true);
+        if (piece.empty()) {
+            break;
+        }
+        n_chars += piece.size();
+        cached_cum.emplace_back(n_chars, i);
+    }
+
+    n_chars = 0;
+    for (size_t i = normal_bos ? 1 : 0; i < normal.size(); ++i) {
+        const std::string piece = common_token_to_piece(vocab, normal[i], true);
+        if (piece.empty()) {
+            break;
+        }
+        n_chars += piece.size();
+        normal_cum.emplace_back(n_chars, i);
+    }
+
+    size_t cut_chars = 0;
+    size_t cut_cached = 0;
+    size_t cut_normal = 0;
+    size_t i = 0;
+    size_t j = 0;
+    while (i < cached_cum.size() && j < normal_cum.size()) {
+        if (cached_cum[i].first == normal_cum[j].first) {
+            if (cached_cum[i].first <= best_chars) {
+                cut_chars  = cached_cum[i].first;
+                cut_cached = cached_cum[i].second;
+                cut_normal = normal_cum[j].second;
+            }
+            ++i;
+            ++j;
+        } else if (cached_cum[i].first < normal_cum[j].first) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+
+    if (cut_chars == 0) {
+        if (matched_chars) {
+            *matched_chars = 0;
+        }
+        return server_tokens(normal, false);
+    }
+
+    llama_tokens tokens(best_prefix.begin(), best_prefix.begin() + cut_cached + 1);
+    tokens.insert(tokens.end(), normal.begin() + cut_normal + 1, normal.end());
+
+    llama_tokens text_tokens = tokens;
+    if (cached_bos) {
+        const std::string bos_piece = common_token_to_piece(vocab, best_prefix.front(), true);
+        const bool text_has_bos = !bos_piece.empty() && text.compare(0, bos_piece.size(), bos_piece) == 0;
+        if (!text_has_bos) {
+            text_tokens.erase(text_tokens.begin());
+        }
+    }
+    if (common_detokenize(vocab, text_tokens, true) != text) {
+        if (matched_chars) {
+            *matched_chars = 0;
+        }
+        return server_tokens(normal, false);
+    }
+
+    if (matched_chars) {
+        *matched_chars = cut_chars;
+    }
+
+    return server_tokens(tokens, false);
+}
+
+
 //
 // OAI utils
 //

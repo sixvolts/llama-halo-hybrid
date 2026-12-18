@@ -416,6 +416,12 @@ void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RE
     }
 }
 
+void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, ggml_fp8_e4m3_t * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i].bits = ggml_fp32_to_f8_e4m3(x[i]);
+    }
+}
+
 void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK1_0;
 
@@ -608,6 +614,50 @@ void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_REST
                 yb[j + qk_sub/2] = v1*d;
             }
         }
+    }
+}
+
+// OCP FP8 E4M3 (rev. 1.1, the values ggml_f8_e4m3_to_fp32 produces): 0x7F and 0xFF are NaN. A lookup per code
+// instead of a per-value ldexpf: the scalar conversion costs ~5.5 ns per value on a Zen 5 (a 96-value row 543 ns
+// against 15 ns for q8_0), and CPU get_rows and the lazy row gathers of the n-gram tables go through this function.
+static const float ggml_table_f32_e4m3[256] = {
+            0.0, 0.001953125,  0.00390625, 0.005859375,   0.0078125, 0.009765625,  0.01171875, 0.013671875,
+       0.015625, 0.017578125,  0.01953125, 0.021484375,   0.0234375, 0.025390625,  0.02734375, 0.029296875,
+        0.03125,  0.03515625,   0.0390625,  0.04296875,    0.046875,  0.05078125,   0.0546875,  0.05859375,
+         0.0625,   0.0703125,    0.078125,   0.0859375,     0.09375,   0.1015625,    0.109375,   0.1171875,
+          0.125,    0.140625,     0.15625,    0.171875,      0.1875,    0.203125,     0.21875,    0.234375,
+           0.25,     0.28125,      0.3125,     0.34375,       0.375,     0.40625,      0.4375,     0.46875,
+            0.5,      0.5625,       0.625,      0.6875,        0.75,      0.8125,       0.875,      0.9375,
+            1.0,       1.125,        1.25,       1.375,         1.5,       1.625,        1.75,       1.875,
+            2.0,        2.25,         2.5,        2.75,         3.0,        3.25,         3.5,        3.75,
+            4.0,         4.5,         5.0,         5.5,         6.0,         6.5,         7.0,         7.5,
+            8.0,         9.0,        10.0,        11.0,        12.0,        13.0,        14.0,        15.0,
+           16.0,        18.0,        20.0,        22.0,        24.0,        26.0,        28.0,        30.0,
+           32.0,        36.0,        40.0,        44.0,        48.0,        52.0,        56.0,        60.0,
+           64.0,        72.0,        80.0,        88.0,        96.0,       104.0,       112.0,       120.0,
+          128.0,       144.0,       160.0,       176.0,       192.0,       208.0,       224.0,       240.0,
+          256.0,       288.0,       320.0,       352.0,       384.0,       416.0,       448.0,         NAN,
+           -0.0, -0.001953125, -0.00390625, -0.005859375,  -0.0078125, -0.009765625, -0.01171875, -0.013671875,
+      -0.015625, -0.017578125, -0.01953125, -0.021484375,  -0.0234375, -0.025390625, -0.02734375, -0.029296875,
+       -0.03125, -0.03515625,  -0.0390625, -0.04296875,   -0.046875, -0.05078125,  -0.0546875, -0.05859375,
+        -0.0625,  -0.0703125,   -0.078125,  -0.0859375,    -0.09375,  -0.1015625,   -0.109375,  -0.1171875,
+         -0.125,   -0.140625,    -0.15625,   -0.171875,     -0.1875,   -0.203125,    -0.21875,   -0.234375,
+          -0.25,    -0.28125,     -0.3125,    -0.34375,      -0.375,    -0.40625,     -0.4375,    -0.46875,
+           -0.5,     -0.5625,      -0.625,     -0.6875,       -0.75,     -0.8125,      -0.875,     -0.9375,
+           -1.0,      -1.125,       -1.25,      -1.375,        -1.5,      -1.625,       -1.75,      -1.875,
+           -2.0,       -2.25,        -2.5,       -2.75,        -3.0,       -3.25,        -3.5,       -3.75,
+           -4.0,        -4.5,        -5.0,        -5.5,        -6.0,        -6.5,        -7.0,        -7.5,
+           -8.0,        -9.0,       -10.0,       -11.0,       -12.0,       -13.0,       -14.0,       -15.0,
+          -16.0,       -18.0,       -20.0,       -22.0,       -24.0,       -26.0,       -28.0,       -30.0,
+          -32.0,       -36.0,       -40.0,       -44.0,       -48.0,       -52.0,       -56.0,       -60.0,
+          -64.0,       -72.0,       -80.0,       -88.0,       -96.0,      -104.0,      -112.0,      -120.0,
+         -128.0,      -144.0,      -160.0,      -176.0,      -192.0,      -208.0,      -224.0,      -240.0,
+         -256.0,      -288.0,      -320.0,      -352.0,      -384.0,      -416.0,      -448.0,         NAN,
+};
+
+void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = ggml_table_f32_e4m3[x[i].bits];
     }
 }
 
@@ -2309,6 +2359,12 @@ size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_nvfp4_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_NVFP4, n_per_row);
+}
+
+size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_f8_e4m3_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_F8_E4M3, n_per_row);
 }
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
@@ -5534,9 +5590,19 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_NVFP4:
             {
-                // UE4M3 scales are uint8_t — all byte values are valid
+                // TODO: validate each unsigned E4M3 scale; NaN encodings and scales with the sign bit set are invalid.
                 GGML_UNUSED(data);
                 GGML_UNUSED(nb);
+            } break;
+        case GGML_TYPE_F8_E4M3:
+            {
+                const ggml_fp8_e4m3_t * q = (const ggml_fp8_e4m3_t *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if ((q[i].bits & 0x7F) == 0x7F) {
+                        fprintf(stderr, "%s: found NaN at index %zu in row of %zu F8_E4M3 values\n", __func__, i, nb);
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_Q2_K:
             {

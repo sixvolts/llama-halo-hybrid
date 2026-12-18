@@ -574,6 +574,16 @@ struct llama_layer {
     // glm5-next k-pool indexer
     struct ggml_tensor * indexer_kpool_gate = nullptr;
     struct ggml_tensor * indexer_kpool_ape  = nullptr;
+    // hy_v4_flash: what the k-pool pools
+    struct ggml_tensor * indexer_kpool_value = nullptr;
+
+    // hy_v4_flash Engram: bias, per-head norm, scale and offset
+    struct ggml_tensor * engram_kv          = nullptr;
+    struct ggml_tensor * engram_gate        = nullptr;
+    struct ggml_tensor * engram_kv_b        = nullptr;
+    struct ggml_tensor * engram_lookup_norm = nullptr;
+    struct ggml_tensor * engram_pre_gamma   = nullptr;
+    struct ggml_tensor * engram_hc_scale    = nullptr;
 
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
@@ -654,6 +664,9 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+    const llama_vocab * vocab_shared = nullptr;
+
+    const llama_vocab & get_vocab() const { return vocab_shared ? *vocab_shared : vocab; }
 
     // per-tensor activation precision policy
     llama_prec_policy prec_policy;
@@ -682,6 +695,33 @@ struct llama_model {
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
+
+    // hy_v4_flash_dfly2: fusion, hidden correction, confidence and final norm
+    struct ggml_tensor * dfly2_fuse_enorm  = nullptr;
+    struct ggml_tensor * dfly2_fuse_hnorm  = nullptr;
+    struct ggml_tensor * dfly2_fuse_eh     = nullptr;
+    struct ggml_tensor * dfly2_fuse_gate   = nullptr;
+    struct ggml_tensor * dfly2_corr_hnorm  = nullptr;
+    struct ggml_tensor * dfly2_corr_enorm  = nullptr;
+    struct ggml_tensor * dfly2_corr_gate   = nullptr;
+    struct ggml_tensor * dfly2_corr_up     = nullptr;
+    struct ggml_tensor * dfly2_corr_down   = nullptr;
+    struct ggml_tensor * dfly2_final_norm  = nullptr;
+    struct ggml_tensor * dfly2_conf_w      = nullptr;
+    struct ggml_tensor * dfly2_conf_b      = nullptr;
+    // DFly2-B6 attentive correction
+    struct ggml_tensor * dfly2_ac_q_in         = nullptr;
+    struct ggml_tensor * dfly2_ac_q_a_norm     = nullptr;
+    struct ggml_tensor * dfly2_ac_q_b          = nullptr;
+    struct ggml_tensor * dfly2_ac_kv_in        = nullptr;
+    struct ggml_tensor * dfly2_ac_kv_a_norm    = nullptr;
+    struct ggml_tensor * dfly2_ac_kv_b         = nullptr;
+    struct ggml_tensor * dfly2_ac_o            = nullptr;
+    struct ggml_tensor * dfly2_ac_sinks        = nullptr;
+    struct ggml_tensor * dfly2_ac_block_gate      = nullptr;
+    struct ggml_tensor * dfly2_ac_block_gate_bias = nullptr;
+    struct ggml_tensor * dfly2_ac_block_rel_bias  = nullptr;
+    struct ggml_tensor * dfly2_ac_block_sink      = nullptr;
 
     // hrm-text initial low-cycle state
     struct ggml_tensor * hrm_z_l_init = nullptr;
@@ -764,6 +804,11 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // Engram: token id -> id of its normalized form, hashed into the n-grams
+    std::vector<int32_t> engram_token_map;
+    // hy_v4_flash: n_modules*ngram_size hash multipliers, more than hparams.ple_layer_multipliers holds
+    std::vector<uint64_t> engram_multipliers;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -828,6 +873,22 @@ struct llama_model {
     // `pending`: the ubatch is not applied to mctx yet (see llama_kv_cache::get_prev_tokens_pending). Default: none
     virtual void prefetch_inputs(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, bool pending) const {
         GGML_UNUSED(ubatch); GGML_UNUSED(mctx); GGML_UNUSED(pending);
+    }
+
+    // a reservation for the widest graph of a class (llama_context::ensure_lane_plan) has to know
+    // where the graph shape changes with the cache fill and the row count. Both default to nowhere.
+
+    // the first cache fill in cells at which the graph of a batch with n_tokens rows changes its shape above the
+    // fill n_kv of the batch at hand; 0 when there is none up to the reservation's range
+    virtual uint32_t kv_shape_bound(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_kv) const {
+        GGML_UNUSED(cparams); GGML_UNUSED(n_tokens); GGML_UNUSED(n_kv);
+        return 0;
+    }
+
+    // the widest row count whose graph has the shape of an n_tokens-row decode step (at most n_max_rows)
+    virtual uint32_t decode_shape_rows(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_max_rows) const {
+        GGML_UNUSED(cparams); GGML_UNUSED(n_tokens);
+        return n_max_rows;
     }
 
     // halo-hybrid: the same for a ubatch the caller expects to submit after the current batch (llama_prefetch_hint).
@@ -911,8 +972,8 @@ const char * llm_type_name(llm_type type);
     const int64_t n_embd_head_v  = hparams.n_embd_head_v();  GGML_UNUSED(n_embd_head_v); \
     const int64_t n_ff           = hparams.n_ff();           GGML_UNUSED(n_ff); \
     const int64_t n_embd_gqa     = n_embd_v_gqa;             GGML_UNUSED(n_embd_gqa); \
-    const int64_t n_vocab        = vocab.n_tokens();         GGML_UNUSED(n_vocab); \
-    const int64_t n_token_types  = vocab.n_token_types();    GGML_UNUSED(n_token_types); \
+    const int64_t n_vocab        = get_vocab().n_tokens();         GGML_UNUSED(n_vocab); \
+    const int64_t n_token_types  = get_vocab().n_token_types();    GGML_UNUSED(n_token_types); \
     const int64_t n_rot          = hparams.n_rot();          GGML_UNUSED(n_rot); \
     const int64_t n_expert       = hparams.n_expert;         GGML_UNUSED(n_expert); \
     const int64_t n_expert_used  = hparams.n_expert_used();  GGML_UNUSED(n_expert_used); \

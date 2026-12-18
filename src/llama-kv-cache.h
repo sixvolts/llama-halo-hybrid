@@ -114,7 +114,10 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+        // the first stream_cells of the cache stay on the card and every row is mirrored
+        // to a pinned host buffer (0 = the cache lives on the card only)
+                     uint32_t   stream_cells = 0);
 
     ~llama_kv_cache() = default;
 
@@ -128,6 +131,11 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+
+    llama_memory_context_ptr init_full_capped(uint32_t cap) override;
+
+    uint32_t get_reserve_cap(const llama_memory_context_i * like) const override;
+    uint32_t get_n_kv(const llama_memory_context_i * like) const override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -158,6 +166,14 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+
+    // KV streaming
+    bool     get_stream() const;
+    uint32_t get_stream_cells() const;   // cells kept on the card
+    uint32_t get_n_pad() const;
+    uint32_t get_stream_first() const;   // cells below this are valid on the card; 0 means every row is on the host
+    const void * get_stream_host(int32_t il) const;
+    size_t       get_stream_stride() const;
 
     bool get_has_shift() const;
 
@@ -220,11 +236,20 @@ public:
 
     // get views of the current state of the cache, cells [lo, lo + n_kv)
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t lo = 0) const;
+
+    // a layer's whole K storage as one row per cell across the streams: [n_embd_k_gqa, size * n_stream], for
+    // a reader outside the graph API that holds absolute cell indices (the DFly2 drafter)
+    ggml_tensor * get_k_all_cells(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t lo = 0) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+
+    // the host mirror is written always, the card rows only when the ubatch is fully
+    // card-resident. returns the nodes the graph has to expand, in order.
+    std::vector<ggml_tensor *> cpy_k_stream(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il,
+            bool card) const;
 
     // writes n_embd elements at element offset i_off, leaving the rest of the row untouched.
     // returns the ggml_set_rows result so a later gather chains off it as a real graph edge
@@ -289,6 +314,11 @@ public:
     void set_input_pos_kv    (ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t lo = 0) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
+    // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
+    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
 
@@ -322,6 +352,10 @@ private:
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
+
+        // KV streaming: the pinned host mirror, whole cache, one row per cell
+        ggml_tensor * k_host = nullptr;
+        std::vector<ggml_tensor *> k_host_stream;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -355,6 +389,16 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // KV streaming (see cpy_k_stream): cells below n_first are valid on the card, the rest on the host
+    uint32_t n_card = 0;
+    uint32_t n_first = 0;
+    bool     stream_started = false;
+    // the current ubatch's first host cell, fixed by apply_ubatch before the graph is built
+    uint32_t kv_first_cur = 0;
+
+    // rows of the host cache to the card after a restore or a K-shift
+    void sync_card_prefix();
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
@@ -441,6 +485,11 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv);
 
+    // ... of the first n_kv cells
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            uint32_t         n_kv);
+
     // used to create an update context
     llama_kv_cache_context(
             llama_kv_cache * kv,
@@ -496,6 +545,13 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
+    // the graphs' view of the cache split
+    bool         get_stream() const;
+    uint32_t     get_stream_first() const;   // cells below are on the card
+    bool         get_stream_card_write() const;  // this ubatch's rows fit the card prefix
+    const void * get_stream_host(int32_t il) const;
+    size_t       get_stream_stride() const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
     //   - k_cur  [n_embd_head_k, n_head_k, n_tokens]
@@ -503,6 +559,9 @@ public:
     //   - v_cur  [n_embd_head_v, n_head_v, n_tokens]
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
+
+    // host mirror + (when the ubatch is card-resident) card rows; the caller expands every returned node
+    std::vector<ggml_tensor *> cpy_k_stream(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_k_part(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il,
             int64_t n_embd, int64_t i_off) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
@@ -524,6 +583,8 @@ public:
     // halo-hybrid: per-cell position for ggml_kq_mask_build (-1: empty or not the ubatch's one sequence)
     void set_input_pos_kv    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, uint32_t kpool) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -569,6 +630,9 @@ private:
 
     // see llama_kv_cache::get_kv_window()
     uint32_t kv_lo = 0;
+
+    // a context capped at the stream prefix stands for the card-resident batches below it (see init_full_capped)
+    bool card_write = false;
 
     // see llama_kv_cache::get_seq_spans()
     std::vector<llama_kv_cache::seq_span> seq_spans;

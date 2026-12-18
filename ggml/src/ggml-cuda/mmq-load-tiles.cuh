@@ -1039,6 +1039,105 @@ template <ggml_type type, int J, int fallback> static __device__ __forceinline__
     }
 }
 
+// register-staged IQ4_XS tile loader for the RDNA3.5 software prefetch, same row/lane mapping as
+//     ggml_cuda_mmq_load_tiles_iq4_xs' MMA branch. The raw nibble ints and the 8-byte block header (d, scales_h,
+//     scales_l) are loaded first; the codebook lookup and the scale product happen at the LDS store.
+template <ggml_type type, int J, int fallback> struct ggml_cuda_mmq_x_regs_iq4_xs {
+    static constexpr int warp_size        = WARP_SIZE;
+    static constexpr int nwarps           = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    static constexpr int I                = ggml_cuda_mmq_get_I(type, J, fallback);
+    static constexpr int threads_per_row  = MMQ_ITER_K / (4 * QR4_XS);
+    static constexpr int nrows            = warp_size / threads_per_row;
+    static constexpr int rows_per_step    = nrows*nwarps;
+    static constexpr int n_qs             = (I + rows_per_step - 1) / rows_per_step;
+    static constexpr int rows_per_warp    = warp_size / 8;
+    static constexpr int df_rows_per_step = nwarps*rows_per_warp;
+    static constexpr int n_df             = (I + df_rows_per_step - 1) / df_rows_per_step;
+
+    int  qs[n_qs];
+    int2 hdr[n_df];
+};
+
+template <ggml_type type, int J, int fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq4_xs_regs(
+        const char * __restrict__ x, ggml_cuda_mmq_x_regs_iq4_xs<type, J, fallback> & r, const int kbx0, const int i_max, const int stride) {
+    using R = ggml_cuda_mmq_x_regs_iq4_xs<type, J, fallback>;
+    static_assert(R::warp_size == ggml_cuda_get_physical_warp_size(), "register-staged IQ4_XS loader assumes wave32");
+    static_assert(sizeof(block_iq4_xs) % sizeof(int2) == 0, "IQ4_XS header load needs the 8-byte alignment of the block");
+
+    const int kqsx = threadIdx.x % R::threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < R::I; i0 += R::rows_per_step) {
+        int i = i0 + (R::nrows == 1 ? threadIdx.y : threadIdx.y*R::nrows + threadIdx.x/R::threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs * bxi = (const block_iq4_xs *) x + kbx0 + i*stride;
+
+        r.qs[i0/R::rows_per_step] = get_int_b4(bxi->qs, kqsx);
+    }
+
+#pragma unroll
+    for (int i0 = 0; i0 < R::I; i0 += R::df_rows_per_step) {
+        int i = i0 + threadIdx.y * R::rows_per_warp + threadIdx.x / 8;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs * bxi = (const block_iq4_xs *) x + kbx0 + i*stride;
+
+        r.hdr[i0/R::df_rows_per_step] = *(const int2 *) bxi;
+    }
+}
+
+template <ggml_type type, int J, int fallback> static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_iq4_xs_regs(
+        const ggml_cuda_mmq_x_regs_iq4_xs<type, J, fallback> & r, int * __restrict__ x_tile, const int i_max) {
+    using R = ggml_cuda_mmq_x_regs_iq4_xs<type, J, fallback>;
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+
+    const int kqsx = threadIdx.x % R::threads_per_row;
+    const int k0   = 8 * (kqsx / 4) + kqsx % 4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < R::I; i0 += R::rows_per_step) {
+        int i = i0 + (R::nrows == 1 ? threadIdx.y : threadIdx.y*R::nrows + threadIdx.x/R::threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const int2 v = get_int_from_table_16(r.qs[i0/R::rows_per_step], kvalues_iq4nl);
+
+        x_qs[i*sram_stride + k0 + 0] = v.x;
+        x_qs[i*sram_stride + k0 + 4] = v.y;
+    }
+
+#pragma unroll
+    for (int i0 = 0; i0 < R::I; i0 += R::df_rows_per_step) {
+        int i = i0 + threadIdx.y * R::rows_per_warp + threadIdx.x / 8;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const int2 hdr = r.hdr[i0/R::df_rows_per_step];
+        const int   sh = hdr.x >> 16;      // scales_h
+        const int   sl = hdr.y;            // scales_l[0..3]
+
+        const float d = __half2float(__ushort_as_half((unsigned short) (hdr.x & 0xFFFF)));
+
+        const int ls = ((sl >> (8*((threadIdx.x % 8)/2) + 4*(threadIdx.x % 2))) & 0x0F) | (((sh >> (2*(threadIdx.x % 8))) & 0x03) << 4);
+
+        x_df[i*sram_stride + threadIdx.x % 8] = d * (ls - 32);
+    }
+}
+
 // Per-type register staging for the prefetch path: ok == false means the weight tile keeps the direct LDS load.
 template <ggml_type type, int J, int fallback> struct ggml_cuda_mmq_x_regs {
     static constexpr bool ok = false;
@@ -1064,6 +1163,16 @@ template <int J, int fallback> struct ggml_cuda_mmq_x_regs<GGML_TYPE_Q4_K, J, fa
     }
     __device__ __forceinline__ void store(int * __restrict__ x_tile, const int i_max) const {
         ggml_cuda_mmq_store_tiles_q4_K_regs<GGML_TYPE_Q4_K, J, fallback>(r, x_tile, i_max);
+    }
+};
+template <int J, int fallback> struct ggml_cuda_mmq_x_regs<GGML_TYPE_IQ4_XS, J, fallback> {
+    static constexpr bool ok = true;
+    ggml_cuda_mmq_x_regs_iq4_xs<GGML_TYPE_IQ4_XS, J, fallback> r;
+    __device__ __forceinline__ void load(const char * __restrict__ x, const int kbx0, const int i_max, const int stride) {
+        ggml_cuda_mmq_load_tiles_iq4_xs_regs<GGML_TYPE_IQ4_XS, J, fallback>(x, r, kbx0, i_max, stride);
+    }
+    __device__ __forceinline__ void store(int * __restrict__ x_tile, const int i_max) const {
+        ggml_cuda_mmq_store_tiles_iq4_xs_regs<GGML_TYPE_IQ4_XS, J, fallback>(r, x_tile, i_max);
     }
 };
 

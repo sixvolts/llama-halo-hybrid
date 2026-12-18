@@ -1,4 +1,4 @@
-// halo-hybrid: routed (MoE) expert GEMM in F16 WMMA for RDNA3 / RDNA3.5 at prefill widths.
+// routed (MoE) expert GEMM in F16 WMMA for RDNA3 / RDNA3.5 / RDNA4 at prefill widths.
 //
 // Adapted from gufo (https://github.com/gufo-org/gufo, src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp,
 // RoutedF16GEMMKernel), MIT License, Copyright (c) 2026 gufo contributors (licenses/LICENSE-gufo). The kernel body is kept close to the original;
@@ -10,7 +10,12 @@
 // construction + one packed FMA with a per-(row, K block) half2 scale/bias) and the activations are F16 rows, so the
 // matrix core accumulates the whole K extent in F32 with no per-32 scale arithmetic (the VALU work that saturates MMQ's
 // inner loop on gfx1151). Numerics differ from MMQ (F16 activations and weights instead of q8_1 activations).
-// GGML_CUDA_MMID_F16 unset = auto (small experts at >= 40 rows/expert on RDNA3.5), 0 = off, 1 = always.
+// GGML_CUDA_MMID_F16 unset / 1 = f16 WMMA whenever the arch and the shape are eligible, 0 = off (MMQ).
+// RDNA4 halves the per-lane decode and LDS traffic (8-half fragments, one K half per half-wave) and
+// issues the same 16x16x16 WMMA at twice gfx11's rate, so the staging is the same and the arithmetic
+// matches the dense k-quant WMMA path. Types: q4_K, q5_K, q5_0, q5_1, q8_0 and IQ4_XS (its codes are
+// 4-bit indices into a 16-value codebook staged in LDS, so its dequant is a table read, not the affine
+// CodesToHalves path).
 
 #include "common.cuh"
 #include "mmid.cuh"
@@ -21,7 +26,7 @@
 #include <cstddef>
 #include <algorithm>
 
-#if defined(GGML_USE_HIP) && defined(RDNA3)
+#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA4))
 #define GGML_MMID_F16_DEVICE 1
 #endif
 
@@ -39,6 +44,7 @@ enum class WeightType : std::uint32_t {
   kQ8_0 = 8,
   kQ4_K = 12,
   kQ5_K = 13,
+  kIQ4_XS = 20,
 };
 
 constexpr unsigned kThreads = 256;
@@ -52,10 +58,27 @@ struct Q8_0Block {
 };
 
 #ifdef GGML_MMID_F16_DEVICE
-using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
-__device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
+#ifdef RDNA4
+// gfx12: one lane's fragment is 8 halves - row lane%16, K 8*(lane/16)..+7 - so a half-wave holds
+// the low or the high eight K of a 16-element slice, without gfx11's duplicated half-waves.
+typedef __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 MmidFrag;
+__device__ __forceinline__ v8f Wmma(MmidFrag a, MmidFrag b, v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+#else
+typedef __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 MmidFrag;
+__device__ __forceinline__ v8f Wmma(MmidFrag a, MmidFrag b, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+#endif
+// accumulator element e of lane l is C row 2e + l/16 (gfx11) or 8*(l/16) + e (gfx12), column l%16
+static __device__ __forceinline__ int MmidAccRow(const int e, const int half) {
+#ifdef RDNA4
+  return 8 * half + e;
+#else
+  return 2 * e + half;
+#endif
 }
 #endif
 
@@ -115,10 +138,16 @@ constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 /// fifth bit of element j of K block s), then the Q4_K nibble layout.
 constexpr std::size_t kQ5KBlockBytes = 176;
 
+/// block_iq4_xs (136 bytes): d (2), scales_h (2), scales_l[4] (6-bit sub-block scales, -32 biased),
+/// then 128 qs bytes: 8 sub-blocks of 32 elements, each 16 bytes with element j in byte j's low nibble
+/// and j + 16 in its high nibble. The codes are indices into a 16-value codebook, not an affine.
+constexpr std::size_t kIQ4XSBlockBytes = 136;
+
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kIQ4_XS ? (k / 256) * kIQ4XSBlockBytes
          : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
          : kType == WeightType::kQ5_0 ? (k / 32) * 22
                                       : (k / 32) * sizeof(Q8_0Block);
@@ -153,6 +182,20 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
   hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
+/// Four IQ4_XS code nibbles -> four halves = kvalues[code] * scale. The 16-value codebook
+/// (ggml's kvalues_iq4nl) is staged in LDS: the codes are table indices, so this is eight table
+/// reads per 16-element fragment instead of the affine CodesToHalves path.
+__device__ __forceinline__ void KvQuads(std::uint32_t codes, const __half* kv,
+                                        __half2 scale2, __half2& lo,
+                                        __half2& hi) {
+  const int i0 = static_cast<int>(codes & 0xFU);
+  const int i1 = static_cast<int>((codes >> 8) & 0xFU);
+  const int i2 = static_cast<int>((codes >> 16) & 0xFU);
+  const int i3 = static_cast<int>((codes >> 24) & 0xFU);
+  lo = __hmul2(__halves2half2(kv[i0], kv[i1]), scale2);
+  hi = __hmul2(__halves2half2(kv[i2], kv[i3]), scale2);
+}
+
 template<WeightType kType, int BM, int BN, int BK, bool kPair = false>
 __launch_bounds__(256) __global__
     void RoutedF16GEMMKernel(const void* __restrict__ w,
@@ -166,7 +209,8 @@ __launch_bounds__(256) __global__
                              __half* __restrict__ out_half, std::size_t m,
                              std::size_t k, const void* __restrict__ w_up,
                              const std::int32_t* __restrict__ rows_tok = nullptr,
-                             const float* __restrict__ reduce_weights = nullptr) {
+                             const float* __restrict__ reduce_weights = nullptr,
+                             const float glu_limit = 0.0f) {
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128);
   static_assert(BN % 16 == 0 && BN / 16 <= 8);
@@ -177,6 +221,7 @@ __launch_bounds__(256) __global__
   constexpr bool kQ5 = kType == WeightType::kQ5_1 || kQ50;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
+  constexpr bool kIQ4XS = kType == WeightType::kIQ4_XS;
   constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
   // two nibble blocks are two, Q8_0's two byte blocks are four.
@@ -201,6 +246,8 @@ __launch_bounds__(256) __global__
   constexpr int kLdsMin = kPair ? 8 * 16 * 18 * 4 : 8 * 1024;
   constexpr int kLdsBytes = kStageBytes > kLdsMin ? kStageBytes : kLdsMin;
   __shared__ __attribute__((aligned(16))) std::uint8_t lds[kLdsBytes];
+  // IQ4_XS's 16-value codebook, staged once per block (see KvQuads).
+  __shared__ __half kv_lds[16];
   auto* s_codes = reinterpret_cast<uint4*>(lds);
   auto* s_high = reinterpret_cast<std::uint32_t*>(lds + kCodeBytes);
   auto* s_scale =
@@ -232,6 +279,16 @@ __launch_bounds__(256) __global__
   constexpr int kRows = kPair ? BM / 2 : BM;
   const int r_block = static_cast<int>(blockIdx.x) * kRows;
 
+  if constexpr (kIQ4XS) {
+    // the codebook as four packed words (ggml's kvalues_iq4nl, byte j of word i is value 4i + j)
+    if (tid < 16) {
+      const std::uint32_t word = tid < 4 ? 0xBFAD9881U : tid < 8 ? 0xF6EADDCFU
+                               : tid < 12 ? 0x26190D01U : 0x71594535U;
+      const int v = static_cast<int>(static_cast<std::int8_t>((word >> (8 * (tid & 3))) & 0xFFU));
+      kv_lds[tid] = __float2half_rn(static_cast<float>(v));
+    }
+  }
+
   // Weight fetch: unit u of a thread is (row = tid / 2 + 128 u, chunk c =
   // tid % 2). Q4_K: the two 16-byte halves of one 32-byte nibble group (two
   // K blocks, low and high nibbles); Q5_1: one 24-byte K block each.
@@ -262,7 +319,8 @@ __launch_bounds__(256) __global__
   uint4 f_codes_hi[kWaveRowTiles];  ///< Q8_0: the block's second 16 codes
   uint4 f_qh[kWaveRowTiles][2];     ///< Q5_K: the superblock's high bits
   std::uint32_t f_high[kWaveRowTiles];
-  std::uint32_t f_dm[kWaveRowTiles];  ///< Q5_1: d | m; Q8_0: d
+  std::uint32_t f_dm[kWaveRowTiles];  ///< Q5_1: d | m; Q8_0: d; IQ4_XS: d | scales_h
+  std::uint32_t f_scales_l[kWaveRowTiles];  ///< IQ4_XS: scales_l[0..3]
   constexpr int kActFetch = BN <= 64 ? 2 : 4;
   uint4 a_data[kActFetch];
 
@@ -314,6 +372,22 @@ __launch_bounds__(256) __global__
         f_dm[u] = *reinterpret_cast<const std::uint16_t*>(blk);
         __builtin_memcpy(&f_codes[u], blk + 2, 16);
         __builtin_memcpy(&f_codes_hi[u], blk + 18, 16);
+      } else if constexpr (kIQ4XS) {
+        // block_iq4_xs is 136 bytes: d | scales_h, scales_l[4], then the 8 sub-block chunks; the
+        // stage's thread f_c takes sub-block (kb0 % 8) + f_c, whose 16 qs bytes sit at 8 + 16 * sb32.
+        // The header covers all four stages of the superblock, so load it only on the first stage.
+        const int block = kb0 / 8;
+        const int sb32 = (kb0 % 8) + f_c;
+        const std::uint8_t* bp = f_ptr[u] + block * kIQ4XSBlockBytes;
+        if (kb0 % 8 == 0) {
+          const uint2 h = *reinterpret_cast<const uint2*>(bp);
+          f_dm[u] = h.x;            // low 16 bits: d, high 16 bits: scales_h
+          f_scales_l[u] = h.y;
+        }
+        const uint2* w2 = reinterpret_cast<const uint2*>(bp);
+        const uint2 c0 = w2[1 + 2 * sb32];
+        const uint2 c1 = w2[2 + 2 * sb32];
+        f_codes[u] = make_uint4(c0.x, c0.y, c1.x, c1.y);
       } else {
         constexpr int kBlockChunks = kQ5K ? 11 : 9;
         constexpr int kCodeChunk = kQ5K ? 3 : 1;
@@ -377,6 +451,15 @@ __launch_bounds__(256) __global__
         const float mn = !f_live[u] ? 0.0F : kQ50 ? -16.0F * d : __high2float(dm);
         scale_bias =
             __builtin_bit_cast(std::uint32_t, __floats2half2_rn(d, mn));
+      } else if constexpr (kIQ4XS) {
+        // 6-bit sub-block scale with a -32 bias: scales_l[sb32/2] byte, low (even sb32) or high (odd)
+        // nibble, plus the 2 high bits at scales_h[2*sb32..+1].
+        const std::uint32_t ls_l = (f_scales_l[u] >> (8 * (sb32 >> 1) + 4 * (sb32 & 1))) & 0xFU;
+        const std::uint32_t ls_h = (f_dm[u] >> (16 + 2 * sb32)) & 0x3U;
+        const int ls = static_cast<int>(ls_l | (ls_h << 4)) - 32;
+        const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(f_dm[u] & 0xFFFFU)));
+        const float scale = f_live[u] ? d * static_cast<float>(ls) : 0.0F;
+        scale_bias = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, scale));
       } else {
         std::uint32_t sc = 0;
         std::uint32_t mn = 0;
@@ -435,8 +518,8 @@ __launch_bounds__(256) __global__
     }
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
-      v16h a_lo[kWaveRowTiles];
-      v16h a_hi[kWaveRowTiles];
+      MmidFrag a_lo[kWaveRowTiles];
+      MmidFrag a_hi[kWaveRowTiles];
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
@@ -445,6 +528,75 @@ __launch_bounds__(256) __global__
         const __half2 scale2 = __low2half2(sb);
         const __half2 bias2 = __high2half2(sb);
         std::uint32_t nib[8];
+#ifdef RDNA4
+        if constexpr (kQ8) {
+          // Q8_0: the block's 32 signed bytes are chunks 2 kb and 2 kb + 1; the lane's
+          // half-wave takes words 2 half_id, 2 half_id + 1 of either chunk.
+          const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
+          const uint4 c1 = s_codes[swizzle(row, (2 * kb) + 1)];
+          nib[0] = (half_id ? c0.z : c0.x) ^ 0x80808080U;
+          nib[1] = (half_id ? c0.w : c0.y) ^ 0x80808080U;
+          nib[4] = (half_id ? c1.z : c1.x) ^ 0x80808080U;
+          nib[5] = (half_id ? c1.w : c1.y) ^ 0x80808080U;
+        } else if constexpr (kQ5) {
+          // Q5_1: K block kb's 16 bytes hold elements 0-15 in the low nibbles and 16-31 in
+          // the high; the high-bit word is indexed by the lane's element offset.
+          const uint4 r = raw[u][kb];
+          const std::uint32_t l0 = half_id ? r.z : r.x;
+          const std::uint32_t l1 = half_id ? r.w : r.y;
+          const std::uint32_t hi = s_high[(kb * BM) + row] >> (8 * half_id);
+          nib[0] = (l0 & 0x0F0F0F0FU) | SpreadHighBits(hi & 0xFU);
+          nib[1] = (l1 & 0x0F0F0F0FU) | SpreadHighBits((hi >> 4) & 0xFU);
+          nib[4] = ((l0 >> 4U) & 0x0F0F0F0FU) | SpreadHighBits((hi >> 16) & 0xFU);
+          nib[5] = ((l1 >> 4U) & 0x0F0F0F0FU) | SpreadHighBits((hi >> 20) & 0xFU);
+        } else if constexpr (kIQ4XS) {
+          // IQ4_XS: byte j of the sub-block chunk holds element j (low) and j + 16 (high)
+          const uint4 r = raw[u][kb];
+          const std::uint32_t l0 = half_id ? r.z : r.x;
+          const std::uint32_t l1 = half_id ? r.w : r.y;
+          nib[0] = l0 & 0x0F0F0F0FU;
+          nib[1] = l1 & 0x0F0F0F0FU;
+          nib[4] = (l0 >> 4U) & 0x0F0F0F0FU;
+          nib[5] = (l1 >> 4U) & 0x0F0F0F0FU;
+        } else {
+          // Q4_K / Q5_K: the low (kb = 0) or high (kb = 1) nibbles of chunk 0 hold
+          // elements 0-15 of the stage, chunk 1 elements 16-31; the high-bit word
+          // covers the whole 32-element sub-block.
+          const unsigned shift = 4U * static_cast<unsigned>(kb);
+          const std::uint32_t l0 = half_id ? raw[u][0].z : raw[u][0].x;
+          const std::uint32_t l1 = half_id ? raw[u][0].w : raw[u][0].y;
+          const std::uint32_t h0 = half_id ? raw[u][1].z : raw[u][1].x;
+          const std::uint32_t h1 = half_id ? raw[u][1].w : raw[u][1].y;
+          nib[0] = (l0 >> shift) & 0x0F0F0F0FU;
+          nib[1] = (l1 >> shift) & 0x0F0F0F0FU;
+          nib[4] = (h0 >> shift) & 0x0F0F0F0FU;
+          nib[5] = (h1 >> shift) & 0x0F0F0F0FU;
+          if constexpr (kQ5K) {
+            const std::uint32_t hi = s_high[(kb * BM) + row] >> (8 * half_id);
+            nib[0] |= SpreadHighBits(hi & 0xFU);
+            nib[1] |= SpreadHighBits((hi >> 4) & 0xFU);
+            nib[4] |= SpreadHighBits((hi >> 16) & 0xFU);
+            nib[5] |= SpreadHighBits((hi >> 20) & 0xFU);
+          }
+        }
+        if constexpr (kIQ4XS) {
+          __half2 h[8];
+          KvQuads(nib[0], kv_lds, scale2, h[0], h[1]);
+          KvQuads(nib[1], kv_lds, scale2, h[2], h[3]);
+          KvQuads(nib[4], kv_lds, scale2, h[4], h[5]);
+          KvQuads(nib[5], kv_lds, scale2, h[6], h[7]);
+          __builtin_memcpy(&a_lo[u], &h[0], 16);
+          __builtin_memcpy(&a_hi[u], &h[4], 16);
+        } else {
+          __half2 h[8];
+          CodesToHalves(nib[0], magic, scale2, bias2, h[0], h[1]);
+          CodesToHalves(nib[1], magic, scale2, bias2, h[2], h[3]);
+          CodesToHalves(nib[4], magic, scale2, bias2, h[4], h[5]);
+          CodesToHalves(nib[5], magic, scale2, bias2, h[6], h[7]);
+          __builtin_memcpy(&a_lo[u], &h[0], 16);
+          __builtin_memcpy(&a_hi[u], &h[4], 16);
+        }
+#else
         if constexpr (kQ8) {
           // Q8_0: the block's 32 signed bytes are chunks 2 kb and 2 kb + 1;
           // flipping the sign bit carries q + 128, which the 1152 magic
@@ -471,6 +623,16 @@ __launch_bounds__(256) __global__
             nib[4 + i] = ((words[i] >> 4U) & 0x0F0F0F0FU) |
                          SpreadHighBits((high >> (16 + 4 * i)) & 0xFU);
           }
+        } else if constexpr (kIQ4XS) {
+          // IQ4_XS: K block kb's 16 bytes are chunk kb; elements 0-15 are the low nibbles,
+          // 16-31 the high (the same layout as Q5_1 without the fifth bit)
+          const uint4 r = raw[u][kb];
+          const std::uint32_t words[4] = {r.x, r.y, r.z, r.w};
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            nib[i] = words[i] & 0x0F0F0F0FU;
+            nib[4 + i] = (words[i] >> 4U) & 0x0F0F0F0FU;
+          }
         } else {
           // Q4_K / Q5_K: elements 0-15 of K block kb0 + kb are the low
           // (kb = 0) or high (kb = 1) nibbles of chunk 0, elements 16-31
@@ -488,13 +650,24 @@ __launch_bounds__(256) __global__
             }
           }
         }
-        __half2 h[16];
+        if constexpr (kIQ4XS) {
+          __half2 h[16];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          for (int i = 0; i < 8; ++i) {
+            KvQuads(nib[i], kv_lds, scale2, h[2 * i], h[2 * i + 1]);
+          }
+          __builtin_memcpy(&a_lo[u], &h[0], 32);
+          __builtin_memcpy(&a_hi[u], &h[8], 32);
+        } else {
+          __half2 h[16];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          }
+          __builtin_memcpy(&a_lo[u], &h[0], 32);
+          __builtin_memcpy(&a_hi[u], &h[8], 32);
         }
-        __builtin_memcpy(&a_lo[u], &h[0], 32);
-        __builtin_memcpy(&a_hi[u], &h[8], 32);
+#endif
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
@@ -517,10 +690,17 @@ __launch_bounds__(256) __global__
         for (int q = 0; q < 4; ++q) {
           b[q] = frag[q * kActStride];
         }
-        v16h b_lo;
-        v16h b_hi;
+        MmidFrag b_lo;
+        MmidFrag b_hi;
+#ifdef RDNA4
+        const uint4 bl = half_id ? b[1] : b[0];
+        const uint4 bh = half_id ? b[3] : b[2];
+        __builtin_memcpy(&b_lo, &bl, 16);
+        __builtin_memcpy(&b_hi, &bh, 16);
+#else
         __builtin_memcpy(&b_lo, &b[0], 32);
         __builtin_memcpy(&b_hi, &b[2], 32);
+#endif
 #pragma unroll
         for (int u = 0; u < kWaveRowTiles; ++u) {
           acc[u][j] = Wmma(a_lo[u], b_lo, acc[u][j]);
@@ -559,7 +739,7 @@ __launch_bounds__(256) __global__
       }
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        scratch[sub_lane * stride + 2 * l + half_id] = acc[0][j][l];
+        scratch[sub_lane * stride + MmidAccRow(l, half_id)] = acc[0][j][l];
       }
       if (tid < 16) {
         const int t = t_local + j * 16 + tid;
@@ -580,9 +760,15 @@ __launch_bounds__(256) __global__
           __half values[2];
 #pragma unroll
           for (int v = 0; v < 2; ++v) {
-            float product = base[idx + v + 4 * plane] * base[idx + v];
+            float gate = base[idx + v];
+            float up = base[idx + v + 4 * plane];
+            if (glu_limit > 0.0f) {  // GGML_GLU_OP_SWIGLU_CLAMP: silu(min(gate, limit)) * clamp(up, -limit, limit)
+              gate = fminf(gate, glu_limit);
+              up = fmaxf(fminf(up, glu_limit), -glu_limit);
+            }
+            float product = up * gate;
             asm volatile("" : "+v"(product));
-            float value = product * SigmoidF(base[idx + v]);
+            float value = product * SigmoidF(gate);
             asm volatile("" : "+v"(value));
             values[v] = __float2half(f16_sat(value));
           }
@@ -621,8 +807,8 @@ __launch_bounds__(256) __global__
       for (int u = 0; u < kWaveRowTiles; ++u) {
 #pragma unroll
         for (int l = 0; l < 8; ++l)
-          scratch[sub_lane * stride + wave_id * 16 + u * 128 + 2 * l +
-                  half_id] = acc[u][j][l];
+          scratch[sub_lane * stride + wave_id * 16 + u * 128 +
+                  MmidAccRow(l, half_id)] = acc[u][j][l];
       }
       if (tid < 16) {
         const unsigned t = t_local + j * 16 + tid;
@@ -724,7 +910,7 @@ __launch_bounds__(256) __global__
       }
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[u][j][l];
+        tile_scratch[(sub_lane * 16) + MmidAccRow(l, half_id)] = acc[u][j][l];
       }
       __builtin_amdgcn_wave_barrier();
       const int t0 = t_local + (j * 16);
@@ -767,7 +953,7 @@ __launch_bounds__(256) __global__
                              const std::int32_t* __restrict__, const std::int32_t* __restrict__, const std::int32_t* __restrict__,
                              const float* __restrict__, float* __restrict__, __half* __restrict__, std::size_t, std::size_t,
                              const void* __restrict__, const std::int32_t* __restrict__ = nullptr,
-                             const float* __restrict__ = nullptr) { NO_DEVICE_CODE; }
+                             const float* __restrict__ = nullptr, const float = 0.0f) { NO_DEVICE_CODE; }
 #endif
 
 
@@ -830,12 +1016,12 @@ __global__ void mmid_f16_convert_src1(const char * __restrict__ src1, __half * _
 template <WeightType kType, int BN>
 static void mmid_f16_launch_pair(const void * w_gate, const void * w_up, const __half * x, const int32_t * tiles, int n_tiles,
                                  const int32_t * bounds, const int32_t * rows_in, const int32_t * rows_out, __half * out_half,
-                                 size_t m, size_t k, cudaStream_t stream) {
+                                 size_t m, size_t k, cudaStream_t stream, float glu_limit) {
   constexpr int kBM = 128;   // 64 gate rows + the 64 matching up rows per block
   constexpr int kBK = 2;
   const dim3 grid((unsigned) ((m + kBM / 2 - 1) / (kBM / 2)), (unsigned) n_tiles);
   RoutedF16GEMMKernel<kType, kBM, BN, kBK, true><<<grid, kThreads, 0, stream>>>(
-      w_gate, x, tiles, bounds, rows_in, rows_out, nullptr, nullptr, out_half, m, k, w_up);
+      w_gate, x, tiles, bounds, rows_in, rows_out, nullptr, nullptr, out_half, m, k, w_up, nullptr, nullptr, glu_limit);
 }
 
 template <WeightType kType, int BN>
@@ -849,23 +1035,26 @@ static void mmid_f16_launch(const void * w, const __half * x, const int32_t * ti
       w, x, tiles, bounds, rows_in, rows_out, nullptr, out, nullptr, m, k, nullptr, rows_tok, reduce_weights);
 }
 
-static int mmid_f16_choose_bn(const int64_t mean) {
+static int mmid_f16_choose_bn(const int64_t mean, WeightType type) {
   // GGML_CUDA_MMID_F16_BN: override token tile width (16, 48, 80, 112) for tuning/A/B
   static const int bn_env = (int) ggml_env_int("GGML_CUDA_MMID_F16_BN", 0);
   if (bn_env == 16 || bn_env == 48 || bn_env == 80 || bn_env == 112) {
     return bn_env;
   }
-  if (mean >= 72) { return 112; }
-  if (mean >= 52) { return  80; }
-  if (mean >= 40) { return  48; }
-  return 16;
+  // IQ4_XS's codebook lookups make the smaller tile's higher occupancy win at the model's 64-row buckets
+  if (type == WeightType::kIQ4_XS) {
+    return 80;
+  }
+  // A tile refetches its whole weight block. Use the widest tile so a
+  // bucket that spans several token tiles does not stream the block again.
+  return 112;
 }
 
 } // namespace
 
-// GGML_CUDA_MMID_F16: unset = auto (the shapes where it measured faster, see ggml_cuda_mmid_f16), 0 = off, 1 = always
+// GGML_CUDA_MMID_F16: unset / 1 = f16 WMMA for every eligible RDNA3 shape, 0 = off (MMQ)
 static int ggml_cuda_mmid_f16_mode() {
-  static const int mode = getenv("GGML_CUDA_MMID_F16") ? (ggml_env_flag("GGML_CUDA_MMID_F16", false) ? 1 : 0) : -1;
+  static const int mode = getenv("GGML_CUDA_MMID_F16") ? (ggml_env_flag("GGML_CUDA_MMID_F16", false) ? 1 : 0) : 1;
   return mode;
 }
 
@@ -879,7 +1068,7 @@ static bool mmid_f16_check(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return false;
   }
   const int cc = ggml_cuda_info().devices[ctx.device].cc;
-  if (!GGML_CUDA_CC_IS_RDNA3(cc)) {
+  if (!(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
     return false;
   }
   switch (src0->type) {
@@ -888,10 +1077,14 @@ static bool mmid_f16_check(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     case GGML_TYPE_Q5_0: type = WeightType::kQ5_0; break;
     case GGML_TYPE_Q5_1: type = WeightType::kQ5_1; break;
     case GGML_TYPE_Q8_0: type = WeightType::kQ8_0; break;
+    case GGML_TYPE_IQ4_XS: type = WeightType::kIQ4_XS; break;
     default: return false;
   }
+  // IQ4_XS uses a codebook. The fused gate/up and f16 path make the whole
+  // block faster on both devices, so keep this path for every tile width.
   const int64_t k = src0->ne[0], m = src0->ne[1], n_experts = src0->ne[2];
-  const int64_t block_elems = (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
+  const int64_t block_elems = (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
+                               type == WeightType::kIQ4_XS) ? 256 : 64;
   const int64_t n_used = ids->ne[0], n_tokens = ids->ne[1];
   static const int64_t min_tokens = ggml_env_int("GGML_CUDA_MMID_F16_MIN", 64);
   if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || k % block_elems != 0 || n_tokens < min_tokens ||
@@ -952,7 +1145,7 @@ bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src
       (int) n_experts, (int) n_tokens, (int) n_used, (int) ne11, si1, sis1, /*write_inverse =*/ false, stream);
 
   const int64_t mean = n_rows / n_experts;
-  const int bn = mmid_f16_choose_bn(mean);
+  const int bn = mmid_f16_choose_bn(mean, type);
   const int cap = (int) (n_rows / bn + n_experts);
   ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool(), cap);
   switch (bn) {
@@ -975,6 +1168,7 @@ bool ggml_cuda_mmid_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     case WeightType::kQ5_0: MMID_F16_CASE(WeightType::kQ5_0); break;
     case WeightType::kQ5_1: MMID_F16_CASE(WeightType::kQ5_1); break;
     case WeightType::kQ8_0: MMID_F16_CASE(WeightType::kQ8_0); break;
+    case WeightType::kIQ4_XS: MMID_F16_CASE(WeightType::kIQ4_XS); break;
   }
 #undef MMID_F16_CASE
   CUDA_CHECK(cudaGetLastError());
@@ -995,12 +1189,16 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   }
   const ggml_tensor * wg = gate->src[0], * wu = up->src[0], * src1 = gate->src[1], * ids = gate->src[2];
   WeightType tg, tu, td;
+  const ggml_glu_op glu_op = glu->op == GGML_OP_GLU ? ggml_get_glu_op(glu) : GGML_GLU_OP_COUNT;
+  // GGML_GLU_OP_SWIGLU_CLAMP (Hy4 Flash: silu(min(gate, limit)) * clamp(up, -limit, limit), limit 10) is the SwiGLU
+  // epilogue with a limit.
+  const float glu_limit = glu_op == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : 0.0f;
   if (up->src[1] != src1 || up->src[2] != ids || down->src[2] != ids || down->src[1] != glu ||
-      glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+      (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) || ggml_get_op_params_i32(glu, 1) != 0 ||
       glu->src[0] != gate || glu->src[1] != up || !ggml_are_same_shape(wg, wu) ||
       !mmid_f16_check(ctx, wg, src1, ids, gate, tg) || !mmid_f16_check(ctx, wu, src1, ids, up, tu) ||
       !mmid_f16_check(ctx, down->src[0], glu, ids, down, td) || tg != tu ||
-      !(tg == WeightType::kQ4_K || tg == WeightType::kQ5_K) || src1->ne[1] != 1 ||
+      !(tg == WeightType::kQ4_K || tg == WeightType::kQ5_K || tg == WeightType::kIQ4_XS) || src1->ne[1] != 1 ||
       down->src[0]->ne[0] != wg->ne[1] || !ggml_is_contiguous(glu)) {
     return false;
   }
@@ -1036,7 +1234,7 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
       (int) n_experts, (int) n_tokens, (int) n_used, 1, si1, 1, /*write_inverse =*/ false, stream);
 
   const int64_t mean = n_rows / n_experts;
-  const int bn = mmid_f16_choose_bn(mean);
+  const int bn = mmid_f16_choose_bn(mean, tg);
   const int cap = (int) (n_rows / bn + n_experts);
   ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool(), cap);
   switch (bn) {
@@ -1049,12 +1247,14 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
   const int32_t * down_in  = compact_act ? nullptr : out_g.get();
 #define MMID_F16_PAIR_CASE(T) \
   switch (bn) { \
-    case 112: mmid_f16_launch_pair<T, 112>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
-    case  80: mmid_f16_launch_pair<T,  80>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
-    case  48: mmid_f16_launch_pair<T,  48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
-    default:  mmid_f16_launch_pair<T,  16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream); break; \
+    case 112: mmid_f16_launch_pair<T, 112>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
+    case  80: mmid_f16_launch_pair<T,  80>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
+    case  48: mmid_f16_launch_pair<T,  48>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
+    default:  mmid_f16_launch_pair<T,  16>(wg->data, wu->data, x16p, tiles.get(), cap, bounds.get(), in_g.get(), pair_out, act.get(), m, k, stream, glu_limit); break; \
   }
-  if (tg == WeightType::kQ4_K) { MMID_F16_PAIR_CASE(WeightType::kQ4_K) } else { MMID_F16_PAIR_CASE(WeightType::kQ5_K) }
+  if (tg == WeightType::kQ4_K) { MMID_F16_PAIR_CASE(WeightType::kQ4_K) }
+  else if (tg == WeightType::kQ5_K) { MMID_F16_PAIR_CASE(WeightType::kQ5_K) }
+  else { MMID_F16_PAIR_CASE(WeightType::kIQ4_XS) }
 #undef MMID_F16_PAIR_CASE
 
   // down over the F16 activations (same buckets and tiles; optionally fuse weighted_sum via atomicAdd into reduce_out)
@@ -1077,6 +1277,7 @@ bool ggml_cuda_mmid_f16_moe(ggml_backend_cuda_context & ctx, const ggml_tensor *
     case WeightType::kQ5_0: MMID_F16_CASE(WeightType::kQ5_0); break;
     case WeightType::kQ5_1: MMID_F16_CASE(WeightType::kQ5_1); break;
     case WeightType::kQ8_0: MMID_F16_CASE(WeightType::kQ8_0); break;
+    case WeightType::kIQ4_XS: MMID_F16_CASE(WeightType::kIQ4_XS); break;
   }
 #undef MMID_F16_CASE
   CUDA_CHECK(cudaGetLastError());

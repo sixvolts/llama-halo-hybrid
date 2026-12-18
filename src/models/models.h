@@ -1289,12 +1289,6 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * inp_pos,
                 int il) const;
 
-        ggml_tensor * build_top_k_mask(
-                ggml_tensor * kq_mask,
-                ggml_tensor * top_k,
-                const char * name,
-                int il) const;
-
         ggml_tensor * build_csa_lid_attention(
                 const llama_model & model,
                 llm_graph_input_dsv4 * inp_dsv4,
@@ -2162,6 +2156,140 @@ struct llama_model_hy_v4 : public llama_model_base {
                 ggml_tensor ** last_top_k,
                 float kq_scale,
                 int il) const;
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
+// hy_v4 iHC, gated MLA and sinks, with sparse and sliding-window layers, sandwich norms and latent routed experts
+struct llama_model_hy_v4_flash : public llama_model_base {
+    llama_model_hy_v4_flash(const struct llama_model_params & params) : llama_model_base(params) {}
+    ~llama_model_hy_v4_flash() override;
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    void prefetch_inputs(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, bool pending) const override;
+    void prefetch_hint(const llama_ubatch & ubatch, uint32_t n_lead, const llama_memory_i * mem) const override;
+    void engram_prefetch_start(const llama_ubatch & ubatch, const std::vector<llama_token> & prev) const;
+
+    uint32_t kv_shape_bound(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_kv) const override;
+    uint32_t decode_shape_rows(const llama_cparams & cparams, uint32_t n_tokens, uint32_t n_max_rows) const override;
+
+    // -1 when the layer has no Engram module, else its index among the Engram layers
+    int engram_index(int il) const;
+
+    // n-gram hash of module e: one row id and one validity per (token, column)
+    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev,
+            std::vector<int32_t> & ids, std::vector<float> & valid) const;
+
+    class llm_graph_input_pool;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+
+        // builds nothing: lets graph_mtp reuse the block helpers below without the trunk
+        graph(const llm_graph_params & params) : llm_graph_context(params) {}
+
+        // the DSA attention takes the MLA list kernel, so no dense [n_kv, n_tokens] DSA mask is built
+        bool list_attn = false;
+
+        struct hc_pre {
+            ggml_tensor * cur;
+            ggml_tensor * post;
+        };
+
+        ggml_tensor * build_hc_reduce(
+                ggml_tensor * x,
+                ggml_tensor * weights,
+                int il) const;
+
+        hc_pre build_hc_pre(
+                ggml_tensor * x,
+                ggml_tensor * hc_fn,
+                ggml_tensor * hc_scale,
+                ggml_tensor * hc_base,
+                int il) const;
+
+        ggml_tensor * build_hc_post(
+                ggml_tensor * x,
+                ggml_tensor * residual,
+                ggml_tensor * post,
+                int il) const;
+
+        ggml_tensor * build_hc_head(
+                ggml_tensor * x,
+                ggml_tensor * hc_fn,
+                ggml_tensor * hc_scale,
+                ggml_tensor * hc_base) const;
+
+        ggml_tensor * build_attention(
+                const llama_model & model,
+                llm_graph_input_attn_k_dsa_iswa * inp_attn,
+                llm_graph_input_pool * inp_pool,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                int il);
+
+        llm_graph_input_pool * build_inp_pool(llm_graph_input_attn_k_dsa_iswa * inp_attn);
+
+        ggml_tensor * build_indexer_rope(ggml_tensor * x, ggml_tensor * pos, int64_t n_idx,
+                float freq_base, int il) const;
+
+        // the cells each token attends to; returns the sparse mask for the dense-cache
+        // attention, or nullptr when the caller walks the picked cells (compact attention)
+        ggml_tensor * build_pool_select(
+                ggml_tensor * cur,
+                ggml_tensor * qr,
+                ggml_tensor * inp_pos,
+                float freq_base,
+                const llama_layer & layer,
+                llm_graph_input_attn_k_dsa_iswa * inp_attn,
+                llm_graph_input_pool * inp_pool,
+                ggml_tensor * kq_mask,
+                int il,
+                ggml_tensor ** cells_out = nullptr,
+                ggml_tensor ** score_out = nullptr,
+                ggml_tensor ** top_k_out = nullptr,
+                bool build_mask = true);
+
+        ggml_tensor * build_latent_moe(
+                const llama_model & model,
+                ggml_tensor * cur,
+                int il) const;
+
+        ggml_tensor * build_engram(
+                const llama_model & model,
+                ggml_tensor * x,
+                ggml_tensor * rows,
+                ggml_tensor * valid,
+                int il) const;
+    };
+
+    // NextN draft head: the block after the trunk on the draft context's caches, no hyper-connections or Engram
+    struct graph_mtp : public graph {
+        graph_mtp(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
+// Tencent's DFly2 block drafter for Hy4 Flash: five MLA layers that read the
+// target's tapped latent rows, then a correction and confidence/head pass per slot.
+struct llama_model_hy_v4_flash_dfly2 : public llama_model_base {
+    llama_model_hy_v4_flash_dfly2(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph_block : public llm_graph_context {
+        graph_block(const llama_model & model, const llm_graph_params & params);
+    };
+
+    struct graph_head : public llm_graph_context {
+        graph_head(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

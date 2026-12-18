@@ -6,6 +6,1038 @@
 #include "fattn.cuh"
 #include "fattn-wmma-gqa.cuh"
 
+#if defined(GGML_USE_HIP)
+#include <rocwmma/rocwmma.hpp>
+#endif
+
+#if defined(GGML_USE_HIP)
+namespace {
+
+// Hy4 Flash MLA prefill: one token's 32 or 64 query heads attend to its own
+// keys, with matmul fragments staged through rocWMMA. The gfx12 native wmma
+// fragment layout differs from gfx11's; load_matrix_sync/mma_sync avoid
+// hand-building it. Numerics follow the MMA kernel: Q rounded to f16, scale
+// applied to f16 x f16 -> f32 scores, f32 online softmax with the same FTZ
+// threshold, P rounded to f16 and f16 x f16 -> f32 PV.
+constexpr int kMlaDk = 576;
+constexpr int kMlaDv = 512;
+constexpr int kMlaKeys = 16;
+constexpr int kMlaProbPitch = 16;
+constexpr int kMlaKSteps = 9;   // 144 score dimensions / 16
+constexpr int kMlaVSteps = 8;   // 128 output dimensions / 16
+
+using mla_q_frag = rocwmma::fragment<rocwmma::matrix_a, 16, 16, 16, half, rocwmma::row_major>;
+using mla_v_frag = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, half, rocwmma::row_major>;
+// QK needs K transposed (dims x keys): the staged key tile is column-major in that orientation.
+using mla_k_frag = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, half, rocwmma::col_major>;
+using mla_c_frag = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, float, rocwmma::row_major>;
+
+static __device__ __forceinline__ float mla_exp(float diff) {
+    return diff >= SOFTMAX_FTZ_THRESHOLD ? __expf(diff) : 0.0f;
+}
+
+// Q is [token, head, 576] F32; stage it as [token, head, 576] F16.
+static __global__ void mla_q_to_f16(const float * __restrict__ Q, half * __restrict__ Q16,
+        const float scale, const int heads, const int64_t nbq1, const int64_t nbq2,
+        const int64_t nbo1, const int64_t nbo2) {
+    const int row = blockIdx.x;
+    const int t = row / heads;
+    const int h = row % heads;
+    const float2 * src = reinterpret_cast<const float2 *>(reinterpret_cast<const char *>(Q) + t*nbq1 + h*nbq2);
+    half2 * dst = reinterpret_cast<half2 *>(Q16 + t*nbo1 + h*nbo2);
+    for (int i = threadIdx.x; i < kMlaDk/2; i += blockDim.x) {
+        const float2 v = src[i];
+        dst[i] = make_half2(v.x, v.y);
+    }
+}
+
+// grid (n_q, n_seg), block (heads*8): 4 waves per 16-head group, each wave owning
+// 144 score dimensions and 128 output dimensions of its 16 heads. A decode or verify batch has 1-8 queries, so
+// one block per query leaves most of the GPU idle while each block walks its whole list serially: the walk is cut
+// into n_seg consecutive segments, one block each, and mla_merge combines the partial softmaxes. n_seg == 1 is the
+// single-block walk that writes dst itself.
+template <int HEADS, bool KQ8>
+static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64(
+        const half * __restrict__ Q16, const char * __restrict__ K, const half * __restrict__ mask,
+        const int32_t * __restrict__ lists, const float * __restrict__ sinks, float * __restrict__ dst,
+        const float scale, const int n_kv, const int list_stride, const bool sparse,
+        const int64_t nbk1, const int64_t nb31, const int64_t nbd1, const int64_t nbd2,
+        // KV streaming: list cells below n_first are rows of K, the rest are rows of K_stream (lookup[cell]) or,
+        // when the cell did not fit the stream's cap (lookup[cell] == -1), rows of the host cache
+        const char    * __restrict__ K_stream, const int32_t * __restrict__ lookup,
+        const int32_t   n_first,               const char    * __restrict__ K_host,
+        // the segment split: this block walks segment blockIdx.y of the list; n_seg > 1 writes, per query and
+        // segment, acc(512) to partials (skipped when no tile was live) and [m, l, live, 0] to meta (the sink counts once, in segment 0)
+        const int n_seg, float * __restrict__ partials, float * __restrict__ meta) {
+    constexpr int kThreads = HEADS*8;
+    const int     seg      = (int) blockIdx.y;
+    __shared__ __align__(16) half kt[kMlaKeys*kMlaDk];
+    __shared__ __align__(16) half probs[HEADS][kMlaProbPitch];
+    __shared__ float part[4][HEADS][kMlaKeys];
+    __shared__ int32_t rows[kMlaKeys];
+    __shared__ half mval[kMlaKeys];   // the mask entry of each key of the tile
+    __shared__ const char * rowbase[kMlaKeys];
+    __shared__ float m_s[HEADS], l_s[HEADS], alpha_s[HEADS];
+
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+    const int wave = tid / 32;
+    const int row = lane % 16;
+    const int half_id = lane / 16;
+    const int qg = (wave / 4) * 16;
+    const int sub = wave % 4;
+    const int t = blockIdx.x;
+
+    const int32_t * list = lists != nullptr ? lists + int64_t(t)*list_stride : nullptr;
+    // a streamed list names rows past the card prefix, so its bound is the list's own cap, not the card's row count
+    const int count = sparse ? std::min(list[0], lookup != nullptr ? list_stride - 1 : n_kv) : n_kv;
+    // a prebuilt list names only visible cells, so the bias is zero and no mask row is read
+    const half * mask_row = mask != nullptr ? mask + int64_t(t)*nb31 : nullptr;
+
+    mla_q_frag qa[kMlaKSteps];
+#pragma unroll
+    for (int s = 0; s < kMlaKSteps; ++s) {
+        rocwmma::load_matrix_sync(qa[s], Q16 + (int64_t(t)*HEADS + qg)*kMlaDk
+                                  + sub*(kMlaDk/4) + s*16, kMlaDk);
+    }
+    if (tid < HEADS) {
+        m_s[tid] = (sinks && seg == 0) ? sinks[tid] : -FLT_MAX/2.0f;
+        l_s[tid] = (sinks && seg == 0) ? 1.0f : 0.0f;
+        alpha_s[tid] = 1.0f;
+    }
+    mla_c_frag acc[kMlaVSteps];
+#pragma unroll
+    for (int c = 0; c < kMlaVSteps; ++c) {
+        rocwmma::fill_fragment(acc[c], 0.0f);
+    }
+
+    // the tiles [j_lo, j_hi) of this segment, in ascending key order
+    const int n_tiles  = (count + kMlaKeys - 1)/kMlaKeys;
+    const int t_per_seg = (n_tiles + n_seg - 1)/n_seg;
+    const int j_lo = std::min(seg*t_per_seg*kMlaKeys, count);
+    const int j_hi = std::min((seg + 1)*t_per_seg*kMlaKeys, count);
+
+    bool any_live = false;
+    for (int j0 = j_lo; j0 < j_hi; j0 += kMlaKeys) {
+        if (tid < kMlaKeys) {
+            int32_t k = -1;
+            if (sparse) {
+                if (j0 + tid < count) {
+                    k = list[1 + j0 + tid];
+                }
+            } else if (j0 + tid < n_kv) {
+                k = j0 + tid;
+            }
+            const char * base = K;
+            if (k >= 0 && lookup != nullptr && k >= n_first) {
+                const int32_t pos = lookup[k];
+                if (pos >= 0) {
+                    base = K_stream;
+                    k    = pos;
+                } else {
+                    base = K_host;
+                }
+            }
+            rows[tid] = k;
+            rowbase[tid] = base;
+            mval[tid] = k < 0 ? __float2half(-INFINITY) : (mask_row ? mask_row[k] : __float2half(0.0f));
+        }
+        __syncthreads();
+
+        // The sliding-window layers walk a cache three times their window. A tile whose mask entries are all -inf
+        // has probabilities of exactly zero and rescales nothing, so it is not staged. The barrier keeps the next
+        // tile's mval writes behind every thread's reads.
+        bool live = false;
+#pragma unroll
+        for (int i = 0; i < kMlaKeys; ++i) {
+            live = live || isfinite(__half2float(mval[i]));
+        }
+        if (!live) {
+            __syncthreads();
+            continue;
+        }
+        any_live = true;
+
+        // Stage 16 keys x 576 halves: one aligned 16-byte group per load for an f16 cache row, or 18
+        // q8_0 blocks dequantized into the same shared tile for a quantized row.
+        constexpr int kVecLoads = kMlaKeys * (kMlaDk/8);
+#pragma unroll
+        for (int i = tid; i < kVecLoads; i += kThreads) {
+            const int r = i / (kMlaDk/8);
+            const int c = (i % (kMlaDk/8)) * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (rows[r] >= 0) {
+                if constexpr (!KQ8) {
+                    v = *reinterpret_cast<const uint4 *>(rowbase[r] + int64_t(rows[r])*nbk1 + c*sizeof(half));
+                } else {
+                    const int blk = c / QK8_0;
+                    const int off = c - blk*QK8_0;
+                    const char * bp = rowbase[r] + int64_t(rows[r])*nbk1 + (int64_t) blk*sizeof(block_q8_0);
+                    const block_q8_0 * b = (const block_q8_0 *) bp;
+                    const float d = b->d;
+                    const uint16_t * q16 = (const uint16_t *) (b->qs + off);
+                    half h[8];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint16_t w = q16[j];
+                        h[2*j + 0] = __float2half(d * (float) (int8_t) (w & 0xff));
+                        h[2*j + 1] = __float2half(d * (float) (int8_t) (w >> 8));
+                    }
+                    v = *reinterpret_cast<const uint4 *>(h);
+                }
+            }
+            *reinterpret_cast<uint4 *>(&kt[r*kMlaDk + c]) = v;
+        }
+        __syncthreads();
+
+        // Q times this wave's 144-dimensional slice of the staged keys.
+        mla_c_frag sc;
+        rocwmma::fill_fragment(sc, 0.0f);
+        mla_k_frag kb;
+#pragma unroll
+        for (int s = 0; s < kMlaKSteps; ++s) {
+            rocwmma::load_matrix_sync(kb, (const half *) kt + sub*(kMlaDk/4) + s*16, kMlaDk);
+            rocwmma::mma_sync(sc, qa[s], kb, sc);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            part[sub][qg + i + 8*half_id][row] = sc[i];
+        }
+        __syncthreads();
+
+        // 8 lanes per head, 2 keys each.
+        if (tid < HEADS*8) {
+            const int h = tid / 8;
+            const int kl = tid % 8;
+            float x[2];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int kidx = kl*2 + kk;
+                float v = -FLT_MAX/2.0f;
+                if (rows[kidx] >= 0) {
+                    const int mcol = sparse ? rows[kidx] : j0 + kidx;
+                    const float bias = mask_row ? __half2float(mask_row[mcol]) : 0.0f;
+                    if (!mask_row || isfinite(bias)) {
+                        v = (part[0][h][kidx] + part[1][h][kidx] +
+                            part[2][h][kidx] + part[3][h][kidx])*scale + bias;
+                    }
+                }
+                x[kk] = v;
+            }
+            float mx = m_s[h];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                mx = fmaxf(mx, x[kk]);
+            }
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, off));
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const float e = mla_exp(x[kk] - mx);
+                sum += e;
+                ((half *) probs)[h*kMlaProbPitch + kl*2 + kk] = (__half)e;
+            }
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                sum += __shfl_xor(sum, off);
+            }
+            if (kl == 0) {
+                const float alpha = mla_exp(m_s[h] - mx);
+                l_s[h] = l_s[h]*alpha + sum;
+                m_s[h] = mx;
+                alpha_s[h] = alpha;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int c = 0; c < kMlaVSteps; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[c][i] *= alpha_s[qg + i + 8*half_id];
+            }
+        }
+        mla_q_frag pa;
+        rocwmma::load_matrix_sync(pa, (const half *) probs + qg*kMlaProbPitch, kMlaProbPitch);
+        mla_v_frag vb;
+#pragma unroll
+        for (int c = 0; c < kMlaVSteps; ++c) {
+            rocwmma::load_matrix_sync(vb, (const half *) kt + sub*(kMlaDv/4) + c*16, kMlaDk);
+            rocwmma::mma_sync(acc[c], pa, vb, acc[c]);
+        }
+        __syncthreads();
+    }
+
+    if (n_seg == 1 || any_live) {
+#pragma unroll
+        for (int c = 0; c < kMlaVSteps; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int head = qg + i + 8*half_id;
+                const int d = sub*(kMlaDv/4) + c*16 + row;
+                if (n_seg == 1) {
+                    const float inv = l_s[head] > 0.0f ? 1.0f/l_s[head] : 0.0f;
+                    dst[int64_t(t)*nbd2 + int64_t(head)*nbd1 + d] = acc[c][i]*inv;
+                } else {
+                    partials[((int64_t(t)*n_seg + seg)*HEADS + head)*kMlaDv + d] = acc[c][i];
+                }
+            }
+        }
+    }
+    if (n_seg > 1 && tid < HEADS) {
+        *(float4 *) (meta + ((int64_t(t)*HEADS + tid)*n_seg + seg)*4) =
+            make_float4(m_s[tid], l_s[tid], any_live ? 1.0f : 0.0f, 0.0f);
+    }
+}
+
+
+#if defined(RDNA3)
+using mla_r3_half16 = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using mla_r3_float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+static __device__ __forceinline__ mla_r3_float8 mla_r3_wmma(mla_r3_half16 a, mla_r3_half16 b, mla_r3_float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+static __device__ __forceinline__ mla_r3_half16 mla_r3_load16(const _Float16 * p) {
+    union {
+        mla_r3_half16 h;
+        uint4 u[2];
+    } v;
+    v.u[0] = *reinterpret_cast<const uint4 *>(p);
+    v.u[1] = *reinterpret_cast<const uint4 *>(p + 8);
+    return v.h;
+}
+#endif
+
+// gfx11 (RDNA3) MLA64 prefill: match gufo's MlaPrefill layout. HEADS query heads of one token share
+// each 32-key tile in LDS; waves split over 16-head groups and 4 dimension quarters. Q16 is contiguous
+// [n_q, heads, 576]. Sparse calls read the compact cell list, dense calls read the mask and skip key
+// tiles whose entries are all masked.
+template <int HEADS, bool KQ8>
+static __global__ void __launch_bounds__(HEADS*8, 1) flash_attn_mla64_r3(
+        const half * __restrict__ Q16, const char * __restrict__ K, const half * __restrict__ mask,
+        const int32_t * __restrict__ lists, const float * __restrict__ sinks, float * __restrict__ dst, half * __restrict__ dst16,
+        const float scale, const int n_kv, const int list_stride, const bool sparse,
+        const int64_t nbk1, const int64_t nb31, const int64_t nbd1, const int64_t nbd2,
+        const char * __restrict__ K_stream, const int32_t * __restrict__ lookup,
+        const int32_t n_first, const char * __restrict__ K_host,
+        const int n_seg, float * __restrict__ partials, float * __restrict__ meta) {
+#if defined(RDNA3)
+    constexpr int kThreads = HEADS * 8;
+    constexpr int kSplit   = 4;
+    constexpr int kTile    = 32;
+    constexpr int kKtPitch = kMlaDk + 8;
+    constexpr int kProbPitch = kTile + 8;
+    constexpr int kQkSteps = kMlaDk / kSplit / 16;
+    constexpr int kPvTiles = kMlaDv / kSplit / 16;
+    constexpr int kRowGroups = kMlaDk / 8;
+    constexpr int kVecLoads = kTile * kRowGroups;
+    constexpr int kGroups = (kVecLoads + kThreads - 1) / kThreads;
+
+    __shared__ __align__(16) half kt[kTile * kKtPitch];
+    __shared__ __align__(16) half probs[HEADS * kProbPitch];
+    __shared__ float part[kSplit][HEADS][16];
+    __shared__ int32_t rows[kTile];
+    __shared__ const char * rowbase[kTile];
+    __shared__ half mval[kTile];
+    __shared__ float m_s[HEADS], l_s[HEADS], alpha_s[HEADS];
+    __shared__ int sh_lo, sh_hi;
+
+    const int t = (int) blockIdx.x;
+    const int seg = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid % 32;
+    const int wave = tid / 32;
+    const int row = lane % 16;
+    const int half_id = lane / 16;
+    const int qg = (wave / kSplit) * 16;
+    const int sub = wave % kSplit;
+    const int qi = tid / 8;
+    const int kl = tid % 8;
+    const int k0 = kl * 4;
+
+    const int32_t * list = lists != nullptr ? lists + int64_t(t)*list_stride : nullptr;
+    const int count = sparse ? std::min(list[0], lookup != nullptr ? list_stride - 1 : n_kv) : n_kv;
+    const half * mask_row = mask != nullptr ? mask + int64_t(t)*nb31 : nullptr;
+
+    mla_r3_half16 qa[kQkSteps];
+    {
+        const _Float16 * qr = (const _Float16 *) Q16 + (int64_t(t)*HEADS + qg + row)*kMlaDk + sub*(kMlaDk/kSplit);
+#pragma unroll
+        for (int s = 0; s < kQkSteps; ++s) {
+            qa[s] = mla_r3_load16(qr + s*16);
+        }
+    }
+    if (tid < HEADS) {
+        m_s[tid] = (sinks && seg == 0) ? sinks[tid] : -INFINITY;
+        l_s[tid] = (sinks && seg == 0) ? 1.0f : 0.0f;
+    }
+    mla_r3_float8 acc[kPvTiles] = {};
+
+    int base_lo = 0, base_hi = count;
+    if (!sparse && mask_row) {
+        if (tid == 0) { sh_lo = n_kv; sh_hi = -1; }
+        __syncthreads();
+        int lmin = n_kv, lmax = -1;
+        for (int i = tid; i < n_kv; i += kThreads) {
+            const uint16_t u = __half_as_ushort(mask_row[i]);
+            if ((u & 0x7C00u) != 0x7C00u) {
+                lmin = lmin < i ? lmin : i;
+                lmax = lmax > i ? lmax : i;
+            }
+        }
+        if (lmax >= 0) {
+            atomicMin(&sh_lo, lmin);
+            atomicMax(&sh_hi, lmax);
+        }
+        __syncthreads();
+        if (sh_hi < 0) {
+            base_lo = base_hi = 0;
+        } else {
+            base_lo = (sh_lo / kTile) * kTile;
+            base_hi = std::min(n_kv, ((sh_hi / kTile) + 1) * kTile);
+        }
+    }
+    const int n_tiles = (base_hi - base_lo + kTile - 1)/kTile;
+    const int t_per_seg = n_seg > 1 ? (n_tiles + n_seg - 1)/n_seg : n_tiles;
+    const int j_lo = n_seg > 1 ? std::min(base_lo + seg*t_per_seg*kTile, base_hi) : base_lo;
+    const int j_hi = n_seg > 1 ? std::min(base_lo + (seg + 1)*t_per_seg*kTile, base_hi) : base_hi;
+
+    bool any_live = false;
+    for (int j0 = j_lo; j0 < j_hi; j0 += kTile) {
+        if (tid < kTile) {
+            int32_t k = -1;
+            int32_t cell = -1;
+            const char * base = K;
+            if (sparse) {
+                if (j0 + tid < count) {
+                    cell = list[1 + j0 + tid];
+                    k = cell;
+                }
+            } else if (j0 + tid < count) {
+                cell = j0 + tid;
+                k = cell;
+            }
+            if (k >= 0 && lookup != nullptr && k >= n_first) {
+                const int32_t pos = lookup[k];
+                if (pos >= 0) {
+                    base = K_stream;
+                    k = pos;
+                } else {
+                    base = K_host;
+                }
+            }
+            half mv = __float2half(-INFINITY);
+            if (k >= 0) {
+                if (mask_row) {
+                    mv = mask_row[cell >= 0 ? cell : k];
+                    if (isinf(__half2float(mv))) {
+                        k = -1;
+                    }
+                } else {
+                    mv = __float2half(0.0f);
+                }
+            }
+            rows[tid] = k;
+            rowbase[tid] = base;
+            mval[tid] = mv;
+        }
+        __syncthreads();
+        bool live = false;
+        if (tid < kTile) {
+            live = rows[tid] >= 0;
+        }
+        if (!__syncthreads_or(live)) {
+            continue;
+        }
+        any_live = true;
+
+        uint4 v[kGroups];
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+            const int i = tid + g*kThreads;
+            v[g] = make_uint4(0, 0, 0, 0);
+            if (i < kVecLoads) {
+                const int r = i / kRowGroups;
+                const int c = (i % kRowGroups) * 8;
+                if (rows[r] >= 0) {
+                    if constexpr (!KQ8) {
+                        v[g] = *reinterpret_cast<const uint4 *>(rowbase[r] + int64_t(rows[r])*nbk1 + c*sizeof(half));
+                    } else {
+                        const int blk = c / QK8_0;
+                        const int off = c - blk*QK8_0;
+                        const char * bp = rowbase[r] + int64_t(rows[r])*nbk1 + (int64_t) blk*sizeof(block_q8_0);
+                        const block_q8_0 * b = (const block_q8_0 *) bp;
+                        const float d = b->d;
+                        const uint16_t * q16 = (const uint16_t *) (b->qs + off);
+                        half h[8];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint16_t w = q16[j];
+                            h[2*j + 0] = __float2half(d * (float) (int8_t) (w & 0xff));
+                            h[2*j + 1] = __float2half(d * (float) (int8_t) (w >> 8));
+                        }
+                        v[g] = *reinterpret_cast<const uint4 *>(h);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+            const int i = tid + g*kThreads;
+            if (i < kVecLoads) {
+                const int r = i / kRowGroups;
+                const int c = (i % kRowGroups) * 8;
+                *reinterpret_cast<uint4 *>(kt + r*kKtPitch + c) = v[g];
+            }
+        }
+        __syncthreads();
+
+        mla_r3_float8 sc[2] = {};
+        {
+            const _Float16 * kr = (const _Float16 *) kt + row*kKtPitch + sub*(kMlaDk/kSplit);
+#pragma unroll
+            for (int s = 0; s < kQkSteps; ++s) {
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    sc[b] = mla_r3_wmma(qa[s], mla_r3_load16(kr + b*16*kKtPitch + s*16), sc[b]);
+                }
+            }
+        }
+
+        float x[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                part[sub][qg + 2*i + half_id][row] = sc[b][i];
+            }
+            __syncthreads();
+            if ((kl >> 2) == b) {
+                const int base_k = (kl & 3)*4;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int kidx = base_k + kk;
+                    const int tile_k = b*16 + kidx;
+                    if (rows[tile_k] >= 0) {
+                        float val = (part[0][qi][kidx] + part[1][qi][kidx] +
+                                     part[2][qi][kidx] + part[3][qi][kidx])*scale;
+                        if (mask_row) {
+                            val += __half2float(mval[tile_k]);
+                        }
+                        x[kk] = val;
+                    }
+                }
+            }
+            if (b == 0) {
+                __syncthreads();
+            }
+        }
+
+        {
+            const float m_old = m_s[qi];
+            float mx = m_old;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                mx = fmaxf(mx, x[k]);
+            }
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, off));
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float e = x[k] == -INFINITY ? 0.0f : __expf(x[k] - mx);
+                sum += e;
+                probs[qi*kProbPitch + k0 + k] = __float2half(e);
+            }
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                sum += __shfl_xor(sum, off);
+            }
+            if (kl == 0) {
+                const float alpha = mx == -INFINITY ? 1.0f : __expf(m_old - mx);
+                l_s[qi] = l_s[qi]*alpha + sum;
+                m_s[qi] = mx;
+                alpha_s[qi] = alpha;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = alpha_s[qg + 2*i + half_id];
+#pragma unroll
+            for (int c = 0; c < kPvTiles; ++c) {
+                acc[c][i] *= a;
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const mla_r3_half16 pa = mla_r3_load16((const _Float16 *) probs + (qg + row)*kProbPitch + b*16);
+#pragma unroll
+            for (int c = 0; c < kPvTiles; c += 2) {
+                const uint32_t d = sub*(kMlaDv/kSplit) + c*16 + 2*row;
+                uint32_t ev[8], od[8];
+#pragma unroll
+                for (int k = 0; k < 16; k += 2) {
+                    const uint32_t w0 = *reinterpret_cast<const uint32_t *>(kt + (b*16 + k)*kKtPitch + d);
+                    const uint32_t w1 = *reinterpret_cast<const uint32_t *>(kt + (b*16 + k + 1)*kKtPitch + d);
+                    ev[k/2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+                    od[k/2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+                }
+                acc[c]   = mla_r3_wmma(pa, __builtin_bit_cast(mla_r3_half16, ev), acc[c]);
+                acc[c+1] = mla_r3_wmma(pa, __builtin_bit_cast(mla_r3_half16, od), acc[c+1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_seg == 1 || any_live) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int head = qg + 2*i + half_id;
+            const float inv = n_seg == 1 && l_s[head] > 0.0f ? 1.0f/l_s[head] : 0.0f;
+#pragma unroll
+            for (int c = 0; c < kPvTiles; c += 2) {
+                const int d = sub*(kMlaDv/kSplit) + c*16 + 2*row;
+                if (n_seg == 1 && dst16 != nullptr) {
+                    half * p = dst16 + int64_t(t)*nbd2 + int64_t(head)*nbd1 + d;
+                    p[0] = __float2half_rn(acc[c][i]*inv);
+                    p[1] = __float2half_rn(acc[c+1][i]*inv);
+                } else {
+                    float * p = n_seg == 1
+                        ? dst + int64_t(t)*nbd2 + int64_t(head)*nbd1 + d
+                        : partials + ((int64_t(t)*n_seg + seg)*HEADS + head)*kMlaDv + d;
+                    p[0] = n_seg == 1 ? acc[c][i]*inv   : acc[c][i];
+                    p[1] = n_seg == 1 ? acc[c+1][i]*inv : acc[c+1][i];
+                }
+            }
+        }
+    }
+    if (n_seg > 1 && tid < HEADS) {
+        *(float4 *) (meta + ((int64_t(t)*HEADS + tid)*n_seg + seg)*4) =
+            make_float4(m_s[tid], l_s[tid], any_live ? 1.0f : 0.0f, 0.0f);
+    }
+#else
+    GGML_UNUSED_VARS(Q16, K, mask, lists, sinks, dst, dst16, scale, n_kv, list_stride, sparse,
+        nbk1, nb31, nbd1, nbd2, K_stream, lookup, n_first, K_host, n_seg, partials, meta);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// combines the n_seg partial softmaxes of one query (grid (n_q, heads), block 128: one float4 per thread):
+// m* = max_s m_s, l* = sum_s l_s exp(m_s - m*), out = sum_{live s} acc_s exp(m_s - m*) / l*.
+// Metadata is contiguous per (t, head) across segments, and masked-out segments (v.z == 0) skip reading partials.
+template <int HEADS>
+static __global__ void __launch_bounds__(128, 2) mla_merge(
+        const float * __restrict__ partials, const float * __restrict__ meta, float * __restrict__ dst,
+        block_q8_1  * __restrict__ v_q8,
+        const int n_q, const int n_seg, const int64_t nbd1, const int64_t nbd2) {
+    const int t    = blockIdx.x;
+    const int head = blockIdx.y;
+
+    __shared__ float s_w[64];
+    __shared__ int   s_idx[64];
+    __shared__ float s_inv;
+    __shared__ int   s_nact;
+
+    if (threadIdx.x == 0) {
+        const float4 * mrow = (const float4 *) meta + (int64_t(t)*HEADS + head)*n_seg;
+        float m = -FLT_MAX/2.0f, l = 0.0f;
+        for (int s = 0; s < n_seg; ++s) {
+            const float4 v = mrow[s];
+            const float m_s = v.x;
+            const float l_s = v.y;
+            if (m_s > m) {
+                l = l*mla_exp(m - m_s) + l_s;
+                m = m_s;
+            } else {
+                l += l_s*mla_exp(m_s - m);
+            }
+        }
+        int nact = 0;
+        for (int s = 0; s < n_seg; ++s) {
+            const float4 v = mrow[s];
+            if (v.z != 0.0f) {
+                s_idx[nact] = s;
+                s_w[nact]   = mla_exp(v.x - m);
+                ++nact;
+            }
+        }
+        s_nact = nact;
+        s_inv  = l > 0.0f ? 1.0f/l : 0.0f;
+    }
+    __syncthreads();
+
+    const int   nact = s_nact;
+    const float inv  = s_inv;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 * base = (const float4 *) (partials + (int64_t(t)*n_seg*HEADS + head)*kMlaDv) + threadIdx.x;
+    const int64_t seg_stride = (int64_t) HEADS * (kMlaDv / 4);
+    for (int k = 0; k < nact; ++k) {
+        const float  w = s_w[k];
+        const float4 p = base[s_idx[k]*seg_stride];
+        acc.x += p.x*w;
+        acc.y += p.y*w;
+        acc.z += p.z*w;
+        acc.w += p.w*w;
+    }
+    acc.x *= inv; acc.y *= inv; acc.z *= inv; acc.w *= inv;
+    float * out = dst + int64_t(t)*nbd2 + int64_t(head)*nbd1 + 4*threadIdx.x;
+    if (((uintptr_t) out & 15) == 0) {
+        *(float4 *) out = acc;
+    } else {
+        out[0] = acc.x; out[1] = acc.y; out[2] = acc.z; out[3] = acc.w;
+    }
+    if (v_q8) {
+        // 8 consecutive threads own 32 consecutive elements = 1 block_q8_1; written in wv_b's [head, token, 512] layout
+        const int lane8 = threadIdx.x & 7;
+        const int blk   = threadIdx.x >> 3;
+        float amax = fmaxf(fmaxf(fabsf(acc.x), fabsf(acc.y)), fmaxf(fabsf(acc.z), fabsf(acc.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 1, 32));
+        const float d = amax / 127.0f;
+        int8_t qs[4];
+        qs[0] = amax == 0.0f ? 0 : (int8_t) roundf(acc.x / d);
+        qs[1] = amax == 0.0f ? 0 : (int8_t) roundf(acc.y / d);
+        qs[2] = amax == 0.0f ? 0 : (int8_t) roundf(acc.z / d);
+        qs[3] = amax == 0.0f ? 0 : (int8_t) roundf(acc.w / d);
+        int sumq = (int) qs[0] + (int) qs[1] + (int) qs[2] + (int) qs[3];
+        sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, 4, 32);
+        sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, 2, 32);
+        sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, 1, 32);
+        block_q8_1 * b = v_q8 + ((int64_t) head * n_q + t) * (kMlaDv / QK8_1) + blk;
+        *(int32_t *) (b->qs + 4 * lane8) = *(const int32_t *) qs;
+        if (lane8 == 0) {
+            b->ds = make_half2(d, d * sumq);
+        }
+    }
+}
+
+} // namespace
+
+// the gate, per device: the scheduler asks supports_op before it picks a backend, so the same predicate has to answer
+// there (a list call has no dense fallback)
+static bool fa_mla64_fits_cc(int cc, const ggml_tensor * dst) {
+    static const int mla64_env = getenv("GGML_CUDA_FA_MLA64") ? (ggml_env_flag("GGML_CUDA_FA_MLA64", false) ? 1 : 0) : -1;
+    const bool enabled = mla64_env >= 0 ? mla64_env != 0 : (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
+    if (!enabled) {
+        return false;
+    }
+    if (!(GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc))) {
+        return false;
+    }
+    // Keep one query on MMA. DFly2 acceptance depends on MMA numerics.
+    int min_q = ggml_get_op_params_i32(dst, 9);
+    if (min_q <= 0) {
+        min_q = GGML_CUDA_CC_IS_RDNA3_5(cc) ? 1 : 2;
+    }
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max < 0) {
+        return false;
+    }
+    const bool sparse = n_kv_max > 0;
+    // with a selection bound the walk is the list, not the cache: with the split MLA64 walk, parallelized
+    // hy4_cell_list, and fused Q/V side copies, the list kernel beats MMA at every cache length from 1 query up
+    // (including the 1-token MTP draft steps).
+    int sparse_min_q = ggml_get_op_params_i32(dst, 10);
+    if (sparse_min_q <= 0) {
+        sparse_min_q = 1;
+    }
+    const int sparse_ratio = ggml_get_op_params_i32(dst, 11);
+    // KV streaming: the cache's rows past the card-resident prefix live in host memory, so there is no dense
+    // fallback (it would copy the whole view) and the list walk is the only path, at any row count
+    const ggml_tensor * stream = dst->src[6];
+    const bool streamed = stream != nullptr;
+    const int64_t n_q = dst->src[0]->ne[1];
+    if (streamed) {
+        if (!sparse) {
+            return false;
+        }
+        if (n_q < 1) {
+            return false;
+        }
+    } else if (sparse && n_q <= 8) {
+        if (n_q < sparse_min_q) {
+            return false;
+        }
+        if (dst->src[1]->ne[1] < (int64_t) sparse_ratio*n_kv_max) {
+            return false;
+        }
+    } else if (n_q < min_q) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * list = dst->src[5];   // a prebuilt compact cell list
+    const ggml_tensor * lookup = dst->src[7];
+    int32_t stream_first = 0;
+    int64_t host_stride = 0;
+    memcpy(&host_stride, dst->op_params + 8, sizeof(host_stride));
+    if (streamed) {
+        stream_first = ggml_get_op_params_i32(dst, 5);
+        if (lookup == nullptr || lookup->type != GGML_TYPE_I32 || lookup->ne[0] < stream_first ||
+                stream->type != dst->src[1]->type || stream->ne[0] != dst->src[1]->ne[0] ||
+                stream->nb[1] != dst->src[1]->nb[1] || host_stride != dst->src[1]->nb[1]) {
+            return false;
+        }
+    }
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) { return false; }
+    // the mask is optional with a prebuilt list: every listed key is visible, so its bias is zero
+    const bool mask_ok = list != nullptr ? mask == nullptr :
+        (mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] == K->ne[1] &&
+         mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1);
+    const bool list_ok = list == nullptr ||
+        (n_kv_max > 0 && list->type == GGML_TYPE_I32 && list->ne[0] >= 2 && list->ne[2] == 1 && list->ne[3] == 1 &&
+         (list->ne[1] == 1 || list->ne[1] == Q->ne[1]));
+    if (Q->type != GGML_TYPE_F32 ||
+            (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) ||
+            V->type != K->type || dst->type != GGML_TYPE_F32 || !mask_ok || !list_ok ||
+            Q->ne[0] != kMlaDk || K->ne[0] != kMlaDk || V->ne[0] != kMlaDv ||
+            (Q->ne[2] != 32 && Q->ne[2] != 64) || K->ne[2] != 1 || V->ne[2] != 1 ||
+            Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || K->ne[1] == 0 ||
+            (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Q->ne[2]))) {
+        return false;
+    }
+    // V must share K's rows: PV reads the first 512 halves of the staged key row.
+    const bool v_is_k = V->data == K->data && (V->view_src == nullptr || V->view_src == K->view_src || V->view_src == K);
+    if (!v_is_k || V->nb[1] != K->nb[1]) { return false; }
+    // Q is either a contiguous [576, tokens, heads] tensor (head-major) or the model's permuted view of
+    // [576, heads, tokens] (token-major); the staging kernel takes both strides
+    const bool q_layout_ok = Q->nb[0] == sizeof(float) &&
+        ((Q->nb[2] == kMlaDk*sizeof(float) && Q->nb[1] == (int64_t) Q->ne[2]*Q->nb[2]) ||
+         (Q->nb[1] == kMlaDk*sizeof(float) && Q->nb[2] == (int64_t) Q->ne[1]*Q->nb[1]));
+    const bool final_ok = q_layout_ok && K->nb[0] == ggml_type_size(K->type) &&
+        V->nb[0] == ggml_type_size(V->type) &&
+        K->nb[1] == ggml_row_size(K->type, kMlaDk) && V->nb[1] == K->nb[1] &&
+        (mask == nullptr || (mask->nb[0] == sizeof(half) && (uintptr_t) mask->data % 16 == 0)) &&
+        (list == nullptr || (list->nb[0] == sizeof(int32_t) && (uintptr_t) list->data % 4 == 0)) &&
+        dst->nb[0] == sizeof(float) && dst->nb[1] == kMlaDv*sizeof(float) &&
+        dst->ne[0] == kMlaDv && dst->ne[1] == Q->ne[2] && dst->ne[2] == Q->ne[1] &&
+        (uintptr_t) Q->data % 16 == 0 && (uintptr_t) K->data % 16 == 0 &&
+        (!streamed || ((uintptr_t) stream->data % 16 == 0 && (uintptr_t) lookup->data % 4 == 0)) &&
+        (uintptr_t) dst->data % 16 == 0;
+    return final_ok;
+}
+
+static bool fa_mla64_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    return fa_mla64_fits_cc(ggml_cuda_info().devices[ctx.device].cc, dst);
+}
+
+static bool ggml_cuda_flash_attn_ext_mla64(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!fa_mla64_fits(ctx, dst)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * list = dst->src[5];
+    const ggml_tensor * stream = dst->src[6];
+    const ggml_tensor * lookup = dst->src[7];
+    const float scale = *(const float *) dst->op_params;
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const bool sparse = n_kv_max > 0;
+    const int32_t stream_first = stream ? ggml_get_op_params_i32(dst, 5) : 0;
+    uintptr_t host_ptr = 0;
+    memcpy(&host_ptr, dst->op_params + 6, sizeof(host_ptr));
+    const int n_q = (int) Q->ne[1];
+    const int heads = (int) Q->ne[2];
+
+    const int64_t q_nelem = (int64_t) n_q * heads * kMlaDk;
+    ggml_cuda_pool_alloc<half> q16_pool(ctx.pool());
+    const half * q16_ptr = nullptr;
+    if (ctx.mla_q16_buf != nullptr && ctx.mla_q16_src == Q->data && ctx.mla_q16_nelem == q_nelem &&
+            Q->nb[2] == kMlaDk*sizeof(float) && Q->nb[1] == (size_t) heads*kMlaDk*sizeof(float)) {
+        q16_ptr = ctx.mla_q16_buf;
+        ctx.mla_q16_src = nullptr;
+    } else {
+        q16_pool.alloc((size_t) q_nelem);
+        const dim3 q_blocks(n_q*heads, 1, 1);
+        const auto q_launch = ggml_cuda_kernel_launch_params(q_blocks, dim3(128, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(mla_q_to_f16, q_launch, (const float *) Q->data, q16_pool.ptr, scale, heads,
+            Q->nb[1], Q->nb[2], (int64_t) heads*kMlaDk, (int64_t) kMlaDk);
+        q16_ptr = q16_pool.ptr;
+    }
+
+    // the graph's list is already compact; otherwise the sparse mask is compacted per call
+    const int list_cap = list ? (int) list->ne[0] - 1 : (int) std::min<int64_t>(n_kv_max, K->ne[1]);
+    const int list_stride = list ? (int) (list->nb[1]/sizeof(int32_t)) : list_cap + 1;
+    ggml_cuda_pool_alloc<int32_t> lists(ctx.pool());
+    const int32_t * lists_ptr = nullptr;
+    if (list) {
+        lists_ptr = (const int32_t *) list->data;
+    } else if (sparse) {
+        lists.alloc(size_t(n_q)*(list_cap + 1));
+        ggml_cuda_flash_attn_ext_compact_mask(mask, lists.ptr, list_cap, 1, ctx.stream());
+        lists_ptr = lists.ptr;
+    }
+
+    const int64_t nb31 = mask ? mask->nb[1]/sizeof(half) : 0;
+    const char                * k_stream = stream ? (const char *) stream->data : nullptr;
+    const int32_t             * k_lookup = lookup ? (const int32_t *) lookup->data : nullptr;
+    const char                * k_host   = stream ? (const char *) host_ptr : nullptr;
+    const bool                  k_q8     = K->type == GGML_TYPE_Q8_0;
+
+    // one block per query per segment: a decode or verify batch (1-16 queries) is cut so the blocks fill the GPU,
+    // two 16-key tiles per segment at least; a prefill batch has queries enough and keeps the single-block walk
+    const int split_max = 64;
+    const int n_walk = list || sparse ? list_cap : (int) K->ne[1];
+    const int n_tiles_max = std::max(1, (n_walk + kMlaKeys - 1)/kMlaKeys);
+    int n_seg = 1;
+    if (split_max > 0 && n_q <= 16) {
+        n_seg = std::max(1, std::min({ split_max, std::min(32, split_max/n_q), (n_tiles_max + 1)/2 }));
+    }
+    const size_t n_acc  = size_t(n_q)*n_seg*heads*kMlaDv;
+    const size_t n_meta = size_t(n_q)*heads*n_seg*4;
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), n_seg > 1 ? n_acc + n_meta : 0);
+    float * meta_ptr = n_seg > 1 ? part.ptr + n_acc : nullptr;
+    const auto launch = ggml_cuda_kernel_launch_params(dim3(n_q, n_seg, 1), dim3(heads*8, 1, 1), 0, ctx.stream());
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (GGML_CUDA_CC_IS_RDNA3(cc)) {
+        half * dst16 = nullptr;
+        if (n_seg == 1 && ctx.attn16_buf != nullptr && ctx.attn16_src == dst->data &&
+                ctx.attn16_nelem == ggml_nelements(dst)) {
+            dst16 = ctx.attn16_buf;
+        }
+        if (heads == 64) {
+            if (k_q8) {
+                ggml_cuda_kernel_launch(flash_attn_mla64_r3<64, true>, launch, q16_ptr, (const char *) K->data,
+                    mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                    (float *) dst->data, dst16, scale, (int) K->ne[1], list_stride, sparse,
+                    K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                    k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+            } else {
+                ggml_cuda_kernel_launch(flash_attn_mla64_r3<64, false>, launch, q16_ptr, (const char *) K->data,
+                    mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                    (float *) dst->data, dst16, scale, (int) K->ne[1], list_stride, sparse,
+                    K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                    k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+            }
+        } else {
+            if (k_q8) {
+                ggml_cuda_kernel_launch(flash_attn_mla64_r3<32, true>, launch, q16_ptr, (const char *) K->data,
+                    mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                    (float *) dst->data, dst16, scale, (int) K->ne[1], list_stride, sparse,
+                    K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                    k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+            } else {
+                ggml_cuda_kernel_launch(flash_attn_mla64_r3<32, false>, launch, q16_ptr, (const char *) K->data,
+                    mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                    (float *) dst->data, dst16, scale, (int) K->ne[1], list_stride, sparse,
+                    K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                    k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+            }
+        }
+        if (n_seg > 1) {
+            block_q8_1 * v_q8 = nullptr;
+            if (n_q <= 8 && ctx.q8_arena != nullptr &&
+                    dst->nb[1] == kMlaDv * sizeof(float) && dst->nb[2] == (size_t) heads * kMlaDv * sizeof(float)) {
+                const size_t bytes = (size_t) (kMlaDv / QK8_1) * n_q * heads * sizeof(block_q8_1);
+                const size_t off   = (ctx.q8_arena_used + 255) & ~(size_t) 255;
+                if (off + bytes <= ctx.q8_arena_size) {
+                    ctx.q8_arena_used = off + bytes;
+                    v_q8 = (block_q8_1 *) (ctx.q8_arena + off);
+                    ctx.mla_v_q8_ptr = (const char *) v_q8;
+                    ctx.mla_v_q8_src = dst;
+                    ctx.mla_v_q8_ne1 = n_q;
+                    ctx.mla_v_q8_ne2 = heads;
+                }
+            }
+            const auto merge = ggml_cuda_kernel_launch_params(dim3(n_q, heads, 1), dim3(128, 1, 1), 0, ctx.stream());
+            if (heads == 64) {
+                ggml_cuda_kernel_launch(mla_merge<64>, merge, part.ptr, meta_ptr, (float *) dst->data, v_q8, n_q, n_seg,
+                    dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+            } else {
+                ggml_cuda_kernel_launch(mla_merge<32>, merge, part.ptr, meta_ptr, (float *) dst->data, v_q8, n_q, n_seg,
+                    dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (heads == 64) {
+        if (k_q8) {
+            ggml_cuda_kernel_launch(flash_attn_mla64<64, true>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        } else {
+            ggml_cuda_kernel_launch(flash_attn_mla64<64, false>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        }
+    } else {
+        if (k_q8) {
+            ggml_cuda_kernel_launch(flash_attn_mla64<32, true>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        } else {
+            ggml_cuda_kernel_launch(flash_attn_mla64<32, false>, launch, q16_ptr, (const char *) K->data,
+                mask ? (const half *) mask->data : nullptr, lists_ptr, sinks ? (const float *) sinks->data : nullptr,
+                (float *) dst->data, scale, (int) K->ne[1], list_stride, sparse,
+                K->nb[1], nb31, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float),
+                k_stream, k_lookup, stream_first, k_host, n_seg, part.ptr, meta_ptr);
+        }
+    }
+    if (n_seg > 1) {
+        block_q8_1 * v_q8 = nullptr;
+        if (n_q <= 8 && ctx.q8_arena != nullptr &&
+                dst->nb[1] == kMlaDv * sizeof(float) && dst->nb[2] == (size_t) heads * kMlaDv * sizeof(float)) {
+            const size_t bytes = (size_t) (kMlaDv / QK8_1) * n_q * heads * sizeof(block_q8_1);
+            const size_t off   = (ctx.q8_arena_used + 255) & ~(size_t) 255;
+            if (off + bytes <= ctx.q8_arena_size) {
+                ctx.q8_arena_used = off + bytes;
+                v_q8 = (block_q8_1 *) (ctx.q8_arena + off);
+                ctx.mla_v_q8_ptr = (const char *) v_q8;
+                ctx.mla_v_q8_src = dst;
+                ctx.mla_v_q8_ne1 = n_q;
+                ctx.mla_v_q8_ne2 = heads;
+            }
+        }
+        const auto merge = ggml_cuda_kernel_launch_params(dim3(n_q, heads, 1), dim3(128, 1, 1), 0, ctx.stream());
+        if (heads == 64) {
+            ggml_cuda_kernel_launch(mla_merge<64>, merge, part.ptr, meta_ptr, (float *) dst->data, v_q8, n_q, n_seg,
+                dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+        } else {
+            ggml_cuda_kernel_launch(mla_merge<32>, merge, part.ptr, meta_ptr, (float *) dst->data, v_q8, n_q, n_seg,
+                dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_flash_attn_ext_mla64_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    return fa_mla64_fits(ctx, dst);
+}
+#else
+bool ggml_cuda_flash_attn_ext_mla64_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, dst);
+    return false;
+}
+#endif // defined(GGML_USE_HIP)
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
@@ -969,6 +2001,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_flash_attn_ext_mla64(ctx, dst)) {
+        return;
+    }
+#endif
+    if (dst->src[5] != nullptr) {
+        // the graph dropped the dense mask in favour of a prebuilt list, which only the MLA64 list kernel reads;
+        // the build-time gate is the same one that accepted the call there, so reaching this is a configuration bug
+        GGML_ABORT("flash_attn_ext: a compact cell list needs the MLA64 list kernel "
+                   "(GGML_CUDA_FA_MLA64=1 on RDNA4, RDNA4 attention device, n_kv/n_tokens inside its gate)");
+    }
     if (ggml_cuda_flash_attn_ext_wmma_gqa12(ctx, dst)) {
         return;
     }
@@ -988,5 +2031,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    if (dst->src[5] != nullptr) {
+        return fa_mla64_fits_cc(ggml_cuda_info().devices[device].cc, dst);
+    }
+#endif
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }

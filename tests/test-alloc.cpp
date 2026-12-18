@@ -617,6 +617,241 @@ static void test_reallocation() {
     }
 }
 
+// Several plans in one set of buffers: reserving a second graph keeps the layout of the first, so the first shape
+// is allocated again without a reservation, at the addresses its reservation gave it.
+static void test_multi_plans() {
+    dummy_backend             backend_a = dummy_backend_init(SIZE_MAX);
+    dummy_backend             backend_b = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_b.buffer_type };
+
+    struct shape {
+        ggml_context *   ctx;
+        ggml_cgraph *    graph;
+        ggml_context_ptr ctx_ptr;
+        ggml_tensor *    t[3];
+    };
+
+    // two shapes of three tensors each, built again for every allocation so that each one sees a fresh graph
+    auto build_a = [&]() {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        shape s{ ctx, graph, std::move(ctx_ptr), {} };
+        s.t[0] = make_input_with_size(ctx, 64);
+        s.t[1] = ggml_scale(ctx, s.t[0], 2.0f);
+        s.t[2] = ggml_scale(ctx, s.t[1], 2.0f);
+        ggml_set_output(s.t[2]);
+        ggml_build_forward_expand(graph, s.t[2]);
+        return s;
+    };
+    auto build_b = [&]() {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        shape s{ ctx, graph, std::move(ctx_ptr), {} };
+        s.t[0] = make_input_with_size(ctx, 8);
+        s.t[1] = ggml_scale(ctx, s.t[0], 2.0f);
+        s.t[2] = ggml_add(ctx, s.t[1], s.t[1]); // another wiring
+        ggml_set_output(s.t[2]);
+        ggml_build_forward_expand(graph, s.t[2]);
+        return s;
+    };
+
+    int a_nodes[3] = { 0, 0, 0 };
+    int a_leafs[1] = { 0 };
+    int b_nodes[3] = { 1, 1, 1 };
+    int b_leafs[1] = { 1 };
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_set_max_plans(galloc.get(), 4);
+
+    uint8_t * a_data[3] = {};
+    uint8_t * b_data[3] = {};
+    {
+        shape a = build_a();
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        for (int i = 0; i < 3; i++) {
+            a_data[i] = (uint8_t *) a.t[i]->data;
+        }
+        GGML_ASSERT(backend_a.context->allocated_total() == 64);
+    }
+    {
+        shape b = build_b();
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), b.graph, b_nodes, b_leafs));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), b.graph, b_nodes, b_leafs));
+        for (int i = 0; i < 3; i++) {
+            b_data[i] = (uint8_t *) b.t[i]->data;
+        }
+        GGML_ASSERT(backend_b.context->allocated_total() == 16);
+    }
+
+    // both shapes again, without a reservation in between, at the same addresses
+    for (int rep = 0; rep < 2; rep++) {
+        {
+            shape a = build_a();
+            GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+            check_all_allocated(a.graph);
+            for (int i = 0; i < 3; i++) {
+                GGML_ASSERT(a.t[i]->data == a_data[i]);
+            }
+        }
+        {
+            shape b = build_b();
+            GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), b.graph, b_nodes, b_leafs));
+            check_all_allocated(b.graph);
+            for (int i = 0; i < 3; i++) {
+                GGML_ASSERT(b.t[i]->data == b_data[i]);
+            }
+        }
+    }
+    // each buffer holds what its largest graph needs (a: the input, the scales run in place)
+    GGML_ASSERT(backend_a.context->allocated_total() == 64);
+    GGML_ASSERT(backend_b.context->allocated_total() == 16);
+
+    {
+        // smaller tensors fit the plan
+        shape b = build_b();
+        b.t[0]->ne[0] = 2;
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), b.graph, b_nodes, b_leafs));
+        for (int i = 0; i < 3; i++) {
+            GGML_ASSERT(b.t[i]->data == b_data[i]);
+        }
+    }
+    {
+        // larger ones, or another buffer assignment, do not: a multi-buffer graph is reserved by its caller
+        shape a = build_a();
+        a.t[0]->ne[0] = 96;
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        a.t[0]->ne[0] = 64;
+        int a_nodes_b[3] = { 0, 0, 1 };
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes_b, a_leafs));
+    }
+    {
+        // a graph whose tensors an earlier allocation placed is served by its plan as it is
+        shape a = build_a();
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        for (int i = 0; i < 3; i++) {
+            GGML_ASSERT(a.t[i]->data == a_data[i]);
+        }
+    }
+    {
+        // reserving the first shape again refreshes its own plan; the other one is still there
+        shape b = build_b();
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), b.graph, b_nodes, b_leafs));
+        shape a = build_a();
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        shape b2 = build_b();
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), b2.graph, b_nodes, b_leafs));
+        for (int i = 0; i < 3; i++) {
+            GGML_ASSERT(b2.t[i]->data == b_data[i]);
+        }
+    }
+
+    {
+        // a reservation of the same wiring that the plan already serves leaves the plan alone: the wider layout
+        // stays for the wider graphs
+        shape a = build_a();
+        a.t[0]->ne[0] = 8;                          // narrower, same wiring
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        shape a2 = build_a();
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a2.graph, a_nodes, a_leafs));
+        for (int i = 0; i < 3; i++) {
+            GGML_ASSERT(a2.t[i]->data == a_data[i]);
+        }
+        // reserved narrow first, the wide reservation then re-lays the plan out
+        shape b = build_b();
+        b.t[0]->ne[0] = 2;
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), b.graph, b_nodes, b_leafs));
+        shape b2 = build_b();
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), b2.graph, b_nodes, b_leafs));
+        for (int i = 0; i < 3; i++) {
+            GGML_ASSERT(b2.t[i]->data == b_data[i]);
+        }
+    }
+
+    // one layout only (the default): the reservation of b replaced a's, so a must be reserved again
+    ggml_gallocr_set_max_plans(galloc.get(), 1);
+    {
+        shape a = build_a();
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, a_nodes, a_leafs));
+        shape b = build_b();
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), b.graph, b_nodes, b_leafs));
+    }
+}
+
+// both shapes in one chunked buffer: a reallocation keeps every chunk at least as large as any plan laid out in it,
+// so the other plan is still allocated from it
+static void test_multi_plans_chunks() {
+    dummy_backend             backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_backend_buffer_type_t bufts[1] = { &backend.buffer_type };
+
+    struct shape {
+        ggml_context *   ctx;
+        ggml_cgraph *    graph;
+        ggml_context_ptr ctx_ptr;
+        ggml_tensor *    t[4];
+        int              n;
+    };
+
+    // 24 | 16 in two chunks of at most 32 bytes (the add runs in place in its second input)
+    auto build_a = [&]() {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        shape s{ ctx, graph, std::move(ctx_ptr), {}, 4 };
+        s.t[0] = make_input_with_size(ctx, 24);
+        s.t[1] = make_input_with_size(ctx, 16);
+        s.t[2] = ggml_view_1d(ctx, s.t[0], 4, 0);
+        s.t[3] = ggml_add(ctx, s.t[2], s.t[1]);
+        ggml_set_output(s.t[3]);
+        ggml_build_forward_expand(graph, s.t[3]);
+        return s;
+    };
+    // 20 | 20
+    auto build_c = [&]() {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        shape s{ ctx, graph, std::move(ctx_ptr), {}, 3 };
+        s.t[0] = make_input_with_size(ctx, 20);
+        s.t[1] = make_input_with_size(ctx, 20);
+        s.t[2] = ggml_add(ctx, s.t[0], s.t[1]);
+        ggml_set_output(s.t[2]);
+        ggml_build_forward_expand(graph, s.t[2]);
+        return s;
+    };
+    auto in_buffer = [](const shape & s) {
+        for (int i = 0; i < s.n; i++) {
+            GGML_ASSERT((uint8_t *) s.t[i]->data + ggml_nbytes(s.t[i]) <=
+                        (uint8_t *) ggml_backend_buffer_get_base(s.t[i]->buffer) + ggml_backend_buffer_get_size(s.t[i]->buffer));
+        }
+    };
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 1));
+    ggml_gallocr_set_max_plans(galloc.get(), 4);
+
+    {
+        shape a = build_a();
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), a.graph, nullptr, nullptr));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, nullptr, nullptr));
+        check_all_allocated(a.graph);
+        GGML_ASSERT(backend.context->allocated_total() == 40);
+    }
+    {
+        // the second chunk grows to 20 and the first keeps 24
+        shape c = build_c();
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), c.graph, nullptr, nullptr));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), c.graph, nullptr, nullptr));
+        check_all_allocated(c.graph);
+        in_buffer(c);
+        GGML_ASSERT(backend.context->allocated_total() == 44);
+    }
+    {
+        shape a = build_a();
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), a.graph, nullptr, nullptr));
+        check_all_allocated(a.graph);
+        in_buffer(a);
+        GGML_ASSERT(backend.context->allocated_total() == 44);
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -650,6 +885,59 @@ static bool graph_reuses_allocation(bool add_alloc_dep) {
 static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(graph_reuses_allocation(false));
     GGML_ASSERT(!graph_reuses_allocation(true));
+}
+
+// alloc_graph_n with no reservation before it takes the plan the reserve just created. The reserve adds that plan
+// after the plans it keeps, so plans[0] can be another graph's plan. A plan records "no place" for a tensor that was
+// placed from outside; using such a plan for a graph whose tensor needs allocation reads galloc->buffers[-1].
+static void test_alloc_takes_the_reserved_plan() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    ggml_gallocr_set_max_plans(galloc.get(), 4);
+
+    int nodes[8] = { 0 };
+    int leafs[2] = { 0 };
+
+    static float outside[16] = {};
+
+    // three nodes, its input placed from outside: the plan holds no place for that leaf
+    auto alloc_wide = [&]() {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * t = make_input_with_size(ctx, 64);
+        t->data = outside;
+        for (int i = 0; i < 3; i++) {
+            t = ggml_scale(ctx, t, 2.0f);
+        }
+        ggml_set_output(t);
+        ggml_build_forward_expand(graph, t);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), graph, nodes, leafs));
+    };
+    // two nodes, its input is the allocator's to place
+    auto alloc_narrow = [&](uint8_t ** data) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * t = make_input_with_size(ctx, 16);
+        for (int i = 0; i < 2; i++) {
+            t = ggml_scale(ctx, t, 2.0f);
+        }
+        ggml_set_output(t);
+        ggml_build_forward_expand(graph, t);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), graph, nodes, leafs));
+        check_all_allocated(graph);
+        for (int i = 0; i < graph->n_nodes; i++) {
+            data[i] = (uint8_t *) graph->nodes[i]->data;
+        }
+    };
+
+    uint8_t * narrow[2]  = {};
+    uint8_t * narrow2[2] = {};
+
+    alloc_wide();
+    alloc_narrow(narrow);
+    alloc_narrow(narrow2);
+
+    for (int i = 0; i < 2; i++) {
+        GGML_ASSERT(narrow[i] == narrow2[i]);
+    }
 }
 
 static void run(const char * name, void (*f)()) {
@@ -825,5 +1113,8 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_multi_plans", test_multi_plans);
+    run("test_multi_plans_chunks", test_multi_plans_chunks);
+    run("test_alloc_takes_the_reserved_plan", test_alloc_takes_the_reserved_plan);
     return 0;
 }

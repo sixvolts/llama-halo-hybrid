@@ -435,7 +435,37 @@ static void ggml_cuda_op_bin_bcast(
     }
 }
 
+// broadcast a [n, 1, nt] row into m streams of [n, m, nt] (the Hy4 hc_init repeat): float4 copies in place of
+// the generic scalar bin_bcast
+static __global__ void k_repeat_streams_f32(
+        const float * __restrict__ src, float * __restrict__ dst,
+        const int64_t n, const int64_t m, const int64_t nt,
+        const int64_t src_nt, const int64_t dst_nt, const int64_t dst_s) {
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int64_t t = blockIdx.y;
+    if (i >= n || t >= nt) {
+        return;
+    }
+    const float4 v = *reinterpret_cast<const float4 *>(src + t*src_nt + i);
+    for (int64_t s = 0; s < m; ++s) {
+        *reinterpret_cast<float4 *>(dst + t*dst_nt + s*dst_s + i) = v;
+    }
+}
+
 void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    if (src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && dst->ne[1] == 4 && src->ne[1] == 1 &&
+            src->ne[0] == dst->ne[0] && src->ne[2] == dst->ne[2] && src->ne[3] == 1 && dst->ne[3] == 1 &&
+            dst->ne[0] % 4 == 0 && src->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            src->nb[2] % 16 == 0 && dst->nb[1] % 16 == 0 && dst->nb[2] % 16 == 0 &&
+            ((uintptr_t) src->data) % 16 == 0 && ((uintptr_t) dst->data) % 16 == 0) {
+        const dim3 block(128, 1, 1);
+        const dim3 grid((unsigned) ((src->ne[0] / 4 + block.x - 1) / block.x), (unsigned) src->ne[2], 1);
+        k_repeat_streams_f32<<<grid, block, 0, ctx.stream()>>>((const float *) src->data, (float *) dst->data,
+            src->ne[0], dst->ne[1], src->ne[2], src->nb[2] / sizeof(float), dst->nb[2] / sizeof(float),
+            dst->nb[1] / sizeof(float));
+        return;
+    }
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat, 0>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
 }
 

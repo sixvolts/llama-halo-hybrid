@@ -14,12 +14,15 @@ extern "C" {
 // SET_TENSOR's cache_flag byte (from upstream); rpc_tensor.flags carries RPC_TENSOR_FLAG_WEIGHTS and
 // GGML_TENSOR_FLAG_BOUNDARY; the commands COPY_TENSOR_ASYNC, GRAPH_COMPUTE_SCHED and SUPPORTS_OP (ids from 128).
 // The protocol was 7.0 to 7.10 until 2026-10-15; bump the minor for every wire change.
+// Minor 1 adds GGML_OP_TOP_K_MASK (106); minor 2 adds GGML_OP_HY4_KPOOL (107); minor 3 removes
+// GGML_OP_HY4_SEL_MASK and GGML_OP_HY4_DFLY_ATTN (members 108 and 109); minor 4 adds GGML_OP_HY4_CELL_LIST (108),
+// GGML_OP_HY4_CELL_MASK (109), GGML_OP_HY4_KV_STORE (110), GGML_OP_HY4_KV_UNION (111) and GGML_OP_HY4_KV_GATHER (112).
 #define RPC_PROTO_MAJOR_VERSION  107
-#define RPC_PROTO_MINOR_VERSION    0
+#define RPC_PROTO_MINOR_VERSION    8
 #define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT has changed - bump RPC_PROTO_MINOR_VERSION");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT has changed - bump RPC_PROTO_MINOR_VERSION");
 static_assert(GGML_OP_COUNT <= 255, "GGML_OP_COUNT no longer fits the HELLO op_count byte - widen it");
 #endif
 

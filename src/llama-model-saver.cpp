@@ -145,7 +145,7 @@ void llama_model_saver::add_tensor(const struct ggml_tensor * tensor) {
 
 void llama_model_saver::add_kv_from_model() {
     const llama_hparams & hparams = model->hparams;
-    const llama_vocab   & vocab   = model->vocab;
+    const llama_vocab   & vocab   = model->get_vocab();
 
     const int32_t n_vocab = vocab.n_tokens();
     std::vector<std::string> tokens(n_vocab);
@@ -333,6 +333,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
     add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,             hparams.hc_low_rank);
 
+    if (model->arch == LLM_ARCH_HY_V4_FLASH && hparams.ple_n_heads > 0) {
+        add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, hparams.engram_pad_id);
+        add_kv(LLM_KV_ENGRAM_TOKEN_MAP,    model->engram_token_map);
+    }
+
     // the PLE group only means anything whole: write all of it or none
     if (hparams.ple_n_heads > 0) {
         std::vector<uint32_t> ple_layers;
@@ -347,9 +352,13 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_PLE_CONV_KERNEL,       hparams.ple_conv_kernel);
         add_kv(LLM_KV_PLE_EOS_TOKEN_ID,      hparams.ple_eos_token_id);
         add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
-        add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS, std::vector<uint64_t>(
-                hparams.ple_layer_multipliers.begin(),
-                hparams.ple_layer_multipliers.begin() + hparams.ple_ngram_size));
+        if (model->arch == LLM_ARCH_HY_V4_FLASH) {
+            add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS, model->engram_multipliers);
+        } else {
+            add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS, std::vector<uint64_t>(
+                    hparams.ple_layer_multipliers.begin(),
+                    hparams.ple_layer_multipliers.begin() + hparams.ple_ngram_size));
+        }
         add_kv(LLM_KV_PLE_HEAD_OFFSETS,      std::vector<uint64_t>(
                 hparams.ple_head_offsets.begin(),
                 hparams.ple_head_offsets.begin() + hparams.ple_n_heads));
@@ -483,6 +492,18 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_res_score);
     add_tensor(model->nextn_proj_pre);
     add_tensor(model->nextn_proj_post);
+    add_tensor(model->dfly2_fuse_enorm);
+    add_tensor(model->dfly2_fuse_hnorm);
+    add_tensor(model->dfly2_fuse_eh);
+    add_tensor(model->dfly2_fuse_gate);
+    add_tensor(model->dfly2_corr_hnorm);
+    add_tensor(model->dfly2_corr_enorm);
+    add_tensor(model->dfly2_corr_gate);
+    add_tensor(model->dfly2_corr_up);
+    add_tensor(model->dfly2_corr_down);
+    add_tensor(model->dfly2_final_norm);
+    add_tensor(model->dfly2_conf_w);
+    add_tensor(model->dfly2_conf_b);
     add_tensor(model->cls);
     add_tensor(model->cls_b);
     add_tensor(model->cls_out);

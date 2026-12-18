@@ -135,6 +135,17 @@ llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35            ARGS ${PROJE
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
+if (LLAMA_BUILD_SERVER)
+    llama_build(test-server-tokenize-cache.cpp)
+    target_include_directories(test-server-tokenize-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-tokenize-cache PRIVATE server-context)
+    llama_test(test-server-tokenize-cache NAME test-server-tokenize-cache ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+    llama_build(test-server-tokenize-cache-bos.cpp)
+    target_include_directories(test-server-tokenize-cache-bos PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-tokenize-cache-bos PRIVATE server-context)
+    llama_test(test-server-tokenize-cache-bos NAME test-server-tokenize-cache-bos ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+endif()
+
 if (NOT WIN32)
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh
@@ -193,6 +204,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     llama_build(test-llama-archs.cpp)
+
+    llama_build(test-ple-gather.cpp)
+    llama_test(test-ple-gather)
+
+    # needs a target and an exported DFly2 draft on the command line
+    llama_build(test-dfly2.cpp)
+    llama_build(test-dfly2-b6.cpp)
 
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
     file(MAKE_DIRECTORY "${MODEL_DIR}")

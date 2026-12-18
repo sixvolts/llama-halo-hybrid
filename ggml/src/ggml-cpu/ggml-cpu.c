@@ -86,6 +86,9 @@ float ggml_table_f32_e8m0_half[1 << 8];
 // precomputed f32 table for ue4m3 (1 KB) (simd-mappings.h)
 float ggml_table_f32_ue4m3[1 << 8];
 
+// Signed FP8 needs its own table: UE4M3 ignores the sign, halves values for NVFP4, and maps NaN to zero.
+float ggml_table_f32_f8_e4m3[1 << 8];
+
 #if defined(__ARM_ARCH)
 struct ggml_arm_arch_features_type {
     int sve_cnt;
@@ -294,6 +297,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_nvfp4,
         .vec_dot                  = ggml_vec_dot_nvfp4_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_F8_E4M3] = {
+        .from_float               = quantize_row_f8_e4m3,
+        .vec_dot                  = ggml_vec_dot_f8_e4m3_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q2_K] = {
@@ -2126,6 +2135,34 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_qsa_head_sum(params, tensor);
             } break;
+        case GGML_OP_TOP_K_MASK:
+            {
+                ggml_compute_forward_top_k_mask(params, tensor);
+            } break;
+        case GGML_OP_HY4_KPOOL:
+            {
+                ggml_compute_forward_hy4_kpool(params, tensor);
+            } break;
+        case GGML_OP_HY4_CELL_LIST:
+            {
+                ggml_compute_forward_hy4_cell_list(params, tensor);
+            } break;
+        case GGML_OP_HY4_CELL_MASK:
+            {
+                ggml_compute_forward_hy4_cell_mask(params, tensor);
+            } break;
+        case GGML_OP_HY4_KV_STORE:
+            {
+                ggml_compute_forward_hy4_kv_store(params, tensor);
+            } break;
+        case GGML_OP_HY4_KV_UNION:
+            {
+                ggml_compute_forward_hy4_kv_union(params, tensor);
+            } break;
+        case GGML_OP_HY4_KV_GATHER:
+            {
+                ggml_compute_forward_hy4_kv_gather(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2313,8 +2350,18 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_KQ_MASK_BUILD:
         case GGML_OP_QSA_TOP_K:
         case GGML_OP_QSA_HEAD_SUM:
+        case GGML_OP_TOP_K_MASK:
+        case GGML_OP_HY4_KPOOL:
+        case GGML_OP_HY4_CELL_LIST:
+        case GGML_OP_HY4_CELL_MASK:
+        case GGML_OP_HY4_KV_STORE:
+        case GGML_OP_HY4_KV_GATHER:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_HY4_KV_UNION:
+            {
+                n_tasks = 1;
             } break;
         case GGML_OP_REPEAT:
         case GGML_OP_REPEAT_BACK:
@@ -2891,7 +2938,7 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_ADD_ID:
                 case GGML_OP_ADD1:
                     {
-                        if (ggml_is_quantized(node->src[0]->type)) {
+                        if (ggml_is_quantized(node->src[0]->type) || node->src[0]->type == GGML_TYPE_F8_E4M3) {
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
                         }
                     } break;
@@ -2939,7 +2986,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
-                        if (ggml_is_quantized(node->src[0]->type) ||
+                        if (ggml_is_quantized(node->src[0]->type) || node->src[0]->type == GGML_TYPE_F8_E4M3 ||
                             node->src[0]->type == GGML_TYPE_F16) {
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
                         }
@@ -3918,6 +3965,7 @@ void ggml_cpu_init(void) {
             // initialize UE4M3 table (256 entries)
             for (int i = 0; i < (1 << 8); ++i) {
                 ggml_table_f32_ue4m3[i] = ggml_ue4m3_to_fp32(i);
+                ggml_table_f32_f8_e4m3[i] = ggml_f8_e4m3_to_fp32(i);
             }
 
             const uint64_t t_end = ggml_time_us(); UNUSED(t_end);

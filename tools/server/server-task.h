@@ -153,6 +153,11 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // the rendered prompt text and its delimiters, when the request supplied a string;
+    // launch_slot_with_task() can re-tokenize it against the slot's cached tokens
+    std::string prompt_text;
+    common_chat_msg_delimiters delimiters;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;

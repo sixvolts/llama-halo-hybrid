@@ -493,9 +493,12 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
         return;
     }
 
-    if (ggml_backend_buffer_is_host(src->buffer)) {
+    const ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    const ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+
+    if (ggml_backend_buffer_is_host(buf_src)) {
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
-    } else if (ggml_backend_buffer_is_host(dst->buffer)) {
+    } else if (ggml_backend_buffer_is_host(buf_dst)) {
         ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
     } else if (!ggml_backend_buffer_copy_tensor(src, dst)) {
 #ifndef NDEBUG
@@ -849,6 +852,9 @@ struct ggml_backend_sched {
     int * prev_node_backend_ids; // [graph_size]
     int * prev_leaf_backend_ids; // [graph_size]
 
+    // graph inputs explicitly placed on a device backend
+    std::unordered_map<ggml_tensor *, ggml_backend_t> input_backends;
+
     // copy of the graph with modified inputs
     struct ggml_cgraph graph;
 
@@ -1087,6 +1093,14 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
 
     // graph input
     if (tensor->flags & GGML_TENSOR_FLAG_INPUT) {
+        auto it = sched->input_backends.find(tensor);
+        if (it != sched->input_backends.end()) {
+            cur_backend_id = ggml_backend_sched_backend_id(sched, it->second);
+            if (cur_backend_id >= 0) {
+                SET_CAUSE(tensor, "1.dev_inp");
+                return cur_backend_id;
+            }
+        }
         cur_backend_id = sched->n_backends - 1; // last backend (assumed CPU)
         SET_CAUSE(tensor, "1.inp");
         return cur_backend_id;
@@ -1710,6 +1724,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     ggml_set_input(tensor_copy);
                     ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                    auto it_dev = sched->input_backends.find(leaf);
+                    if (it_dev != sched->input_backends.end()) {
+                        sched->input_backends[tensor_copy] = it_dev->second;
+                    }
                     tensor_id_copy(leaf_id, leaf_backend_id, c) = tensor_copy;
                     SET_CAUSE(tensor_copy, "6.cpy");
                 }
@@ -1994,10 +2012,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    // with several plans the match against a plan requires the graph's buffer assignments, so a changed assignment
+    // is covered; with a single plan any change re-reserves (upstream)
+    const bool single_plan = ggml_gallocr_get_max_plans(sched->galloc) <= 1;
+    if ((single_plan && backend_ids_changed) || !ggml_gallocr_alloc_graph_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
+        static const bool reserve_log = ggml_env_flag("GGML_SCHED_RESERVE_LOG", false);
+        if (reserve_log) {
+            GGML_LOG_INFO("sched re-reserve: %d nodes, %d splits, backend_ids_changed %d, first '%s' ne[%lld,%lld,%lld]\n",
+                    sched->graph.n_nodes, sched->n_splits, backend_ids_changed,
+                    sched->graph.nodes[0]->name,
+                    (long long) sched->graph.nodes[0]->ne[0], (long long) sched->graph.nodes[0]->ne[1],
+                    (long long) sched->graph.nodes[0]->ne[2]);
+        }
 
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
@@ -2033,7 +2062,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
-        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (!ggml_gallocr_alloc_graph_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
@@ -2932,7 +2961,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(n_backends <= GGML_SCHED_MAX_BACKENDS);
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
-    struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    struct ggml_backend_sched * sched = new ggml_backend_sched{};
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -3010,6 +3039,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+
+    // keep a layout per graph shape in the compute buffers (see ggml_gallocr_set_max_plans): the prompt ubatches, the
+    // decode steps of a speculative verifier and the draft's own graphs then stop re-reserving each other and each
+    // shape keeps its addresses, so captured device graphs stay valid in between.
+    ggml_gallocr_set_max_plans(sched->galloc, 16);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);
@@ -3064,7 +3098,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
-    free(sched);
+    delete sched;
 }
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
@@ -3279,6 +3313,12 @@ int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
 void ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool enable) {
     GGML_ASSERT(sched);
     sched->async_inputs = enable;
+}
+
+void ggml_backend_sched_set_input_backend(ggml_backend_sched_t sched, ggml_tensor * input, ggml_backend_t backend) {
+    GGML_ASSERT(sched && input && backend);
+    GGML_ASSERT(ggml_backend_sched_backend_id(sched, backend) >= 0 && "input backend is not in this scheduler");
+    sched->input_backends[input] = backend;
 }
 
 void ggml_backend_sched_set_overlap_cut(ggml_backend_sched_t sched, bool enable) {

@@ -1037,9 +1037,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:
-            case GGML_OP_DSV4_HC_POST: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
+            case GGML_OP_DSV4_HC_POST:
+            case GGML_OP_TOP_K_MASK:
+            case GGML_OP_HY4_KPOOL:
+            case GGML_OP_HY4_CELL_LIST:
+            case GGML_OP_HY4_CELL_MASK:
+            case GGML_OP_HY4_KV_STORE:
+            case GGML_OP_HY4_KV_UNION:
+            case GGML_OP_HY4_KV_GATHER:
             case GGML_OP_UNARY: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;

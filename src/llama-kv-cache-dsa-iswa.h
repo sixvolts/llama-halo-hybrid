@@ -41,6 +41,11 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    llama_memory_context_ptr init_full_capped(uint32_t cap) override;
+
+    uint32_t get_reserve_cap(const llama_memory_context_i * like) const override;
+    uint32_t get_n_kv(const llama_memory_context_i * like) const override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
@@ -87,6 +92,12 @@ public:
     // used to create a full-cache context
     llama_kv_cache_dsa_iswa_context(
             llama_kv_cache_dsa_iswa * kv);
+
+    // ... from the contexts of the two parts
+    llama_kv_cache_dsa_iswa_context(
+            llama_kv_cache_dsa_iswa * kv,
+            llama_memory_context_ptr ctx_dsa,
+            llama_memory_context_ptr ctx_swa);
 
     // used to create an update context
     llama_kv_cache_dsa_iswa_context(

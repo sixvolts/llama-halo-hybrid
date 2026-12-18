@@ -67,10 +67,14 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             v_trans, offload, unified, size_dsa, n_seq_max, n_pad,
             0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse);
 
+    // hy_v4_flash: -ctk q8_0 reaches the MLA cache only; the 30 sliding-window layers stay F16
+    const ggml_type type_k_swa = model.arch == LLM_ARCH_HY_V4_FLASH ? GGML_TYPE_F16 : type_k;
+    const ggml_type type_v_swa = model.arch == LLM_ARCH_HY_V4_FLASH ? GGML_TYPE_F16 : type_v;
+
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, hparams, type_k, type_v,
+            model, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
 }
@@ -223,6 +227,21 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_full() {
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(this);
 }
 
+uint32_t llama_kv_cache_dsa_iswa::get_reserve_cap(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_dsa_iswa_context *>(like);
+    return kv_dsa->get_reserve_cap(c ? c->get_dsa() : nullptr);
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_n_kv(const llama_memory_context_i * like) const {
+    const auto * c = dynamic_cast<const llama_kv_cache_dsa_iswa_context *>(like);
+    return kv_dsa->get_n_kv(c ? c->get_dsa() : nullptr);
+}
+
+llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_full_capped(uint32_t cap) {
+    // the sliding-window cache is bounded by its window, not by the stream prefix
+    return std::make_unique<llama_kv_cache_dsa_iswa_context>(this, kv_dsa->init_full_capped(cap), kv_swa->init_full());
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(this, lctx, optimize);
 }
@@ -275,6 +294,16 @@ llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
     ctx_dsa(kv->get_dsa()->init_full()),
     ctx_swa(kv->get_swa()->init_full()),
     status(llama_memory_status_combine(ctx_dsa->get_status(), ctx_swa->get_status())) {
+}
+
+llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
+        llama_kv_cache_dsa_iswa * kv,
+        llama_memory_context_ptr ctx_dsa,
+        llama_memory_context_ptr ctx_swa) :
+    ctx_dsa(std::move(ctx_dsa)),
+    ctx_swa(std::move(ctx_swa)),
+    status(llama_memory_status_combine(this->ctx_dsa->get_status(), this->ctx_swa->get_status())) {
+    GGML_UNUSED(kv);
 }
 
 llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(

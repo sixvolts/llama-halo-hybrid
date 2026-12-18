@@ -57,6 +57,7 @@ leaves it on.
 | Decode GEMVs that read the same activation are hoisted next to each other; gate/up/GLU triples join as one paired launch. | `GGML_CUDA_NO_GEMV_HOIST`, `GGML_CUDA_NO_GEMV_PAIR` |
 | `mul_mat_vec_q` small-K mode on RDNA4 (short rows such as Qwen3.8's [10240 x 320] hyper-connection projections: 23 -> 7 us). | `GGML_CUDA_MMVQ_NO_SMALLK=1` |
 | RDNA3/RDNA4 GEMV launch planner for 2-4 tokens (verify batches): multi-wave blocks, and launches kept clear of gfx1201's dispatch cliff near its 2048 wave slots. The f32 GEMV has the same cliff guard. | `GGML_CUDA_MMVQ_NO_WIDE=1`, `GGML_CUDA_MMVQ_NO_TALL`, `GGML_CUDA_MMVF_NO_CLIFF` |
+| gfx1151 q8 GEMV: long-K rows (the 16384-wide attention output projections) split K across eight waves; short K keeps the one-wave launch. | none |
 | Grouped MoE GEMV for verify batches: each distinct expert is read once per batch. | `GGML_CUDA_MMVQ_GROUPED=0` |
 | MoE tail at decode (RDNA3/RDNA4): down-projection of the used experts, router weighting, the gated shared expert and the residual add in one launch. | `GGML_CUDA_NO_MOE_TAIL=1` |
 | Load pipelining in the f32/f16/bf16 GEMV (four loads in flight per thread, same accumulation order). | none |
@@ -69,9 +70,9 @@ leaves it on.
 | Expert-id compaction (`mm_ids_helper`) as one histogram block (from asf0/strix-llama.cpp); the older per-expert kernel stays as the fallback. | `GGML_CUDA_MMID_HIST_MIN=0`, `GGML_CUDA_MMID_WIDE_MIN=0` |
 | Gate and up expert GEMMs share one activation quantize and expert sort; by default a fused gate+up+GLU kernel. | `GGML_CUDA_MMQ_GATEUP=0` (or `1` for the shared quantize only) |
 | RDNA3.5 MMQ tile configs and the split-J Q8_0 tile (from halo-box/strix-llama.cpp), register prefetch for Q4_K. | none |
-| Dense q8_0 GEMM on RDNA3 WMMA with the weights dequantized once per K tile and no activation pre-pass; RDNA4 keeps MMQ. | `GGML_CUDA_Q8_WMMA=0` |
+| Dense q8_0 GEMM on RDNA3/RDNA4 WMMA with the weights dequantized once per K tile and no activation pre-pass. | `GGML_CUDA_Q8_WMMA=0` |
 | k-quant (q4_K/q5_K/q6_K) GEMMs on WMMA for RDNA3/RDNA4. | `GGML_CUDA_KQ_WMMA=0` |
-| Routed expert GEMM in F16 WMMA for RDNA3 / RDNA3.5 prefill (adapted from gufo), at the shapes where it measured faster. | `GGML_CUDA_MMID_F16=0` |
+| Routed expert GEMM in F16 WMMA for RDNA3 / RDNA3.5 prefill (adapted from gufo), on by default for eligible shapes. | `GGML_CUDA_MMID_F16=0` |
 | Thin f32 matrices: `[K -> 2..8]` at prefill widths run as a swapped GEMV plus a transpose; a tiled f32 GEMM takes the MoE router shape instead of rocBLAS. | `GGML_CUDA_NO_MMVF_SWAP=1`, `GGML_CUDA_NO_F32_TILE=1` |
 | The KDA/Mamba conv-state concat with a transposed operand runs as a tiled kernel; small dim-0 concats at decode as a row kernel. | `GGML_CUDA_NO_CONCAT_ROWS` for the row kernel |
 
@@ -86,6 +87,18 @@ leaves it on.
 | KQ masks built on the device from per-cell / per-query indices instead of uploading `[n_kv, n_tokens]`; the host fill of the rest runs on 8 threads for large masks. | `LLAMA_NO_MASK_DEVICE`, `LLAMA_KQ_MASK_THREADS=1` |
 | Fused lightning-indexer scoring for GLM-5.3's DSA layers. | `LLAMA_FUSED_LID_DISABLE=1` |
 | GLM-5.3 DSA indexer pool compressor in one launch. | `GGML_CUDA_NO_KPOOL_COMPRESS=1` |
+| Hy4 Flash pooled indexer key (softmax + weighted value + RMSNorm + RoPE) in one pass over the cache. | none |
+| Hy4 Flash DSA attention takes a prebuilt compact cell list (`GGML_OP_HY4_CELL_LIST`) and skips the dense `[n_kv, n_tokens]` causal and selection masks when the call takes the MLA list kernel; DFly2's tap mask comes from the picks (`GGML_OP_HY4_CELL_MASK`) instead of that selection mask. Rides `GGML_CUDA_FA_MLA64` (default on RDNA4 and RDNA3.5). | none |
+| IQ4_XS MMVQ next-K prefetch on gfx1151. | always on for IQ4_XS |
+
+`LLAMA_FUSED_TOP_K_MASK` (default on; `=0` restores the expanded-cells path) builds Hy4 Flash's pooled-indexer
+mask with one `TOP_K_MASK` op instead of fill + gather + scatter + add; the backend probe disables it if the op
+cannot run on the layer's device. It is a no-op on the default MLA64 compact-list path, which builds no dense
+selection mask, and applies to the dense fallback paths. `GGML_CUDA_FA_MLA64` (default on RDNA4 and RDNA3.5; `=0` restores the tile kernel and dense masks)
+takes Hy4 Flash's 576/512 attention to a one-block-per-token rocWMMA kernel on RDNA4 and native WMMA on RDNA3.5
+that skips fully masked key tiles (the sliding-window layers walk a cache three times their window); the gate
+sends 2-15-row calls to the split walk, keeps DFly2 on MMA, and on RDNA3.5 also takes the single-query dense
+sliding-window calls.
 
 ### Gated DeltaNet / KDA
 

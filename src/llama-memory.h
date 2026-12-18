@@ -101,6 +101,26 @@ struct llama_memory_i {
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
 
+    // as init_full, for a reservation that covers every batch of one graph shape up to a cache fill: the context
+    // stops at `cap` cells (0: the whole cache). The caller finds the fill up to which a batch context keeps its
+    // graph shape with get_reserve_cap and the model, and passes the smallest of them.
+    virtual llama_memory_context_ptr init_full_capped(uint32_t cap) {
+        GGML_UNUSED(cap);
+        return init_full();
+    }
+
+    // the cache fill in cells up to which a reservation built like `like` keeps its graph shape; 0 is the whole cache
+    virtual uint32_t get_reserve_cap(const llama_memory_context_i * like) const {
+        GGML_UNUSED(like);
+        return 0;
+    }
+
+    // the cache fill of `like` in cells (0: this memory has no such notion)
+    virtual uint32_t get_n_kv(const llama_memory_context_i * like) const {
+        GGML_UNUSED(like);
+        return 0;
+    }
+
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;

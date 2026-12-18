@@ -68,6 +68,7 @@ struct clip_hparams {
     bool image_round_half_even = false;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
+    bool image_round_half_even = false; // Python round() instead of std::round in the size calculation
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     pad_style image_resize_pad = PAD_CEIL; // padding style when resizing
     std::array<uint8_t, 3> image_pad_color = {0, 0, 0};

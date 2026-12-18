@@ -297,6 +297,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hy_v3(params);
         case LLM_ARCH_HY_V4:
             return new llama_model_hy_v4(params);
+        case LLM_ARCH_HY_V4_FLASH:
+            return new llama_model_hy_v4_flash(params);
+        case LLM_ARCH_HY_V4_FLASH_DFLY2:
+            return new llama_model_hy_v4_flash_dfly2(params);
         case LLM_ARCH_SMOLLM3:
             return new llama_model_smollm3(params);
         case LLM_ARCH_OPENAI_MOE:
@@ -1586,6 +1590,18 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 }
 
 void llama_model_base::load_vocab(llama_model_loader & ml) {
+    std::string tokenizer_model;
+    if (params.model_shared != nullptr && ml.load_mtp &&
+            !ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, false)) {
+        std::string general_type;
+        ml.get_key(LLM_KV_GENERAL_TYPE, general_type, false);
+        if (general_type == "mtp") {
+            vocab_shared = &params.model_shared->get_vocab();
+            LLAMA_LOG_INFO("%s: using tokenizer from the target model\n", __func__);
+            return;
+        }
+    }
+
     const auto kv = LLM_KV(arch);
 
     vocab.load(ml, kv);
@@ -1681,8 +1697,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         split_sum += splits[i];
         splits[i] = split_sum;
     }
-    for (size_t i = 0; i < n_devices(); ++i) {
-        splits[i] /= split_sum;
+    if (split_sum <= 0.0f) {
+        // no device reports free memory (a full card): share the layers evenly. Dividing by the zero sum gave NaN
+        // split points, and the NaN sent the upper_bound lookup past the end of the device list.
+        for (size_t i = 0; i < n_devices(); ++i) {
+            splits[i] = float(i + 1) / float(n_devices());
+        }
+    } else {
+        for (size_t i = 0; i < n_devices(); ++i) {
+            splits[i] /= split_sum;
+        }
     }
 
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
@@ -2295,7 +2319,7 @@ void llama_model::print_info() const {
         if (arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_DEEPSEEK2OCR ||
                 arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
-                arch == LLM_ARCH_HY_V4) {
+                arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_lora_q              = %d\n",     __func__, hparams.n_lora_q);
             LLAMA_LOG_INFO("%s: n_lora_kv             = %d\n",     __func__, hparams.n_lora_kv);
@@ -2366,7 +2390,7 @@ void llama_model::print_info() const {
         }
     }
 
-    vocab.print_info();
+    get_vocab().print_info();
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
@@ -2486,6 +2510,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_RND1:
+        case LLM_ARCH_HY_V4_FLASH_DFLY2:
             {
                 res = nullptr;
             } break;
@@ -2650,12 +2675,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr);
                 }
             } break;
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_DOTS3NOTE:
             {
                 GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
-                if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
-                    // MTP draft context: plain attention KV cache holding only the nextn layer
+                const bool ctx_mtp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0;
+
+                if (ctx_mtp && arch == LLM_ARCH_DOTS3NOTE) {
+                    // dots3note's draft block attends through the sliding window: plain attention KV cache holding only the nextn layer
                     llama_kv_cache::layer_filter_cb filter =
                         [&](uint32_t il) { return il >= hparams.n_layer(); };
 
@@ -2676,30 +2704,45 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter,
                             nullptr,
                             nullptr);
+                    break;
+                }
+
+                // hy_v4_flash's draft block is a sparse layer with its own indexer, so its context gets the same
+                // DSA iSWA cache as the trunk holding the nextn layer alone (the SWA child then has no layer).
+                // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache
+                llama_kv_cache::layer_filter_cb filter_mla = nullptr;
+                llama_kv_cache::layer_filter_cb filter_lid = nullptr;
+                if (ctx_mtp) {
+                    // the draft block always owns an indexer
+                    filter_mla = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    filter_lid = filter_mla;
                 } else {
-                    // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache
-                    llama_kv_cache::layer_filter_cb filter_mla = nullptr;
                     if (hparams.n_layer_nextn > 0) {
                         filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
                     }
-                    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
-
-                    res = new llama_kv_cache_dsa_iswa(
-                            *this,
-                            params.type_k,
-                            params.type_v,
-                            !cparams.flash_attn,
-                            cparams.offload_kqv,
-                            params.swa_full,
-                            cparams.kv_unified,
-                            cparams.n_ctx_seq,
-                            cparams.n_seq_max,
-                            cparams.n_ubatch,
-                            1,
-                            filter_mla,
-                            filter_lid,
-                            nullptr);
+                    filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
                 }
+
+                // the SWA cache holds one decode batch of M-RoPE image rows: those share their temporal position,
+                // so the ring cannot recycle cells while they are placed, and a whole image is decoded in one batch;
+                // keep another ubatch of headroom for the batch following a checkpoint restore with those rows
+                const uint32_t n_ubatch_swa = std::max(cparams.n_ubatch, cparams.n_batch) + cparams.n_ubatch;
+
+                res = new llama_kv_cache_dsa_iswa(
+                        *this,
+                        params.type_k,
+                        params.type_v,
+                        !cparams.flash_attn,
+                        cparams.offload_kqv,
+                        params.swa_full,
+                        cparams.kv_unified,
+                        cparams.n_ctx_seq,
+                        cparams.n_seq_max,
+                        n_ubatch_swa,
+                        1,
+                        filter_mla,
+                        filter_lid,
+                        nullptr);
             } break;
         case LLM_ARCH_DEEPSEEK4:
             {
@@ -3098,7 +3141,7 @@ llama_model_params llama_model_default_params() {
 }
 
 const llama_vocab * llama_model_get_vocab(const llama_model * model) {
-    return &model->vocab;
+    return &model->get_vocab();
 }
 
 void llama_free_model(llama_model * model) {
@@ -3268,6 +3311,12 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // HY_V4 rotates consecutive pairs, matching the reference implementation
         case LLM_ARCH_HY_V4:
             return LLAMA_ROPE_TYPE_NORM;
+        // HY_V4_FLASH keeps the interleaved rope rows and reorders them in the graph for M-RoPE
+        case LLM_ARCH_HY_V4_FLASH:
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
+        case LLM_ARCH_HY_V4_FLASH_DFLY2:
+            // the draft follows the target's M-RoPE layout (sections, 4-plane positions, pair reorder in the graph)
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2
         case LLM_ARCH_FALCON:
@@ -3461,7 +3510,7 @@ const char * llama_model_chat_template(const llama_model * model, const char * n
         // one-off fix for very popular models (so we are not flooded with issues)
         // do not extend this list unless absolutely necessary
         // Mistral-Small-2503 does not have built-in chat template
-        llama_vocab_pre_type pre_type = model->vocab.get_pre_type();
+        llama_vocab_pre_type pre_type = model->get_vocab().get_pre_type();
         if (!name && pre_type == LLAMA_VOCAB_PRE_TYPE_TEKKEN && model->layers.size() == 40) {
             return "mistral-v7-tekken";
         }
@@ -3619,7 +3668,7 @@ uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
 }
 
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
-    if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
+    if (model->get_vocab().n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
     }
 

@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <functional>
 #include <vector>
 
 struct llama_model;
@@ -92,6 +93,31 @@ struct llama_context {
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+    // the taps of the last decode's last rows (at most LLAMA_DFLY2_TAP_ROWS): row r of every buffer is
+    // r elements of its row width in; the drafter addresses the row of its frontier
+    float * get_dfly2_hidden();              // [n_embd] normed final state per row
+    int32_t * get_dfly2_picks_ith(int32_t i); // [n_picks] the row's cell picks of tapped layer i
+    float * get_dfly2_masks_ith(int32_t i);   // [n_picks] 0 for a pick the row attends to, -inf otherwise
+    float * get_dfly2_conf() { return dfly2_conf.data; }
+    uint32_t get_dfly2_keys_n() const { return cparams.dfly2_n_tap_layers; }
+    uint32_t get_dfly2_n_rows() const { return dfly2_n_rows; }
+    float * get_dfly2_ac_key() { return dfly2_ac_key.data(); }
+    bool    get_dfly2_ac_ready() const { return dfly2_ac_ready; }
+    void    set_dfly2_ac(const float * kv, int32_t slot);
+    size_t get_dfly2_n_picks() const;         // picks per row, from the model's geometry
+    ggml_tensor * get_dfly2_hidden_tensor() const { return dfly2_hidden_tensor; }
+    ggml_tensor * get_dfly2_pick_tensor(uint32_t i) const;
+    ggml_tensor * get_dfly2_mask_tensor(uint32_t i) const;
+    ggml_backend_t get_dfly2_hidden_backend() const { return dfly2_hidden_backend; }
+    ggml_backend_t get_dfly2_pick_backend(uint32_t i) const;
+    ggml_backend_t get_dfly2_mask_backend(uint32_t i) const;
+    void set_dfly2_device_taps(bool value) { cparams.dfly2_device_taps = value; }
+    void set_dfly2_causal(bool value) {
+        if (cparams.dfly2_causal != value) {
+            cparams.dfly2_causal = value;
+            sched_need_reserve = true;
+        }
+    }
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
@@ -122,6 +148,9 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_dfly2_taps(bool value);
+    void set_dfly2_tap_layers(const int32_t * layers, uint32_t n);
+    void set_dfly2_tap_row(int32_t row);
     void set_nextn_layer_offset(int32_t offset);
     void set_draft_vocab(int32_t prefix, int32_t tail);
     void set_seq_keep_whole(uint32_t n);
@@ -280,6 +309,20 @@ public:
     ggml_status graph_compute_head(int lane);
     ggml_status graph_compute_head_pair(int lane_a, int lane_b);
     ggml_backend_sched_t   lane_sched(int lane) const;
+
+    // reserve the widest graph of the ubatch's class on a lane that has no reservation for the cache
+    // state it meets (see plans_reserved). `flush` lets decode() finish whatever it still has in flight on the
+    // lanes first, because the reservation drops the cached graphs; `like` is the ubatch's own memory context.
+    // Fails only through ret.
+    bool ensure_lane_plan(int lane, const llama_ubatch & ubatch, const llama_memory_context_i * like,
+            const std::function<ggml_status()> & flush, ggml_status & ret);
+    ggml_cgraph * reserve_prompt_plan(const llama_memory_context_i * like, int lane);
+    ggml_cgraph * reserve_decode_plan(const llama_memory_context_i * like, uint32_t rows);
+    ggml_cgraph * reserve_tail_plan(const llama_memory_context_i * like, uint32_t rows);
+    // rows of the widest decode step: the verify batch with a drafter, else one token per sequence (the tg graph)
+    uint32_t n_decode_widest() const;
+    bool spec_decode_batching() const;
+    bool plan_reserve_enabled() const;
     llm_graph_result_ptr & lane_res(int lane);
     ggml_status graph_compute_tail(int lane);
 
@@ -379,6 +422,26 @@ private:
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
 
+    // DFly2 taps: the last rows' normed state and, per tapped sparse layer, their cell picks with the mask over them
+    buffer_view<float> dfly2_hidden = {nullptr, 0};
+    buffer_view<float> dfly2_conf = {nullptr, 0};
+    std::vector<buffer_view<int32_t>> dfly2_picks;
+    std::vector<buffer_view<float>> dfly2_masks;
+    ggml_tensor * dfly2_hidden_tensor = nullptr;
+    std::vector<ggml_tensor *> dfly2_pick_tensors;
+    std::vector<ggml_tensor *> dfly2_mask_tensors;
+    ggml_backend_t dfly2_hidden_backend = nullptr;
+    std::vector<ggml_backend_t> dfly2_pick_backends;
+    std::vector<ggml_backend_t> dfly2_mask_backends;
+    uint32_t dfly2_n_rows = 0;      // rows the last decode kept
+    size_t dfly2_n_picks = 0;
+    // DFly2-B6 attentive correction: the head pass reads the block keys from host memory and writes the
+    // current slot's key back, so each pass is one row instead of re-running slots 0..k.
+    std::vector<float> dfly2_ac_kv;
+    std::vector<float> dfly2_ac_key;
+    int32_t dfly2_ac_slot = 0;
+    bool    dfly2_ac_ready = false;
+
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
@@ -438,6 +501,15 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    // the compute buffers of each lane hold one reservation per graph shape (ggml_gallocr_set_max_plans).
+    // These are the widest graphs already reserved, as keys of lane, class (prompt ubatch, prompt tail or decode
+    // step), its widest row count and the cache fill it covers (0: the whole cache). A key is added when a
+    // batch of that class first meets that fill, so every later one fits a reserved plan instead of re-reserving
+    // with its own shape and losing the wider ones.
+    // Cleared when the graph shapes change without a new reservation (set_embeddings_nextn) and when a graph
+    // outgrows the plan it was matched to, i.e. no widest graph covers its class (sched_graph_realloc).
+    std::vector<uint64_t> plans_reserved;
+    std::function<ggml_status()> flush_before_reserve;   // set by decode() while ubatches are in flight
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

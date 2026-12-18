@@ -1,19 +1,10 @@
 #include "models.h"
 #include "ggml-env.h"   // halo-hybrid
+#include "ple-prefetch.h"
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
-#include <future>
 #include <memory>
-#include <mutex>
-#include <system_error>
-#include <unordered_map>
-#include <thread>
-#if defined(__linux__)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 #include "llama-impl.h"
 
 #include "ggml-backend.h"
@@ -1896,228 +1887,14 @@ static void ple_rows(const llama_hparams & hp, const llama_ubatch & ubatch, cons
     }
 }
 
-// gather + dequant the rows from the host (mmapped) table: F32 [head_dim * n_heads, n_tokens]
-static void ple_gather(const ggml_tensor * w, int64_t hd, const std::vector<int32_t> & idx, std::vector<float> & out) {
-    const auto * tt = ggml_get_type_traits(w->type);   // same dequant the CPU get_rows uses
-    out.resize(idx.size() * hd);
-    const char * base = (const char *) w->data;
-    const size_t row_bytes = ggml_row_size(w->type, hd);
-#if defined(__linux__)
-    // the table is mmapped and mostly cold: ask for every page this ubatch reads up front, so the kernel reads
-    // them in parallel instead of one fault at a time inside the dequant loop (adjacent pages merged per call)
-    static const bool willneed = ggml_env_flag("LLAMA_PLE_WILLNEED", true);
-    if (willneed) {
-        static const long pg = sysconf(_SC_PAGESIZE);
-        std::vector<uintptr_t> pages;
-        pages.reserve(idx.size() * 2);
-        for (size_t r = 0; r < idx.size(); ++r) {
-            const uintptr_t a = (uintptr_t) (base + (size_t) idx[r] * w->nb[1]);
-            for (uintptr_t p0 = a & ~(uintptr_t) (pg - 1); p0 < a + row_bytes; p0 += pg) {
-                pages.push_back(p0);
-            }
-        }
-        std::sort(pages.begin(), pages.end());
-        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-        for (size_t i = 0; i < pages.size(); ) {
-            size_t j = i + 1;
-            while (j < pages.size() && pages[j] == pages[j - 1] + pg) { ++j; }
-            madvise((void *) pages[i], (j - i) * pg, MADV_WILLNEED);
-            i = j;
-        }
-    }
-#endif
-    // dequant on a few threads: page faults that the read-ahead has not satisfied yet then overlap
-    static const int n_thr_env = (int) ggml_env_int("LLAMA_PLE_THREADS", 8);
-    const int n_thr = (int) std::max<int64_t>(1, std::min<int64_t>(n_thr_env, (int64_t) idx.size() / 256));
-    auto work = [&](int t) {
-        const size_t r0 = idx.size() * t / n_thr, r1 = idx.size() * (t + 1) / n_thr;
-        for (size_t r = r0; r < r1; ++r) {
-            const char * row = base + (size_t) idx[r] * w->nb[1];
-            if (w->type == GGML_TYPE_F32) {   // f32 has no to_float trait
-                memcpy(out.data() + r*hd, row, hd * sizeof(float));
-            } else {
-                tt->to_float(row, out.data() + r*hd, hd);
-            }
-        }
-    };
-    if (n_thr == 1) {
-        work(0);
-    } else {
-        std::vector<std::thread> thr;
-        for (int t = 1; t < n_thr; ++t) { thr.emplace_back(work, t); }
-        work(0);
-        for (auto & th : thr) { th.join(); }
-    }
-}
-
-// halo-hybrid: prefetched PLE gathers. A prefill ubatch's ~65K scattered rows come mostly from disk (~170 ms per 4096
-// tokens); llama_context starts them for both lanes of a pair while the previous pair still runs on the GPUs
-// (prefetch_inputs), and set_input takes one only when its rows are exactly the ones it computes.
-// LLAMA_PLE_PREFETCH=0 turns it off
-namespace {
-struct ple_prefetch {
-    const llama_model *                 model = nullptr;
-    std::vector<int32_t>                idx;
-    std::shared_ptr<std::vector<float>> out;
-    std::shared_future<void>            done;
-    int                                 age = 0; // prefill-sized takes since it was last used
-};
-std::mutex               ple_pf_mu;
-std::deque<ple_prefetch> ple_pf;   // the two lanes of a pair, plus stale guesses until they age out
-constexpr size_t         ple_pf_max = 8;  // a pair's two lanes plus one hint per prompting slot, with room for stale guesses
-
-// the rows of idx (n_heads per token) from this model's prefetched gathers (waits for the one it uses), or nullptr.
-// An entry with exactly these rows is taken out of the queue and returned as is. Otherwise, for a prefill-sized ubatch
-// (decode steps never have a prefetch and must not pay for the search), the entry that shares the most tokens supplies
-// them: a token's rows depend only on its n-gram, so an equal row group carries equal data wherever it sits (the hint
-// guessed a ubatch one token off, or longer than the one cut); *missing gets the tokens left to gather and the entry
-// stays queued, as it may still be a later ubatch's exact match. Entries unused for ple_pf_max_age prefill-sized takes
-// are dropped. *n_stale: this model's entries not used
-constexpr int ple_pf_max_age = 4;
-std::shared_ptr<std::vector<float>> ple_prefetch_take(const llama_model * model, const std::vector<int32_t> & idx, int64_t n_heads,
-                                                      int64_t hd, std::vector<int32_t> * missing, int * n_stale) {
-    missing->clear();
-    const int64_t n_tok   = (int64_t) idx.size() / n_heads;
-    const bool    prefill = n_tok >= 64;
-    auto group_hash = [n_heads](const int32_t * g) {
-        uint64_t h = 1469598103934665603ull;
-        for (int64_t k = 0; k < n_heads; ++k) {
-            h = (h ^ (uint32_t) g[k]) * 1099511628211ull;
-        }
-        return h;
-    };
-
-    ple_prefetch hit;
-    ple_prefetch best;
-    size_t best_k = SIZE_MAX;   // its index in ple_pf
-    std::vector<int32_t> best_src; // per token of idx: its token in best, or -1
-    std::vector<ple_prefetch> dropped;
-    {
-        std::lock_guard<std::mutex> lock(ple_pf_mu);
-        for (auto it = ple_pf.begin(); it != ple_pf.end(); ++it) {
-            // a gather whose rows start with these (a hinted n_batch chunk that checkpoints cut shorter) serves them as is:
-            // the caller uploads only the leading n_tok rows of its output. Prefill widths only: a decode step's few rows
-            // can equal the first tokens of a queued hint, and taking it would wait on that gather and lose the hint
-            const bool prefix_ok = prefill && it->idx.size() < 2*idx.size();
-            if (it->model == model && (it->idx == idx || (prefix_ok && it->idx.size() > idx.size() &&
-                    std::equal(idx.begin(), idx.end(), it->idx.begin())))) {
-                hit = std::move(*it);
-                ple_pf.erase(it);
-                break;
-            }
-        }
-        if (!hit.out && prefill) {
-            int64_t best_n = 0;
-            std::unordered_map<uint64_t, int32_t> at;
-            std::vector<int32_t> src(n_tok);
-            for (size_t k = 0; k < ple_pf.size(); ++k) {
-                const auto & e = ple_pf[k];
-                if (e.model != model || e.idx.size() % n_heads != 0) {
-                    continue;
-                }
-                at.clear();
-                for (int64_t t = (int64_t) e.idx.size() / n_heads - 1; t >= 0; --t) {
-                    at[group_hash(e.idx.data() + t*n_heads)] = (int32_t) t;   // the first token with a given row group
-                }
-                int64_t n = 0;
-                for (int64_t t = 0; t < n_tok; ++t) {
-                    const auto f = at.find(group_hash(idx.data() + t*n_heads));
-                    src[t] = f != at.end() && std::equal(idx.begin() + t*n_heads, idx.begin() + (t + 1)*n_heads,
-                                                         e.idx.begin() + (int64_t) f->second*n_heads) ? f->second : -1;
-                    n += src[t] >= 0;
-                }
-                // a few shared n-grams (repeated text) are not worth the wait for a gather meant for another ubatch
-                if (n > best_n && n*2 >= n_tok) {
-                    best_n   = n;
-                    best_k   = k;
-                    best_src = src;
-                }
-            }
-            if (best_k != SIZE_MAX) {
-                best = ple_pf[best_k];   // a copy: shares the gather's output and future
-            }
-        }
-        *n_stale = 0;
-        if (prefill) {
-            // age the entries this take did not use; drop the old ones (their gathers finished long ago)
-            std::deque<ple_prefetch> keep;
-            for (size_t k = 0; k < ple_pf.size(); ++k) {
-                auto & e = ple_pf[k];
-                if (e.model == model) {
-                    if (k == best_k) {
-                        e.age = 0;
-                    } else {
-                        ++*n_stale;
-                        if (++e.age > ple_pf_max_age) {
-                            dropped.push_back(std::move(e));
-                            continue;
-                        }
-                    }
-                }
-                keep.push_back(std::move(e));
-            }
-            ple_pf.swap(keep);
-        }
-    }
-    for (auto & d : dropped) {
-        d.done.wait();
-    }
-    if (hit.out) {
-        hit.done.wait();
-        return hit.out->size() == hit.idx.size()*hd ? hit.out : nullptr;   // may be longer than idx (a prefix hit)
-    }
-    if (!best.out) {
-        return nullptr;
-    }
-    best.done.wait();
-    if (best.out->size() != best.idx.size()*hd) {
-        return nullptr;   // a failed gather: ages out with the rest
-    }
-    auto rows = std::make_shared<std::vector<float>>(idx.size()*hd);
-    const int64_t g = n_heads*hd;
-    for (int64_t t = 0; t < n_tok; ++t) {
-        if (best_src[t] >= 0) {
-            std::copy(best.out->begin() + best_src[t]*g, best.out->begin() + (best_src[t] + 1)*g, rows->begin() + t*g);
-        } else {
-            missing->push_back((int32_t) t);
-        }
-    }
-    return rows;
-}
-
-// drops this model's prefetches (all of them with model == nullptr), waiting for gathers still reading its table
-void ple_prefetch_drop(const llama_model * model) {
-    std::vector<ple_prefetch> dropped;
-    {
-        std::lock_guard<std::mutex> lock(ple_pf_mu);
-        for (auto it = ple_pf.begin(); it != ple_pf.end(); ) {
-            if (model == nullptr || it->model == model) {
-                dropped.push_back(std::move(*it));
-                it = ple_pf.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    for (auto & e : dropped) {
-        e.done.wait();
-    }
-}
-} // namespace
-
-static bool ple_host_gather(const llama_model & model) {
-    return model.per_layer_tok_embd != nullptr && model.per_layer_tok_embd->buffer != nullptr &&
-        ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer) && !ggml_env_flag("LLAMA_PLE_GET_ROWS", false);
-}
-
 llama_model_qwen4exp::~llama_model_qwen4exp() {
-    ple_prefetch_drop(this);
+    llama_ple::drop(this);
 }
 
 // whether a ubatch's PLE gather may start early: set_input gathers on the host for it and takes a matching prefetch
 static bool ple_prefetchable(const llama_model_qwen4exp & model, const llama_ubatch & ubatch) {
-    static const bool enabled = ggml_env_flag("LLAMA_PLE_PREFETCH", true);
-    if (!enabled || model.hparams.ple_n_heads == 0 || ubatch.n_tokens < 64 || !ubatch.token || !ple_host_gather(model)) {
+    if (!llama_ple::enabled() || model.hparams.ple_n_heads == 0 || ubatch.n_tokens < 64 ||
+            !ubatch.token || !llama_ple::host_gather(model)) {
         return false;
     }
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -2174,50 +1951,12 @@ void llama_model_qwen4exp::prefetch_hint(const llama_ubatch & ubatch, uint32_t n
 }
 
 void llama_model_qwen4exp::ple_prefetch_start(const llama_ubatch & ubatch, const std::vector<llama_token> & prev) const {
-    ple_prefetch e;
-    e.model = this;
-    ple_rows(hparams, ubatch, prev, e.idx);
-    {
-        // lane 1's ubatch is prefetched twice, by lane 0 (pending) and by its own prepare: keep the first. A queued gather
-        // whose rows start with these also covers them: the server hints n_batch tokens, but checkpoints can cut the
-        // chunk shorter (4092 of 4096), and a fresh gather here made set_input wait 20-30 ms for it instead
-        std::lock_guard<std::mutex> lock(ple_pf_mu);
-        for (const auto & q : ple_pf) {
-            if (q.model == this && q.idx.size() >= e.idx.size() && std::equal(e.idx.begin(), e.idx.end(), q.idx.begin())) {
-                return;
-            }
-        }
-    }
-    e.out = std::make_shared<std::vector<float>>();
-    static const bool lanes_debug = ggml_env_int("LLAMA_LANES_DEBUG", 0) >= 3;
-    if (lanes_debug) {
+    std::vector<int32_t> idx;
+    ple_rows(hparams, ubatch, prev, idx);
+    if (llama_ple::debug_trace()) {
         LLAMA_LOG_INFO("ple prefetch: start %u tokens at pos %d\n", ubatch.n_tokens, ubatch.pos[0]);
     }
-    try {
-    e.done = std::async(std::launch::async,
-        [w = per_layer_tok_embd, hd = (int64_t) hparams.ple_head_dim, idx = e.idx, out = e.out, p0 = ubatch.pos[0]] {
-            const int64_t t0 = lanes_debug ? ggml_time_us() : 0;
-            ple_gather(w, hd, idx, *out);
-            if (lanes_debug) {
-                LLAMA_LOG_INFO("ple prefetch: gathered pos %d in %.0f ms\n", p0, (ggml_time_us() - t0)/1000.0);
-            }
-        }).share();
-    } catch (const std::system_error &) {
-        return;   // no thread for it: set_input gathers as without a prefetch
-    }
-
-    ple_prefetch old;
-    {
-        std::lock_guard<std::mutex> lock(ple_pf_mu);
-        if (ple_pf.size() >= ple_pf_max) {
-            old = std::move(ple_pf.front());
-            ple_pf.pop_front();
-        }
-        ple_pf.push_back(std::move(e));
-    }
-    if (old.out) {
-        old.done.wait();
-    }
+    llama_ple::start(this, per_layer_tok_embd, hparams.ple_head_dim, idx);
 }
 
 void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
@@ -2241,9 +1980,9 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     if (emb) {
         int n_stale = 0;
         std::vector<int32_t> missing;
-        std::shared_ptr<std::vector<float>> pf = ple_prefetch_take(&pmodel, idx, hp.ple_n_heads, hp.ple_head_dim, &missing, &n_stale);
-        static const int lanes_debug = (int) ggml_env_int("LLAMA_LANES_DEBUG", 0);
-        if (lanes_debug >= 3 && n_tokens >= 64) {
+        std::shared_ptr<std::vector<float>> pf = llama_ple::take(&pmodel, idx, hp.ple_n_heads, hp.ple_head_dim, &missing, &n_stale);
+        const bool lanes_debug = llama_ple::debug_trace();
+        if (lanes_debug && n_tokens >= 64) {
             LLAMA_LOG_INFO("ple prefetch: %" PRId64 " tokens %s (%zu to gather), %d unmatched\n", n_tokens,
                 pf ? (missing.empty() ? "hit" : "partial") : "miss", pf ? missing.size() : (size_t) n_tokens, n_stale);
         }
@@ -2257,18 +1996,18 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
                     sub.insert(sub.end(), idx.begin() + (int64_t) t*nh, idx.begin() + (int64_t) (t + 1)*nh);
                 }
                 std::vector<float> got;
-                ple_gather(pmodel.per_layer_tok_embd, hp.ple_head_dim, sub, got);
+                llama_ple::gather(pmodel.per_layer_tok_embd, hp.ple_head_dim, sub, got);
                 const int64_t g = nh*hp.ple_head_dim;
                 for (size_t k = 0; k < missing.size(); ++k) {
                     std::copy(got.begin() + (int64_t) k*g, got.begin() + (int64_t) (k + 1)*g, pf->begin() + (int64_t) missing[k]*g);
                 }
             }
-            // pf may hold more rows than this ubatch (see ple_prefetch_take): upload the leading ones
+            // pf may hold more rows than this ubatch: upload the leading ones
             ggml_backend_tensor_set(emb, pf->data(), 0, (size_t) n_tokens*hp.ple_n_heads*hp.ple_head_dim*sizeof(float));
             return;
         }
         std::vector<float> out;
-        ple_gather(pmodel.per_layer_tok_embd, hp.ple_head_dim, idx, out);
+        llama_ple::gather(pmodel.per_layer_tok_embd, hp.ple_head_dim, idx, out);
         ggml_backend_tensor_set(emb, out.data(), 0, out.size()*sizeof(float));
         return;
     }
@@ -2343,7 +2082,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ggml_tensor * emb = nullptr;
     // halo-hybrid: with the 28 GB table in host memory the 16-row gather + dequant runs on the host
     // in set_input and arrives as an F32 input, so the scheduler needs no CPU split for it
-    const bool host_gather = ple_host_gather(model);
+    const bool host_gather = llama_ple::host_gather(model);
     if (host_gather) {
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
         ggml_set_input(ple_inp->emb);

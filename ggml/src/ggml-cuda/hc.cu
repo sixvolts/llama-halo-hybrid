@@ -29,10 +29,22 @@ static bool q8_side_disabled() {
     return v;
 }
 
+// producer-side MMQ copies (see ggml_backend_cuda_context::mmq_side_*). GGML_CUDA_NO_MMQ_SIDE=1 disables.
+static bool mmq_side_disabled() {
+    static const bool d = ggml_env_flag("GGML_CUDA_NO_MMQ_SIDE", false);
+    return d;
+}
+
 void ggml_cuda_q8_side_reset(ggml_backend_cuda_context & ctx) {
     ctx.q8_side.clear();
     ctx.mmq_side_prod = nullptr;
     ctx.f16_side_prod = nullptr;
+    ctx.mla_q16_src   = nullptr;
+    ctx.mla_q16_nelem = 0;
+    ctx.mla_v_q8_ptr  = nullptr;
+    ctx.mla_v_q8_src  = nullptr;
+    ctx.mla_v_q8_ne1  = 0;
+    ctx.mla_v_q8_ne2  = 0;
     ctx.bf16_side_src = nullptr;
     ctx.eval_graph    = nullptr;
     ctx.hc_xn_lazy.xn = nullptr;
@@ -44,6 +56,19 @@ void ggml_cuda_q8_side_reset(ggml_backend_cuda_context & ctx) {
         ggml_cuda_set_device(ctx.device);
         if (cudaMalloc(&ctx.q8_arena, ctx.q8_arena_size) != cudaSuccess) {
             ctx.q8_arena = nullptr; ctx.q8_arena_size = 0;
+        }
+    }
+    if (ctx.mmq_side_buf == nullptr && !mmq_side_disabled() &&
+            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+        // Pre-allocate decode-sized scratch before graph capture so verify steps (n=5..8) reuse it without cudaMalloc.
+        constexpr size_t init_cap = 256u << 10;
+        ggml_cuda_set_device(ctx.device);
+        void * p = nullptr;
+        if (cudaMalloc(&p, init_cap) == cudaSuccess) {
+            ctx.mmq_side_buf = (char *) p;
+            ctx.mmq_side_cap = init_cap;
+        } else {
+            (void) cudaGetLastError();
         }
     }
 }
@@ -115,12 +140,6 @@ const char * ggml_cuda_q8_side_find(ggml_backend_cuda_context & ctx, const ggml_
 
 
 
-// halo-hybrid: producer-side MMQ copies (see ggml_backend_cuda_context::mmq_side_*). GGML_CUDA_NO_MMQ_SIDE=1 disables.
-static bool mmq_side_disabled() {
-    static const bool d = ggml_env_flag("GGML_CUDA_NO_MMQ_SIDE", false);
-    return d;
-}
-
 // bytes of a [ne0 x ne1] block_q8_1_mmq copy, plus the tail the MMQ kernel may read past the last token (the same
 // J_max padding ggml_cuda_mul_mat_q adds to its own buffer; 128 tokens of blocks covers every config)
 static size_t mmq_side_bytes(int64_t ne0, int64_t ne1) {
@@ -131,18 +150,18 @@ block_q8_1_mmq * ggml_cuda_mmq_side_reserve(ggml_backend_cuda_context & ctx, con
     if (mmq_side_disabled() || ne0 % QK8_1_MMQ != 0 || ne0 % MATRIX_ROW_PADDING != 0) {
         return nullptr;
     }
-#if defined(GGML_USE_HIP)
-    hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(ctx.stream(), &cs) != hipSuccess || cs != hipStreamCaptureStatusNone) {
-#else
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(ctx.stream(), &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
-#endif
-        (void) cudaGetLastError();
-        return nullptr;   // never allocate inside a capture; prefill-width graphs are not captured anyway
-    }
     const size_t need = mmq_side_bytes(ne0, ne1);
     if (need > ctx.mmq_side_cap) {
+#if defined(GGML_USE_HIP)
+        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(ctx.stream(), &cs) != hipSuccess || cs != hipStreamCaptureStatusNone) {
+#else
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+#endif
+            (void) cudaGetLastError();
+            return nullptr;   // never allocate inside a capture
+        }
         ggml_cuda_set_device(ctx.device);
         if (ctx.mmq_side_buf != nullptr) {
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));   // the previous copy may still be read
@@ -176,9 +195,9 @@ const char * ggml_cuda_mmq_side_find(ggml_backend_cuda_context & ctx, const ggml
 }
 
 // halo-hybrid: producer-side f16 copies for the WMMA GEMM pre-pass (ggml_backend_cuda_context::f16_side_*), the same
-// contract as the MMQ copy above. GGML_CUDA_NO_F16_SIDE=1 disables.
+// contract as the MMQ copy above. Unset / 1 disables the copies; GGML_CUDA_NO_F16_SIDE=0 restores them.
 static bool f16_side_disabled() {
-    static const bool d = ggml_env_flag("GGML_CUDA_NO_F16_SIDE", false);
+    static const bool d = ggml_env_flag("GGML_CUDA_NO_F16_SIDE", true);
     return d;
 }
 
@@ -213,6 +232,82 @@ half * ggml_cuda_f16_side_reserve(ggml_backend_cuda_context & ctx, const ggml_te
     }
     ctx.f16_side_prod = prod;
     return ctx.f16_side_buf;
+}
+
+half * ggml_cuda_tail16_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * prod) {
+    const size_t need = (size_t) ggml_nelements(prod);
+    if (need > ctx.tail16_cap) {
+#if defined(GGML_USE_HIP)
+        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(ctx.stream(), &cs) != hipSuccess || cs != hipStreamCaptureStatusNone) {
+#else
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+#endif
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        ggml_cuda_set_device(ctx.device);
+        if (ctx.tail16_buf != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(ctx.tail16_buf));
+            ctx.tail16_buf = nullptr; ctx.tail16_cap = 0;
+        }
+        void * p = nullptr;
+        if (cudaMalloc(&p, need * sizeof(half)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        ctx.tail16_buf = (half *) p; ctx.tail16_cap = need;
+    }
+    ctx.tail16_prod = prod;
+    return ctx.tail16_buf;
+}
+
+half * ggml_cuda_attn16_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * prod) {
+    const size_t need = (size_t) ggml_nelements(prod);
+    if (need > ctx.attn16_cap) {
+#if defined(GGML_USE_HIP)
+        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(ctx.stream(), &cs) != hipSuccess || cs != hipStreamCaptureStatusNone) {
+#else
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+#endif
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        ggml_cuda_set_device(ctx.device);
+        if (ctx.attn16_buf != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(ctx.attn16_buf));
+            ctx.attn16_buf = nullptr; ctx.attn16_cap = 0;
+        }
+        void * p = nullptr;
+        if (cudaMalloc(&p, need * sizeof(half)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        ctx.attn16_buf = (half *) p; ctx.attn16_cap = need;
+    }
+    return ctx.attn16_buf;
+}
+
+void ggml_cuda_attn16_bind(ggml_backend_cuda_context & ctx, const ggml_tensor * prod) {
+    ctx.attn16_src   = prod->data;
+    ctx.attn16_nelem = ggml_nelements(prod);
+}
+
+const half * ggml_cuda_tail16_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    const ggml_tensor * e = ctx.tail16_prod;
+    if (e == nullptr || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(e) ||
+            ggml_nelements(src1) != ggml_nelements(e)) {
+        return nullptr;
+    }
+    const ggml_tensor * r0 = src1->view_src ? src1->view_src : src1;
+    const ggml_tensor * r1 = e->view_src    ? e->view_src    : e;
+    const bool same = src1 == e || (src1->data == e->data && (r0 == r1 || r0 == e));
+    return same ? ctx.tail16_buf : nullptr;
 }
 
 const half * ggml_cuda_f16_side_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {

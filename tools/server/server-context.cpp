@@ -39,6 +39,59 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+static int64_t spec_pre_decode_us = 0, spec_post_decode_us = 0, spec_postverify_us = 0, spec_handle_us = 0;
+static int64_t spec_sync_us = 0, spec_process_us = 0, spec_hint_us = 0, spec_render_us = 0;
+static int64_t spec_pre_setup_us = 0, spec_ckpt_tgt_us = 0, spec_ckpt_dft_us = 0, spec_ckpt_spec_us = 0;
+
+// LLAMA_SPEC_BREAKDOWN=1 logs the wall time of the speculative decode phases per request (after
+// the request's timing lines) and once more at teardown for the remainder. A teardown-only report depended on the
+// shutdown path's stderr surviving the pipeline the server was started in (2>&1 | tee: the report was lost when
+// tee got the same Ctrl-C), so the per-request lines are the record.
+struct server_spec_breakdown {
+    bool enabled = ggml_env_flag("LLAMA_SPEC_BREAKDOWN", false);
+    int64_t t_update_us = 0, t_prompt_us = 0, t_target_us = 0, t_draft_us = 0, t_verify_us = 0;
+    int64_t t_ckpt_save_us = 0, t_ckpt_load_us = 0, t_sample_us = 0;
+    // wall time of the blocks the timer above does not cover (pre/post_decode, render, prefetch hint)
+    int64_t t_pre_us = 0, t_post_us = 0;
+    uint64_t n_update = 0, n_prompt = 0, n_target = 0, n_draft = 0, n_verify = 0;
+
+    void report() {
+        if (!enabled || n_target == 0) {
+            return;
+        }
+        LOG_INF("SPEC breakdown: update_slots %.1f ms (%llu), prompt %.1f ms (%llu), target decode/verify %.1f ms (%llu), draft %.1f ms (%llu), sample/verify %.1f ms (%llu), ckpt save %.1f ms, ckpt load %.1f ms, sample bonus %.1f ms, pre_decode %.1f ms, post_decode %.1f ms, handle_token %.1f ms, post_verify %.1f ms, sync %.1f ms, spec_process %.1f ms, other %.1f ms\n",
+                1e-3 * t_update_us, (unsigned long long) n_update,
+                1e-3 * t_prompt_us, (unsigned long long) n_prompt,
+                1e-3 * t_target_us, (unsigned long long) n_target,
+                1e-3 * t_draft_us, (unsigned long long) n_draft,
+                1e-3 * t_verify_us, (unsigned long long) n_verify,
+                1e-3 * t_ckpt_save_us, 1e-3 * t_ckpt_load_us, 1e-3 * t_sample_us,
+                1e-3 * spec_pre_decode_us, 1e-3 * spec_post_decode_us,
+                1e-3 * spec_handle_us, 1e-3 * spec_postverify_us,
+                1e-3 * spec_sync_us, 1e-3 * spec_process_us,
+                1e-3 * (t_update_us - t_pre_us - t_post_us - spec_hint_us - spec_render_us - t_prompt_us - t_target_us - spec_sync_us - spec_process_us));
+        LOG_INF("SPEC spans: pre_decode %.1f ms (setup %.1f), post_decode %.1f ms, prefetch hint %.1f ms, batch render %.1f ms\n",
+                1e-3 * t_pre_us, 1e-3 * spec_pre_setup_us, 1e-3 * t_post_us, 1e-3 * spec_hint_us, 1e-3 * spec_render_us);
+        LOG_INF("SPEC checkpoint: save %.1f ms (tgt %.1f, dft %.1f, spec %.1f)\n",
+                1e-3 * (spec_ckpt_tgt_us + spec_ckpt_dft_us + spec_ckpt_spec_us),
+                1e-3 * spec_ckpt_tgt_us, 1e-3 * spec_ckpt_dft_us, 1e-3 * spec_ckpt_spec_us);
+        t_update_us = t_prompt_us = t_target_us = t_draft_us = t_verify_us = 0;
+        t_ckpt_save_us = t_ckpt_load_us = t_sample_us = 0;
+        n_update = n_prompt = n_target = n_draft = n_verify = 0;
+        spec_pre_decode_us = spec_post_decode_us = spec_postverify_us = spec_handle_us = 0;
+        spec_sync_us = spec_process_us = 0;
+        spec_hint_us = spec_render_us = 0;
+        spec_pre_setup_us = 0;
+        spec_ckpt_tgt_us = spec_ckpt_dft_us = spec_ckpt_spec_us = 0;
+        t_pre_us = t_post_us = 0;
+    }
+
+    ~server_spec_breakdown() {
+        report();
+    }
+};
+static server_spec_breakdown spec_breakdown;
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (params.embedding ||
             (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
@@ -195,6 +248,11 @@ struct server_batch {
         }
     }
 };
+
+// a top_k of 1 leaves the sampler chain one candidate whatever its temperature: the request samples greedily
+static bool sampling_is_greedy(const common_params_sampling & s) {
+    return s.temp <= 0.0f || s.top_k == 1;
+}
 
 struct server_slot {
     int id;
@@ -470,6 +528,9 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
+        const bool spec_mtp_ctx = task && std::find(task->params.speculative.types.begin(), task->params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task->params.speculative.types.end();
+
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
@@ -481,9 +542,7 @@ struct server_slot {
         //     59.3 / 56.4 tok/s against 55.5 / 54.6 at n-max 3, while greedy gains 64.5 -> 74.4 on the Spark bench
         //     from n-max 3. Launch with --spec-draft-n-max 3 to get both.
         // (MTP drafts only: measured with the draft-mtp head and rejection sampling; other draft types keep their n-max)
-        const bool spec_mtp = task && std::find(task->params.speculative.types.begin(), task->params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != task->params.speculative.types.end();
-        if (neural && task && spec_mtp && task->params.sampling.temp > 0.0f) {
+        if (neural && task && spec_mtp_ctx && !sampling_is_greedy(task->params.sampling)) {
             const int nmax_sampled = task->params.speculative.draft.n_max_sampled;
             if (nmax_sampled > 0) {
                 // never below the draft's n_min: a shorter draft would be discarded entirely
@@ -686,6 +745,7 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+        spec_breakdown.report();
     }
 
     json to_json(bool only_metrics = false) const {
@@ -1039,7 +1099,27 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        const bool spec_dfly2 = std::find(params_base.speculative.types.begin(),
+                                        params_base.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+
+        // Set the expert GEMM mode before loading the model. Backends read
+        // it at the first graph reserve.
+        if (spec_dfly2) {
+            if (getenv("GGML_CUDA_MMID_F16") == nullptr) {
+                common_set_env("GGML_CUDA_MMID_F16", "0");
+                SRV_INF("%s: DFly2 drafter: keeping GGML_CUDA_MMID_F16=0 for the prefill expert GEMM\n", __func__);
+            }
+            // the drafter's block reads the target's device tap rows: an async input copy on the target's stream made
+            // its picks/hidden stale and moved the no-think acceptance from 0.83 to 0.03. Keep the synchronous copy.
+            if (getenv("LLAMA_ASYNC_INPUTS") == nullptr) {
+                common_set_env("LLAMA_ASYNC_INPUTS", "0");
+                SRV_INF("%s: DFly2 drafter: keeping LLAMA_ASYNC_INPUTS=0 for the device tap rows\n", __func__);
+            }
+            // the draft block follows the target's M-RoPE layout (the drafter loader gets the same reference
+            // sections when the file has none), so no M-RoPE carve-out is needed and vision can use DFly2
+        }
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1194,6 +1274,22 @@ private:
                     SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
                     mparams.image_max_tokens = n_ubatch;
                     mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_ubatch);
+                }
+
+                // the image rows of an M-RoPE model share their temporal position, so a sliding-window cache cannot
+                // recycle cells while an image is prefilled: its size is n_swa + n_batch and an image is decoded in one batch
+                const int n_batch = llama_n_batch(ctx_tgt);
+                const auto rope = llama_model_rope_type(model_tgt);
+                const bool mrope = rope == LLAMA_ROPE_TYPE_MROPE || rope == LLAMA_ROPE_TYPE_IMROPE;
+                if (!mmproj_usage.use_non_causal && mrope && llama_model_n_swa(model_tgt) > 0 &&
+                        mmproj_usage.image_max_tokens > n_batch) {
+                    // the budget is a pixel budget; every merged row adds a newline token, so leave room for the column
+                    const int cap = std::max(64, n_batch - std::max(64, n_batch/16));
+                    SRV_WRN("cap image_max_tokens (original=%d) to %d for n_batch %d: the sliding-window cache holds one image batch\n",
+                            mmproj_usage.image_max_tokens, cap, n_batch);
+                    SRV_WRN("%s\n", "increase n_batch (-b) to increase vision token budget");
+                    mparams.image_max_tokens = cap;
+                    mparams.image_min_tokens = std::min(mparams.image_min_tokens, cap);
                 }
             }
 
@@ -1359,8 +1455,7 @@ private:
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
-            slot.mctx                   = mctx;
-            slot.prompt.tokens.has_mtmd = mctx != nullptr;
+            slot.mctx = mctx;
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
@@ -1863,6 +1958,27 @@ private:
             }
         } else {
             slot.lora = params_base.lora_adapters;
+        }
+
+        // Reuse the selected slot's cached token ids for a prefix whose text matches the
+        // rendered prompt. Re-tokenization alone can pick different ids than the model
+        // generated, which turns the cached prefix into a reprocessed one (issue 16632).
+        if (!task.prompt_text.empty() && !task.tokens.has_mtmd &&
+                task.params.cache_prompt && !slot.prompt.tokens.has_mtmd &&
+                !task.is_parent() && !task.is_child()) {
+            const size_t n_before = task.tokens.size();
+            const llama_tokens cached = slot.prompt.tokens.get_tokens();
+            size_t n_matched = 0;
+            task.tokens = tokenize_with_cache(vocab, task.prompt_text, { cached }, true, true, &n_matched);
+            task.params.message_spans = task.tokens.find_message_spans(task.delimiters);
+            SLT_TRC(slot, "cache tokenization: %zu -> %zu prompt tokens (%zu text chars matched)\n",
+                    n_before, task.tokens.size(), n_matched);
+        }
+
+        // An mmproj alone does not make a prompt multimodal, but a task with media does.
+        // The flag has to survive a prompt_clear() at launch as well as later turns.
+        if (task.tokens.has_mtmd) {
+            slot.prompt.tokens.has_mtmd = true;
         }
 
         // if using alora, make sure it's only a single one requested and active
@@ -2509,10 +2625,16 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        const int64_t t_ctgt_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (spec_breakdown.enabled) { spec_ckpt_tgt_us += ggml_time_us() - t_ctgt_0; }
+        const int64_t t_cdft_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (spec_breakdown.enabled) { spec_ckpt_dft_us += ggml_time_us() - t_cdft_0; }
         // stash the draft's speculative state with the checkpoint
+        const int64_t t_cspec_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (spec_breakdown.enabled) { spec_ckpt_spec_us += ggml_time_us() - t_cspec_0; }
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -2729,6 +2851,37 @@ private:
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    // The prompt checkpoints are saved before the last few prompt tokens, so a turn that
+    // generates a long answer leaves no checkpoint covering it. Save checkpoints every
+    // gen_step tokens and one at the end; otherwise the next turn can only restore the
+    // checkpoint from before the answer and replays the whole answer even when every
+    // generated token is reused by the prompt cache. A checkpoint whose pos_min is too
+    // recent is unusable, so one at the end alone does not help a short follow-up.
+    void checkpoint_generated(server_slot & slot, bool periodic) {
+        static const int gen_step = ggml_env_int("LLAMA_CKPT_GEN_STEP", 512);
+        if (params_base.n_ctx_checkpoints <= 0 || slot.task == nullptr ||
+                slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                !slot.task->params.cache_prompt || slot.stats.n_gen == 0 ||
+                slot.prompt.tokens.empty()) {
+            return;
+        }
+        if (periodic) {
+            if (gen_step <= 0 || slot.stats.n_gen % gen_step != 0) {
+                return;
+            }
+        } else if (slot.stats.n_gen < 64) {
+            return;
+        }
+
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return;
+        }
+
+        create_checkpoint(slot, 0, pos_min, pos_max);
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3167,6 +3320,7 @@ private:
 #endif
 
     void update_slots() {
+        const int64_t t_update_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3208,8 +3362,12 @@ private:
         }
 
         try {
+            const int64_t t_pre_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
+            if (spec_breakdown.enabled) {
+                spec_breakdown.t_pre_us += ggml_time_us() - t_pre_0;
+            }
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3247,7 +3405,11 @@ private:
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
+                const int64_t t_render_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 batch.render(off, n_tokens);
+                if (spec_breakdown.enabled) {
+                    spec_render_us += ggml_time_us() - t_render_0;
+                }
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
@@ -3270,17 +3432,29 @@ private:
             }
 
             try {
+                const int64_t t_post_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
+                if (spec_breakdown.enabled) {
+                    spec_breakdown.t_post_us += ggml_time_us() - t_post_0;
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
         }
+        // close the whole-slot-loop timer
+        if (spec_breakdown.enabled) {
+            spec_pre_decode_us  += t_pre_decode;
+            spec_post_decode_us += t_post_decode;
+            spec_breakdown.t_update_us += ggml_time_us() - t_update_0;
+            ++spec_breakdown.n_update;
+        }
     }
 
     void pre_decode() {
+        const int64_t t_setup_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -3417,10 +3591,9 @@ private:
                         slot.spec_draft_q.clear();
                         {
                             static const bool spec_rs = ggml_env_flag("LLAMA_SPEC_RS", true);
-                            const float temp = slot.task->params.sampling.temp;
-                            if (spec_rs && temp > 0.0f) {
+                            if (spec_rs && !sampling_is_greedy(slot.task->params.sampling)) {
                                 auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
-                                dp.temp     = temp;
+                                dp.temp     = slot.task->params.sampling.temp;
                                 dp.result_q = &slot.spec_draft_q;
                                 dp.rs_seed  = common_sampler_get_seed(slot.smpl.get()) * 2654435761u + 0x6A09E667u;
                                 if (dp.rs_seed == 0) { dp.rs_seed = 1; }
@@ -3435,10 +3608,38 @@ private:
             }
         });
 
+        if (spec_breakdown.enabled) {
+            spec_pre_setup_us += ggml_time_us() - t_setup_0;
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_spec_1 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 common_speculative_draft(spec.get());
+                if (spec_breakdown.enabled) {
+                    spec_breakdown.t_draft_us += ggml_time_us() - t_spec_1;
+                    ++spec_breakdown.n_draft;
+                }
+                // the verify batch is [sampled, draft...], so its host-side input rows (Hy4's Engram
+                // n-grams: disk reads on a page-cache miss) can be gathered while the checkpoint is saved and the
+                // verify graph is built; the hint is the two tokens before `sampled` as the lead (LLAMA_PREFETCH_HINT=0
+                // turns it off with the prompt hints)
+                iterate(drafting, [&](server_slot & slot) {
+                    const auto & pr = slot.prompt.tokens;
+                    if (slot.spec_draft.empty() || pr.has_mtmd || pr.size() < 2) {
+                        return;
+                    }
+                    const size_t n = pr.size();
+                    llama_tokens toks;
+                    toks.reserve(3 + slot.spec_draft.size());
+                    toks.push_back(pr[n - 2]);
+                    toks.push_back(pr[n - 1]);
+                    toks.push_back(slot.sampled);
+                    toks.insert(toks.end(), slot.spec_draft.begin(), slot.spec_draft.end());
+                    llama_prefetch_hint(ctx_tgt, toks.data(), (int32_t) toks.size(), 2,
+                                        pr.pos_next() - 2, slot.id);
+                });
             });
         }
 
@@ -3470,6 +3671,7 @@ private:
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
+                const int64_t t_ckpt_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
@@ -3487,13 +3689,20 @@ private:
                 if (use_ckpt_dft) {
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                 }
+                if (spec_breakdown.enabled && (use_ckpt_tgt || use_ckpt_dft)) {
+                    spec_breakdown.t_ckpt_save_us += ggml_time_us() - t_ckpt_0;
+                }
             }
         });
 
         // update the batch with the sampled/drafted tokens
+        const int64_t t_handle_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+        if (spec_breakdown.enabled) {
+            spec_handle_us += ggml_time_us() - t_handle_0;
+        }
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -3614,6 +3823,40 @@ private:
                             if (slot.task->params.cache_prompt && !is_stateless_task) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                const size_t np = (size_t) std::max(0, n_past);
+                                if (np > 4 && np + 20 < slot.prompt.tokens.size() &&
+                                        np + 20 < input_tokens.size()) {
+                                    auto tail = [&](const server_tokens & tokens) {
+                                        llama_tokens out;
+                                        const size_t end = std::min(tokens.size(), np + 40);
+                                        for (size_t i = 0; i < end; ++i) {
+                                            if (tokens[i] != LLAMA_TOKEN_NULL) {
+                                                out.push_back(tokens[i]);
+                                            }
+                                        }
+                                        std::string s = common_detokenize(vocab, out, true);
+                                        return s.size() > 160 ? s.substr(s.size() - 160) : s;
+                                    };
+                                    auto pieces = [&](const server_tokens & tokens) {
+                                        std::ostringstream ss;
+                                        const size_t begin = np > 2 ? np - 2 : 0;
+                                        const size_t end = std::min(tokens.size(), np + 3);
+                                        for (size_t i = begin; i < end; ++i) {
+                                            if (i != begin) ss << ' ';
+                                            if (tokens[i] == LLAMA_TOKEN_NULL) {
+                                                ss << "[mtmd]";
+                                            } else {
+                                                ss << tokens[i] << ":" << common_token_to_piece(vocab, tokens[i], true);
+                                            }
+                                        }
+                                        return ss.str();
+                                    };
+                                    SLT_INF(slot, "cache diverges at %zu/%zu:\n  cache text: %s\n  prompt text: %s\n  cache tokens: %s\n  prompt tokens: %s\n",
+                                            np, slot.prompt.tokens.size(),
+                                            tail(slot.prompt.tokens).c_str(), tail(input_tokens).c_str(),
+                                            pieces(slot.prompt.tokens).c_str(), pieces(input_tokens).c_str());
+                                }
 
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
@@ -4143,13 +4386,31 @@ private:
             if (spec) {
                 common_speculative_process_begin(spec.get(), batch.view);
             }
+            const int64_t t_hint_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             hint_next_chunks();
+            if (spec_breakdown.enabled) {
+                spec_hint_us += ggml_time_us() - t_hint_0;
+            }
+            const int64_t t_spec_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (spec_breakdown.enabled) {
+                if (batch.size() <= 16) {
+                    spec_breakdown.t_target_us += ggml_time_us() - t_spec_0;
+                    ++spec_breakdown.n_target;
+                } else {
+                    spec_breakdown.t_prompt_us += ggml_time_us() - t_spec_0;
+                    ++spec_breakdown.n_prompt;
+                }
+            }
             if (spec) {
                 common_speculative_process_end(spec.get());
             }
             if (ret == 0 && has_output) {
+                const int64_t t_sync_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 llama_synchronize(ctx_tgt);
+                if (spec_breakdown.enabled) {
+                    spec_sync_us += ggml_time_us() - t_sync_0;
+                }
             }
         });
 
@@ -4212,7 +4473,11 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_proc_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (spec_breakdown.enabled) {
+                    spec_process_us += ggml_time_us() - t_proc_0;
+                }
             });
 
             if (!ok) {
@@ -4321,7 +4586,13 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                {
+                    const int64_t t_sample_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                    if (spec_breakdown.enabled) {
+                        spec_breakdown.t_sample_us += ggml_time_us() - t_sample_0;
+                    }
+                }
             }
 
             slot.i_batch = -1;
@@ -4332,6 +4603,7 @@ private:
             const int64_t t_now = ggml_time_us();
 
             slot.stats.n_gen += 1;
+            checkpoint_generated(slot, true);
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -4352,6 +4624,7 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                checkpoint_generated(slot, false);
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -4381,6 +4654,7 @@ private:
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
                 const bool use_rs = synth_probs.empty() && !slot.spec_is_replay && slot.spec_draft_q.size() == n_draft;
+                const int64_t t_spec_2 = spec_breakdown.enabled ? ggml_time_us() : 0;
                 auto accepted = !synth_probs.empty()
                     ? server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
@@ -4389,6 +4663,10 @@ private:
                     ? common_sampler_sample_and_accept_n_rs(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             slot.spec_draft_q, slot.spec_rs_rng)
                     : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                if (spec_breakdown.enabled) {
+                    spec_breakdown.t_verify_us += ggml_time_us() - t_spec_2;
+                    ++spec_breakdown.n_verify;
+                }
                 slot.spec_draft_q.clear();
                 slot.spec_i_batch.clear();
 
@@ -4415,10 +4693,14 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        const int64_t t_ckpt_1 = spec_breakdown.enabled ? ggml_time_us() : 0;
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                        }
+                        if (spec_breakdown.enabled) {
+                            spec_breakdown.t_ckpt_load_us += ggml_time_us() - t_ckpt_1;
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
@@ -4439,6 +4721,7 @@ private:
                 slot.spec_draft = std::move(accepted);
             }
 
+            const int64_t t_postv_0 = spec_breakdown.enabled ? ggml_time_us() : 0;
             const auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
@@ -4480,14 +4763,20 @@ private:
                 // TODO: set result.probs
 
                 slot.stats.n_gen += 1;
+                checkpoint_generated(slot, true);
 
                 if (!process_token(result, slot)) {
+                    checkpoint_generated(slot, false);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
 
                     return;
                 }
+            }
+
+            if (spec_breakdown.enabled) {
+                spec_postverify_us += ggml_time_us() - t_postv_0;
             }
 
             slot.print_timings_tg();
@@ -4764,7 +5053,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && !files.empty()) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -4785,6 +5074,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            task.prompt_text = prompt.is_string() ? prompt.get<std::string>() : std::string();
+            task.delimiters = delimiters;
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,

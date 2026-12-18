@@ -12,6 +12,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <string>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -39,11 +40,16 @@ class llama_memory_hybrid_iswa_context;
 class llm_graph_input_kpool;
 
 // certain models (typically multi-modal) can produce different types of graphs
+// DFly2: rows of taps the target keeps for its drafter (a verify batch's, a prompt chunk's last)
+#define LLAMA_DFLY2_TAP_ROWS 8
+
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
     LLM_GRAPH_TYPE_ENCODER,
     LLM_GRAPH_TYPE_DECODER,
     LLM_GRAPH_TYPE_DECODER_MTP,
+    LLM_GRAPH_TYPE_DECODER_DFLY2_BLOCK,
+    LLM_GRAPH_TYPE_DECODER_DFLY2_HEAD,
 };
 
 enum llm_fused_op {
@@ -55,6 +61,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_DSV4_HC_MIX,
+    LLM_FUSED_OP_TOP_K_MASK,
 };
 
 enum llm_ffn_op_type : int {
@@ -834,6 +841,10 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // DFly2-B6 attentive correction: block keys and current slot, read by the head pass input
+    const float * dfly2_ac_kv = nullptr;
+    const int32_t * dfly2_ac_slot = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -904,6 +915,11 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.dfly2_taps              == other.cparams.dfly2_taps              &&
+            cparams.dfly2_device_taps       == other.cparams.dfly2_device_taps       &&
+            cparams.dfly2_causal            == other.cparams.dfly2_causal            &&
+            cparams.dfly2_n_tap_layers      == other.cparams.dfly2_n_tap_layers      &&
+            cparams.dfly2_tap_layers        == other.cparams.dfly2_tap_layers        &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -930,6 +946,15 @@ public:
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_dfly2_hidden() const { return t_dfly2_hidden; }
+    ggml_tensor * get_dfly2_conf()  const { return t_dfly2_conf; }
+    ggml_tensor * get_dfly2_ac_key() const { return t_dfly2_ac_key; }
+    ggml_tensor * get_dfly2_picks(int il) const {
+        return il >= 0 && il < (int) t_dfly2_picks.size() ? t_dfly2_picks[il] : nullptr;
+    }
+    ggml_tensor * get_dfly2_masks(int il) const {
+        return il >= 0 && il < (int) t_dfly2_masks.size() ? t_dfly2_masks[il] : nullptr;
+    }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -965,6 +990,12 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    // the DFly2 taps: the batch's last rows (at most LLAMA_DFLY2_TAP_ROWS); the drafter's frontier is one of them
+    ggml_tensor * t_dfly2_hidden = nullptr; // [n_embd, rows] normed final state
+    ggml_tensor * t_dfly2_conf   = nullptr; // [1, n_tokens] confidence logit of the head pass
+    ggml_tensor * t_dfly2_ac_key = nullptr; // [n_latent] current slot's attentive-correction key
+    std::vector<ggml_tensor *> t_dfly2_picks; // [n_sel, rows] i32 cell picks per tapped layer, dead ones masked below
+    std::vector<ggml_tensor *> t_dfly2_masks; // [n_sel, rows] f32, 0 for a pick the row attends to, -inf otherwise
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1164,7 +1195,11 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+             ggml_tensor * weights_override = nullptr,
+             ggml_tensor * weights_mask = nullptr,
+             ggml_tensor ** out_selected = nullptr,
+             ggml_tensor ** out_weights = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1190,7 +1225,11 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+             ggml_tensor * weights_override = nullptr,
+             ggml_tensor * weights_mask = nullptr,
+             ggml_tensor ** out_selected = nullptr,
+             ggml_tensor ** out_weights = nullptr) const;
 
     //
     // inputs
@@ -1239,6 +1278,35 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
+                    int   il,
+            ggml_tensor * kq_list = nullptr,  // a prebuilt [count, cells...] list, kq_mask may be NULL
+            // entries past kq_first live in the gathered stream (kq_lookup), or in the
+            // host cache (kq_host) when they did not fit the stream's cap
+            ggml_tensor * kq_stream = nullptr,
+            ggml_tensor * kq_lookup = nullptr,
+              int32_t       kq_first  = 0,
+            const void    * kq_host   = nullptr,
+              int64_t       kq_stride = 0) const;
+
+    // ggml_top_k_mask with top_k, score and extra viewed in the row layout of kq_mask, see ggml.h
+    ggml_tensor * build_fused_top_k_mask(
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
+            ggml_tensor * top_k,   // [n_top, n_tokens]
+            ggml_tensor * score,   // [n_pick, n_tokens], can be null
+            ggml_tensor * blocks,  // [n_blk, n_pick], can be null
+            ggml_tensor * extra,   // [n_extra, n_tokens], can be null
+                    int   il) const;
+
+    // kq_mask with only the cells named by top_k left visible, for sparse attention
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
+            ggml_tensor * top_k,   // [n_top, n_tokens]
+                    int   il) const;
+
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask,
+            ggml_tensor * top_k,
+            const char * name,
                     int   il) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
@@ -1292,7 +1360,8 @@ struct llm_graph_context {
 
     llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
 
-    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa() const;
+    // use_dsa_mask == false skips the dense [n_kv, n_tokens] MLA mask; the caller then builds only compact key lists
+    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa(bool use_dsa_mask = true) const;
 
     llm_graph_input_attn_kv_msa * build_attn_inp_kv_msa(bool msa_enabled) const;
 

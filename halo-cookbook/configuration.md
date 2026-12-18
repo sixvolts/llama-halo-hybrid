@@ -29,7 +29,7 @@ the host whose device runs the kernel.
 | `--spec-draft-n-max-sampled N` | `LLAMA_SPEC_NMAX_SAMPLED` | 2 | Sampled (T > 0) requests with an MTP draft draft at most N tokens; greedy requests use `--spec-draft-n-max`. 0 = no cap. |
 | `--spec-type prompt-lookup,draft-mtp` | — | off | Prompt lookup ahead of the MTP head: a draft that copies up to `--spec-lookup-n-max` (7) tokens from the prompt when the last tokens match at least `--spec-lookup-min-match` (12; 24 for sampled requests, prompt only, after a 5-token resume) prompt tokens; the MTP head drafts otherwise and its drafts are extended by copies. Lossless (point-mass draft probabilities under rejection sampling). |
 | `--spec-rs-seq N` | — | 0 | Recurrent-state rollback slots per sequence (0 = the longest draft: 7 with prompt lookup). Each slot is one copy of the recurrent state per sequence on its device (~200 MiB for Qwen3.8 at `-np 2`); a longer draft saves a checkpoint and replays when more than N of its tokens are rejected. 3 keeps the R9700 layouts at MTP-only VRAM with prompt lookup. |
-| `--spec-draft-vocab N` | — | 0 | The MTP head scores only the first N vocabulary rows plus the special tokens while the request's last 32 tokens hold at most one token outside them, the full head otherwise. Exact: the target verifies every draft. 98304 on Qwen3.8 (+7-10% APU-only prose decode). 0 = full head. |
+| `--spec-draft-vocab N` | — | 0 | The MTP head scores only the first N vocabulary rows plus the special tokens while the request's last 32 tokens hold at most one token outside them, the full head otherwise. Exact: the target verifies every draft. 98304 on Qwen3.8 (+7-10% APU-only prose decode); 32768 on Hy4 Flash (+3% on table-like text, neutral on technical prose). 0 = full head. |
 | `--checkpoint-min-new N` | `LLAMA_ARG_CHECKPOINT_MIN_NEW` | see `--help` | Skip the checkpoint (and the prompt split) at the last user message unless at least N new tokens follow it, so a short chat turn runs as one batch with one checkpoint. Models that use context checkpoints only. |
 
 Either form works. `--prefill-lanes` and `--qsa-chunk-mb` set their environment variable for the library, so the
@@ -38,17 +38,18 @@ on that line.
 
 | Environment | Default | What |
 |---|---|---|
-| `LLAMA_ASYNC_INPUTS=1` | off | Stream-ordered host input copies without the second lane (GLM-5.3 over RPC: its sparse-attention pool inputs are read by dozens of splits per token). |
+| `LLAMA_ASYNC_INPUTS=1` | on for local GPU contexts | Stream-ordered host input copies without the second lane (GLM-5.3 over RPC: its sparse-attention pool inputs are read by dozens of splits per token). `=0` disables. `--spec-type draft-dfly2` sets `0` unless the variable is set: the device tap rows are copied on the target's stream and stayed stale with the async copies (acceptance `0.83 -> 0.03`). |
 | `GGML_RPC_COMPOSITE=1` | off | A multi-device `rpc-server` schedules its half of the graph itself ([multi-machine.md](multi-machine.md)). Set on the client (the server needs nothing). |
 | `LLAMA_UBATCH_TAPER=N` | 0 | Shape the first and last ubatches of a prompt so a pipeline fills sooner: 1 = half a ubatch first and an equal final pair, 2 = equal final pair only, 3 = partial first ubatch. |
 | `LLAMA_MTP_EARLY_MIN=N` | 256 | The MTP draft ingests a prompt per target ubatch, inside the target's prefill, for prompts of at least N tokens. 0 = after the prefill, as upstream. |
 | `LLAMA_MTP_DRAFT_TOPK=N` | 20 | Top-k candidates kept per MTP draft step (backend and CPU draft sampler; matches `--top-k 20` under rejection sampling). |
 | `LLAMA_MTP_P_CUM=F` | 0 | Cumulative top-1 confidence threshold for early-stopping MTP drafts (`0` = off; e.g. `0.50` stops once `prod(p_top1) < 0.50`). |
 | `LLAMA_MTP_P_CUM_PRE=0` | on | With `LLAMA_MTP_P_CUM`, keep the token that crossed the threshold and stop further drafting (`0` = discard it as well). |
-| `LLAMA_DEC_GRAPH_CACHE=N` | 8 | LRU cache of up to N lightweight decode graph+scheduler slots per `(n_tokens, n_outputs)` for `n_tokens <= 16` so varying speculative verify widths keep graph reuse and HIP/CUDA graph replay (`0` = off). |
 | `LLAMA_MOE_CACHE_DIRECT_IO=0/1` | auto | Override direct I/O (`O_DIRECT`) expert streaming for `--moe-cache-mib` when mmap'd host experts exceed `1.2×` available RAM (`0` = stay on mmap, `1` = force direct I/O; see [docs/moe-cache.md](../docs/moe-cache.md)). |
 | `LLAMA_SHARE_COMPUTE_BUFFERS=0` | on | Share target compute buffers with draft contexts (MTP/DFlash/Eagle3/draft) when both use the same devices and neither uses pipeline parallelism or MoE-cache scratch borrowing (`0` = separate buffers). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
+| `LLAMA_FUSED_TOP_K_MASK=1` | on | Build the sparse-attention mask for Hy4 Flash's pooled indexer in one `TOP_K_MASK` op (a copy of the mask cells of the live picks, instead of `fill` + `get_rows` + `set_rows` + `add`). Disabled automatically if the op lands on a different device than the layer; `=0` restores the expanded-cells path. Only used on dense-mask paths, so it is a no-op when the MLA64 compact cell list is active. |
+| `LLAMA_DFLY2_DEVICE_TAPS=1` | off | DFly2 drafts from the target's taps on the device (stream-ordered row copies) instead of reading them back to the host; disabled for the AC head. |
 
 ## Kill switches
 
@@ -100,13 +101,13 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 
 | Switch | What it turns off |
 |---|---|
-| `GGML_CUDA_Q8_WMMA=0` | dense q8_0 GEMMs on WMMA with weights dequantized once per K tile (on for RDNA3 by default; any other value turns it on for RDNA4 too) |
+| `GGML_CUDA_Q8_WMMA=0` | dense q8_0 GEMMs on WMMA with weights dequantized once per K tile (on by default on RDNA3 and RDNA4) |
 | `GGML_CUDA_Q8_WMMA_NARROW=0` | 32x128 WMMA tiles for q8_0 weights of at most 640 rows on RDNA3 (Qwen3.8 hc down projection, the shared expert) |
 | `GGML_CUDA_NO_HC_MIX_GEMM=1` | the qwen4exp hc up projection with the hc mix as its WMMA epilogue (RDNA3) |
-| `GGML_CUDA_NO_F16_SIDE=1` | producer-written f16 copies that replace the WMMA GEMM's f16 pre-pass |
+| `GGML_CUDA_NO_F16_SIDE=0` | producer-written f16 copies (off by default; each WMMA GEMM rounds f32 itself) |
 | `GGML_CUDA_KQ_WMMA=0` | q4_K / q5_K / q6_K GEMMs on WMMA (RDNA3 and RDNA4) |
 | `GGML_CUDA_BF16_WMMA=0` | native bf16 WMMA GEMMs on RDNA4 (back to rocBLAS) |
-| `GGML_CUDA_MMID_F16=0` | the f16 routed expert GEMM where it measured faster (`=1` uses it for every eligible shape) |
+| `GGML_CUDA_MMID_F16=0` | the f16 routed expert GEMM (on by default for every eligible RDNA3 shape; `llama-server` turns it off for `--spec-type draft-dfly2`, whose acceptance drops `0.832 -> 0.763` on it) |
 | `GGML_CUDA_MMID_F16_PAIR=0` | gate and up of the f16 expert GEMM as one paired kernel with the GLU in its epilogue |
 | `GGML_CUDA_MMID_F16_NO_COMPACT_ACT=1` | compacting the f16 expert GEMM's activations into contiguous per-expert buckets (back to indirect gather) |
 | `GGML_CUDA_MMID_F16_NO_FUSE_REDUCE=1` | fusing the trailing MoE weighted sum into the f16 down-projection epilogue |
@@ -129,7 +130,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_FA_GATE_FUSE=1` | the qwen4exp attention output gate in that kernel's epilogue |
 | `GGML_CUDA_FA_SPARSE_PAIRS=0` | two queries sharing one gathered tile at prefill |
 | `GGML_CUDA_FA_NCOLS16=0` | 16 heads of one query per tile for one-query-per-sequence batches (back to 8) |
-| `GGML_CUDA_FA_TILE_SPARSE=0` | the sparse walk in the tile kernel on RDNA2 |
+| `GGML_CUDA_FA_TILE_SPARSE=0` | the sparse walk in the tile kernel (RDNA2, RDNA3.5, RDNA4) |
 | `LLAMA_QSA_SPARSE_FA=0` | passing the per-query bound to flash attention (back to the dense walk under a mask) |
 | `LLAMA_QSA_HEAD_SUM=0` | the indexer's relu + head sum + bias as one op |
 | `LLAMA_QSA_BLOCK_TOPK=0` | the block-level top-k of the QSA indexer |
@@ -194,7 +195,6 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_MLA_V_PERMUTE=1` | the MLA attention tail's GEMV writing the permuted layout directly |
 | `LLAMA_PLE_GET_ROWS=1` | the host-side gather of Qwen3.8's per-layer embeddings (back to a get_rows split) |
 | `LLAMA_PLE_PREFETCH=0` | starting that gather early for the next ubatch |
-| `LLAMA_PLE_WILLNEED=0` | asking the kernel to read the mmapped table's pages ahead |
 
 ### Speculative decoding and the server
 
@@ -220,8 +220,8 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_FA_SPARSE_D256_MIN_RATIO` | 4 | the same for D=256 |
 | `GGML_CUDA_FA_SPARSE_HEADS` | 32 | heads of one query per sparse tile (16 = the older tiles) |
 | `GGML_CUDA_FA_SPARSE_NCOLS1` | 16 | queries per D=256 sparse tile (8 = 32-column tiles) |
-| `GGML_CUDA_FA_TILE_SPARSE_COLS` | 32 | columns per RDNA2 sparse tile |
-| `GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO` | 3 | ratio from which the RDNA2 sparse walk is used |
+| `GGML_CUDA_FA_TILE_SPARSE_COLS` | 32 | columns per sparse tile (576/512 uses 16) |
+| `GGML_CUDA_FA_TILE_SPARSE_MIN_RATIO` | 3 | ratio from which the tile sparse walk is used |
 | `GGML_CUDA_GDN_CHUNK_MIN` | 64 | fewest tokens for the chunked GDN path |
 | `GGML_CUDA_GEMV_GROUP_MINROWS` | 512 | fewest total rows for a GEMV group (smaller groups run per matrix) |
 | `GGML_CUDA_GEMV_GROUP_F32ROWS` | 0 | fewest rows of an f32 member of a GEMV group |
@@ -234,7 +234,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_MMQ_GATEUP_MIN_J` | 24 (RDNA3.5), 8 | smallest column tile of the fused gate+up MMQ kernel |
 | `GGML_CUDA_MMQ_MOE_J_FACTOR` | 1.0 (float) | size the MoE column tile for this many times the expected tokens per expert (0 = the whole ubatch) |
 | `GGML_CUDA_MOE_TAIL_ROWS` | 0 (built-in) | rows per wave of the MoE tail kernel: 1, 2, 4 or 8 |
-| `GGML_CUDA_Q8_WMMA_PREPASS_MIN` | 8388608 | M x K above which the q8_0 WMMA GEMM converts the activations to f16 first |
+| `GGML_CUDA_Q8_WMMA_PREPASS_MIN` | 1048576 | M x K above which the q8_0 WMMA GEMM converts the activations to f16 first |
 | `LLAMA_KQ_MASK_THREADS` | 8 | host threads that fill a large attention mask |
 | `LLAMA_KQ_MASK_MIN_CELLS` | 4194304 | mask size from which those threads are used |
 | `LLAMA_LANES_SPLIT_MIN` | 1024 | batches between this and 2 x `-ub` tokens are split into two ubatches so both lanes work (0 = off) |
@@ -244,6 +244,10 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `LLAMA_PLE_THREADS` | 8 | host threads for the per-layer embedding gather |
 | `LLAMA_QSA_GATHER` | 16384 (card), 24576 (APU) | context from which QSA decode gathers the selected cells instead of a dense walk (0 = never) |
 | `LLAMA_DFLASH_PMIN_FROM` | 4 | the DFlash `--spec-draft-p-min` cut applies from this block position on |
+| `LLAMA_CKPT_GEN_STEP` | 512 | generated tokens between two context checkpoints on a slot |
+| `LLAMA_HY4_KV_STREAM` | off | opt-in: keep the first `LLAMA_HY4_KV_CARD` MLA cells on the card, mirror every row to pinned host memory and gather a batch's picked cells past the prefix per ubatch |
+| `LLAMA_HY4_KV_CARD` | 524288 | cells of the DSA cache kept on the card under `LLAMA_HY4_KV_STREAM` |
+| `LLAMA_HY4_KV_UNION_MAX` | 16384 | cells gathered per batch for a streamed DSA cache; a batch whose union is larger reads the host rows directly |
 
 ## Experiments
 
@@ -259,6 +263,8 @@ Measured, kept for comparison, off by default. They may be removed.
 | `LLAMA_MTP_EH_PROJ_2D=1` | the 2D eh projection for every draft batch |
 | `LLAMA_QSA_ALWAYS_SCORE=1` | compute the QSA block scores even when the window fits the top-k |
 | `LLAMA_PREFILL_LANES_RPC=1` | with a remote device, the older pair schedule instead of the rolling pipeline |
+| `GGML_CUDA_FA_MLA64=1` | the Hy4 Flash 576/512 attention as one block per query (rocWMMA on RDNA4; native WMMA, the compact DSA cell list and single-query dense sliding-window calls on RDNA3.5), on by default on RDNA4 and RDNA3.5 (RDNA3 remains opt-in with `=1`); `=0` restores the tile kernel and dense masks. A key tile whose mask entries are all -inf is skipped, which cuts the sliding-window layers' walk from the window plus ubatch to the window |
+| `GGML_CUDA_NO_HY4_ATTN_TAIL=1` | disables the fused Hy4 attention tail (wv_b + sigmoid gate + binary16 output) and its F16 attention side output |
 
 ## Diagnostics
 
@@ -289,6 +295,12 @@ They log at the library's INFO level, which `llama-server` and `llama-cli` show 
 | `LLAMA_MTP_DV_TRACE=1` | per request, MTP drafts on the draft vocabulary vs the full head |
 | `LLAMA_MOE_CACHE_TRACE=path` | write selected MoE experts per lookup to `path` for offline cache simulation (`scripts/moe-cache-tune.py`) |
 | `GGML_RPC_SEND_TRACE=1` | phase timing of bulk RPC sends (8 MiB and more) |
+| `GGML_CUDA_TIME_SPLITS=N` | per graph compute: busy time and gaps per device stream, the largest gaps named; N = every N-th graph, negative = also log every split |
+| `GGML_CUDA_TIME_OPS_SPLIT=1` | tag the op table's rows with the split's first node |
+| `GGML_CUDA_GRAPH_STATS_REASON=1` | with `GGML_CUDA_GRAPH_STATS`, why each graph was not replayed |
+| `GGML_SCHED_RESERVE_LOG=1` | log every gallocr reserve and the graph that caused it |
+| `GGML_GALLOCR_DEBUG_PLAN=N` | why each cached layout did not serve a graph (`2` = the reason per plan) |
+| `LLAMA_SPEC_BREAKDOWN=1` | per request, the speculative loop's time by phase (sync, draft, tap, submit) |
 
 ## Unsafe diagnostic switches
 

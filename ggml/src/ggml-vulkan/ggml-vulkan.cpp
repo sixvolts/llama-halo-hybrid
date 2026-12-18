@@ -15840,7 +15840,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !device->fp16) {
+                // the shader writes f32; Hy4's f16 result stays on CPU/CUDA
+                if (op->type != GGML_TYPE_F32 || !ggml_vk_lightning_indexer_k_type_supported(k->type) || !device->fp16) {
                     return false;
                 }
 

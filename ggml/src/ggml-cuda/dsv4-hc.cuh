@@ -6,11 +6,13 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// halo-hybrid: DSV4_HC_MIX with the preceding DSV4_HC_POST (hc_post, whose dst is the prologue's x; may be null) and
-// the following RMS_NORM -> MUL(w) of the pre-mix row (rms_norm/mul; may be null) in the same launch. The MUL's dst
-// also gets a registered q8_1 copy at <= 8 tokens. write_out=false skips the un-normed row (only the norm reads it).
+// DSV4_HC_MIX with the preceding DSV4_HC_POST (hc_post, whose dst is the prologue's x; may be null),
+// an optional RMS_NORM -> MUL(w) feeding hc_post (post_rms/post_mul; may be null), and the following RMS_NORM -> MUL(w)
+// of the pre-mix row (rms_norm/mul; may be null) in the same launch. The MUL's dst also gets a registered q8_1 copy at
+// <= 8 tokens. write_out=false skips the un-normed row (only the norm reads it).
 void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * hc_post, const ggml_tensor * rms_norm, ggml_tensor * mul, bool write_out);
+        const ggml_tensor * hc_post, const ggml_tensor * rms_norm, ggml_tensor * mul, bool write_out,
+        const ggml_tensor * post_rms = nullptr, const ggml_tensor * post_mul = nullptr, half * out16 = nullptr);
 
 // halo-hybrid: allocates and zeroes ctx.hc_mix_scratch once (graph-compute start, before capture); the split
 // DSV4_HC_MIX kernel falls back to the one-block-per-token kernel while it is null

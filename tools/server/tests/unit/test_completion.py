@@ -666,3 +666,31 @@ def test_completion_prompt_cache():
         assert "prompt_n" in timings and timings["prompt_n"] + timings["cache_n"] == n_prompt
         assert "predicted_n" in timings and timings["predicted_n"] == n_predict
         assert "tokens" in res.body and isinstance(res.body["tokens"], list)
+
+
+def test_cache_tokenization_round_trip():
+    global server
+    server.n_slots = 1
+    server.cache_ram = 0
+    server.start()
+
+    # Request 1 caches '.' + '\n' + '\n'; request 2's text is the same but its
+    # canonical prompt tokenization would be one '.\n\n' token plus a leading space.
+    res1 = server.make_request("POST", "/completion", data={
+        "prompt": [1, 426, 13, 13],
+        "n_predict": 1,
+        "temperature": 0,
+        "cache_prompt": True,
+    })
+    assert res1.status_code == 200
+    assert res1.body["timings"]["prompt_n"] == 4
+
+    res2 = server.make_request("POST", "/completion", data={
+        "prompt": ".\n\n</s>",
+        "n_predict": 1,
+        "temperature": 0,
+        "cache_prompt": True,
+    })
+    assert res2.status_code == 200
+    assert res2.body["timings"]["cache_n"] == 4
+    assert res2.body["timings"]["prompt_n"] == 1
