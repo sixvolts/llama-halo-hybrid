@@ -24,3 +24,8 @@ void ggml_cuda_hc_stream_write(ggml_backend_cuda_context & ctx,
         const ggml_tensor * mix, const ggml_tensor * streams,
         const ggml_tensor * weights, const ggml_tensor * update,
         ggml_tensor * dst);
+
+// halo-hybrid: fused GDP output: strided view [v, h, n_tokens] -> silu(gate) * out -> RMSNorm(v) * ssm_norm + q8_side_store
+void ggml_cuda_gdp_out_gate_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * out_view, const ggml_tensor * gate, const ggml_tensor * norm_w,
+        ggml_tensor * dst, float eps);

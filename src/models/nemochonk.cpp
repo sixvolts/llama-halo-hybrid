@@ -404,8 +404,23 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    auto * q_proj    = build_lora_mm(l.wq, x);
+    auto * k_proj    = build_lora_mm(l.wk, x);
+    auto * v_proj    = build_lora_mm(l.wv, x);
+    auto * alpha_raw = build_lora_mm(l.ssm_alpha, x);
+    auto * beta_raw  = build_lora_mm(l.ssm_beta, x);
+    auto * gate      = build_lora_mm(l.wg, x);
+    // group all 6 projections on x together so multi-GEMV fusion batches them into one launch,
+    // and ensure alpha_raw/beta_raw/gate precede gdn_gate and gdp_out_gate_rms_norm in graph order
+    ggml_build_forward_expand(gf, q_proj);
+    ggml_build_forward_expand(gf, k_proj);
+    ggml_build_forward_expand(gf, v_proj);
+    ggml_build_forward_expand(gf, alpha_raw);
+    ggml_build_forward_expand(gf, beta_raw);
+    ggml_build_forward_expand(gf, gate);
+
+    auto * qkv = ggml_concat(ctx0, q_proj, k_proj, 0);
+    qkv = ggml_concat(ctx0, qkv, v_proj, 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
@@ -417,30 +432,36 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha_raw, l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
+    // keep beta sigmoid immediately after gdn_gate (ADD->SOFTPLUS->MUL) so CUDA fuses both into one launch
+    auto * beta = ggml_sigmoid(ctx0, beta_raw);
+    ggml_build_forward_expand(gf, g);
+    ggml_build_forward_expand(gf, beta);
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // decay on the first update, read on the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-    g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
+    // decay on the first update, read on the last one; for short sequences (< 64 steps), pass compact q/g
+    // natively without zero-padding (chunked prefill at >= 64 steps keeps padded q/g for BF16 WMMA).
+    const bool compact_qg = (t * r < 64);
+    if (!compact_qg) {
+        q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+        g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
+    }
 
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+    // native rectangular [d, v] state (128 x 64) — no value padding needed
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, v, h, s);
     auto * out = build_recurrent_attn(inp, states,
-            ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
+            ggml_reshape_4d(ctx0, q,     d, h, compact_qg ? t : t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
-            ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
+            t == 1 ? value : ggml_cont_4d(ctx0, value, v, h, t*r, s),
+            ggml_reshape_4d(ctx0, g,     1, h, compact_qg ? t : t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);

@@ -842,11 +842,14 @@ static __device__ __forceinline__ float hc_softplus(float x) {
 // sx / sdst, ns <= n: the beta sigmoid that follows the gate in the graph (ns = 0: none), as unary.cu op_sigmoid
 static __global__ void k_gdn_gate(const float * x, const float * b, const float * a, float * dst, const int64_t n, const int64_t ne0,
         const float * sx, float * sdst, const int64_t ns) {
+    const int64_t nmax = n > ns ? n : ns;
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        const int64_t r = i % ne0;
-        dst[i] = __fmul_rn(hc_softplus(__fadd_rn(x[i], b[r])), a[r]);
-        if (i < ns) {   // ns <= n; sdst may be x (same base): x[i] was read above
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < nmax; i += stride) {
+        if (i < n) {
+            const int64_t r = i % ne0;
+            dst[i] = __fmul_rn(hc_softplus(__fadd_rn(x[i], b[r])), a[r]);
+        }
+        if (i < ns) {   // sdst may be x (same base) only when ns == n; x[i] was read above
             sdst[i] = hc_sigmoid(sx[i]);
         }
     }
@@ -877,6 +880,6 @@ void ggml_cuda_op_gdn_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(b) && ggml_is_contiguous(a) && ggml_is_contiguous(dst));
     const int64_t n  = ggml_nelements(dst);
     const int64_t ns = sig ? ggml_nelements(sig) : 0;
-    k_gdn_gate<<<hc_grid(n), HC_BLOCK, 0, ctx.stream()>>>((const float *) x->data, (const float *) b->data, (const float *) a->data,
+    k_gdn_gate<<<hc_grid(std::max(n, ns)), HC_BLOCK, 0, ctx.stream()>>>((const float *) x->data, (const float *) b->data, (const float *) a->data,
             (float *) dst->data, n, x->ne[0], sig ? (const float *) sig->src[0]->data : nullptr, sig ? (float *) sig->data : nullptr, ns);
 }

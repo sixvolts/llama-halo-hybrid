@@ -1197,3 +1197,85 @@ void ggml_cuda_hc_stream_write(ggml_backend_cuda_context & ctx,
         default: GGML_ABORT("unsupported hc_stream S=%d", S);
     }
 }
+
+// halo-hybrid: fused GDP output (strided view [V, H, n_tokens] -> silu(gate) * out -> RMSNorm(V) * ssm_norm + q8_side_store).
+// One 32-lane warp per (head, token): V must be a multiple of WARP_SIZE (32). For NemoChonk V=64 -> 2 elems/lane,
+// zero shared memory, zero __syncthreads(), aligned 32-element q8_side_store blocks.
+template <int V>
+static __global__ void gdp_out_gate_rms_norm_f32(
+        const float * __restrict__ out_view,
+        const float * __restrict__ gate,
+        const float * __restrict__ norm_w,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8,
+        int64_t H,
+        int64_t out_s2,
+        float eps) {
+    static_assert(V % WARP_SIZE == 0, "V must be a multiple of WARP_SIZE");
+    constexpr int ITERS = V / WARP_SIZE;
+
+    const int head = (int) blockIdx.x;
+    const int tok  = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+
+    const int64_t vh        = H * V;
+    const int64_t head_off  = (int64_t) head * V;
+    const int64_t flat_base = (int64_t) tok * vh + head_off;
+    const float * __restrict__ op = out_view + (int64_t) tok * out_s2 + head_off;
+    const float * __restrict__ gp = gate + flat_base;
+    const float * __restrict__ nw = norm_w + head_off;
+    float * __restrict__ dp       = dst + flat_base;
+
+    float y[ITERS];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int e = it * WARP_SIZE + lane;
+        const float g = gp[e];
+        const float v = op[e] * (g / (1.0f + expf(-g)));
+        y[it] = v;
+        sum_sq += v * v;
+    }
+
+    sum_sq = warp_reduce_sum(sum_sq);
+    const float inv_rms = rsqrtf(sum_sq / (float) V + eps);
+
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int e = it * WARP_SIZE + lane;
+        const float r = y[it] * inv_rms * nw[e];
+        dp[e] = r;
+        if (q8) {
+            q8_side_store(q8, flat_base + e, r);
+        }
+    }
+}
+
+void ggml_cuda_gdp_out_gate_rms_norm(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * out_view, const ggml_tensor * gate, const ggml_tensor * norm_w,
+        ggml_tensor * dst, float eps) {
+    const int64_t V        = out_view->ne[0];
+    const int64_t H        = out_view->ne[1];
+    const int64_t n_tokens = out_view->ne[2];
+    const int64_t vh       = V * H;
+    const int64_t out_s2   = (int64_t) (out_view->nb[2] / sizeof(float));
+    cudaStream_t stream    = ctx.stream();
+
+    block_q8_1 * q8 = (vh % QK8_1 == 0 && ggml_is_contiguous(dst))
+        ? ggml_cuda_q8_side_reserve_rows(ctx, dst, vh, n_tokens, vh)
+        : nullptr;
+
+    const dim3 grid((unsigned int) H, (unsigned int) n_tokens, 1);
+    const dim3 block(WARP_SIZE, 1, 1);
+    const float * op = (const float *) out_view->data;
+    const float * gp = (const float *) gate->data;
+    const float * nw = (const float *) norm_w->data;
+    float * dp       = (float *) dst->data;
+
+    switch (V) {
+        case 32:  gdp_out_gate_rms_norm_f32<32> <<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, H, out_s2, eps); break;
+        case 64:  gdp_out_gate_rms_norm_f32<64> <<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, H, out_s2, eps); break;
+        case 128: gdp_out_gate_rms_norm_f32<128><<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, H, out_s2, eps); break;
+        default:  GGML_ABORT("unsupported gdp_out V=%lld", (long long) V);
+    }
+}

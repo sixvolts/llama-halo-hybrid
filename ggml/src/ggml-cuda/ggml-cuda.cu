@@ -4127,7 +4127,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_CONT) {
-        const int skip = ggml_cuda_try_fuse_ple_conv(cuda_ctx, cgraph, i);
+        int skip = ggml_cuda_try_fuse_gdp_out_gate_rms_norm(cuda_ctx, cgraph, i);
+        if (skip == 0) {
+            skip = ggml_cuda_try_fuse_ple_conv(cuda_ctx, cgraph, i);
+        }
         if (skip > 0) {
             return skip;
         }
