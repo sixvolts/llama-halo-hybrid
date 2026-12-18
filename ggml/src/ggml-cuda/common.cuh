@@ -1499,6 +1499,12 @@ struct ggml_backend_cuda_context {
         const ggml_tensor * rows = nullptr; // the deferred GGML_OP_GET_ROWS
     } gdn_state_gather[GDN_STATE_GATHER_SLOTS];
 
+    // halo-hybrid: conv-state gathers (get_rows of one r_l cache row) deferred into gdp_conv_front
+    struct gdp_conv_gather_entry {
+        const ggml_tensor * c1   = nullptr; // consumer (first CONCAT of gdp_conv_front)
+        const ggml_tensor * rows = nullptr; // the deferred GGML_OP_GET_ROWS
+    } gdp_conv_gather[GDN_STATE_GATHER_SLOTS];
+
     // halo-hybrid: gated_delta_nets whose q/k (the l2 output) and v (the SiLU output's V heads) the conv front wrote
     // head-major, [head][nt][128], in those tensors' own memory (ggml_cuda_gdn_head_major_find): token strides that are
     // multiples of 4 KiB cost the gfx11 bf16 scan ~30%. Consumed by the recurrence, cleared per evaluation.

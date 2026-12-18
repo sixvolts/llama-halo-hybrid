@@ -51,7 +51,9 @@ struct ggml_cuda_gdp_conv_front_args {
     const ggml_tensor * q_proj;       // [C_q, nt]
     const ggml_tensor * k_proj;       // [C_k, nt]
     const ggml_tensor * v_proj;       // [C_v, nt]
-    const ggml_tensor * states;       // [d_conv-1, C, 1]
+    const ggml_tensor * states;       // [d_conv-1, C, 1] or r_l base [ns*C, n_rows] when state_idx != nullptr
+    const int32_t     * state_idx;    // optional 1-element device row index (deferred GET_ROWS)
+    int64_t             state_row_stride; // row stride in bytes of states base when state_idx != nullptr
     const ggml_tensor * w;            // [d_conv, C]
     ggml_tensor       * q_out;        // contiguous [128, H_q, 1, nt]  (C_q = 128*H_q)
     ggml_tensor       * k_out;        // contiguous [128, H_k, r, nt]  (C_k = 128*H_k*r)

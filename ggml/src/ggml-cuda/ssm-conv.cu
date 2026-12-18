@@ -639,6 +639,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
         const float * __restrict__ k_proj, const int64_t k_st,
         const float * __restrict__ v_proj, const int64_t v_st,
         const char  * __restrict__ st,     const int64_t nbs0, const int64_t nbs1,
+        const int32_t * __restrict__ state_idx, const int64_t state_row_stride,
         const float * __restrict__ w,      const int64_t stride_w,
         float * __restrict__ q_out,
         float * __restrict__ k_out,
@@ -674,7 +675,8 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
 
     float hist[ns];
     if (bid_t == 0) {
-        const char * srow = st + (int64_t) c * nbs1;
+        const char * st_row = state_idx ? (st + (int64_t) state_idx[0] * state_row_stride) : st;
+        const char * srow   = st_row + (int64_t) c * nbs1;
 #pragma unroll
         for (int p = 0; p < ns; ++p) {
             hist[p] = *(const float *) (srow + (int64_t) p * nbs0);
@@ -783,6 +785,9 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
     const int64_t v_st     = (int64_t) (a.v_proj->nb[1] / sizeof(float));
     const int64_t v_out_st = a.v_into_mixed ? (int64_t) (a.v_out->nb[1] / sizeof(float)) : C_v;
 
+    const int64_t nbs0     = a.state_idx ? (int64_t) sizeof(float) : (int64_t) a.states->nb[0];
+    const int64_t nbs1     = a.state_idx ? (int64_t) ((d_conv - 1) * sizeof(float)) : (int64_t) a.states->nb[1];
+
     constexpr int TILE_T = 16;
     const dim3 blocks((unsigned int) (C / GDN_CONV_FRONT_HEAD), (unsigned int) ((nt + TILE_T - 1) / TILE_T), 1);
     cudaStream_t stream = ctx.stream();
@@ -792,7 +797,7 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
             (const float *) a.q_proj->data, q_st,
             (const float *) a.k_proj->data, k_st,
             (const float *) a.v_proj->data, v_st,
-            (const char *) a.states->data, a.states->nb[0], a.states->nb[1],
+            (const char *) a.states->data, nbs0, nbs1, a.state_idx, a.state_row_stride,
             (const float *) a.w->data, a.w->nb[1] / sizeof(float),
             (float *) a.q_out->data, (float *) a.k_out->data, (float *) a.v_out->data, v_out_st, a.v_into_mixed,
             (int) C_q, (int) C_k, (int) C_v, (int) nt, a.eps_rms, a.qk_scale, a.n_dst, out);
@@ -801,7 +806,7 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
             (const float *) a.q_proj->data, q_st,
             (const float *) a.k_proj->data, k_st,
             (const float *) a.v_proj->data, v_st,
-            (const char *) a.states->data, a.states->nb[0], a.states->nb[1],
+            (const char *) a.states->data, nbs0, nbs1, a.state_idx, a.state_row_stride,
             (const float *) a.w->data, a.w->nb[1] / sizeof(float),
             (float *) a.q_out->data, (float *) a.k_out->data, (float *) a.v_out->data, v_out_st, a.v_into_mixed,
             (int) C_q, (int) C_k, (int) C_v, (int) nt, a.eps_rms, a.qk_scale, a.n_dst, out);

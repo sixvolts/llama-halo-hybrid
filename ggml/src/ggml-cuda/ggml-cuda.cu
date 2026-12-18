@@ -5423,6 +5423,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             if (ggml_cuda_optimer::enabled() && !use_cuda_graph) { ggml_cuda_optimer_for(cuda_ctx->device).set_tag(cgraph); }
             for (auto & e : cuda_ctx->gdn_state_gather) { e = {}; } // deferrals never outlive one evaluation
+            for (auto & e : cuda_ctx->gdp_conv_gather)  { e = {}; }
             for (auto & e : cuda_ctx->gdn_head_major) { e = {}; }
             for (auto & e : cuda_ctx->qsa_mask_skip) {
                 e.mask   = nullptr;
@@ -5475,9 +5476,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                // halo-hybrid: a decode recurrent-state gather that the gated_delta_net reads through its index
+                // halo-hybrid: a decode/MTP recurrent-state gather deferred into gated_delta_net or gdp_conv_front
                 if (node->op == GGML_OP_GET_ROWS && !ggml_cuda_fusion_disabled() && stream_ctx.concurrent_events.empty() &&
-                        ggml_cuda_try_defer_gdn_state_gather(cuda_ctx, cgraph, i)) {
+                        (ggml_cuda_try_defer_gdn_state_gather(cuda_ctx, cgraph, i) ||
+                         ggml_cuda_try_defer_gdp_conv_gather(cuda_ctx, cgraph, i))) {
                     continue;
                 }
 
@@ -5873,11 +5875,24 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 continue;
             }
             ggml_tensor * until = cgraph->nodes[m.last];
-            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.q_proj, until);
-            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.k_proj, until);
-            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.v_proj, until);
-            params->add_alloc_dep(params->user_data, (ggml_tensor *) m.states, until);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fuse_root(m.q_proj)), until);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fuse_root(m.k_proj)), until);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fuse_root(m.v_proj)), until);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fuse_root(m.states)), until);
             i = m.last;
+        }
+    }
+
+    // halo-hybrid: keep streams and u alive until mul so hc_stream_write_read_rms_norm fires at n_tokens > 1 (MTP/prefill)
+    if (!disable_fusion) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_hc_write_read_match m;
+            if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !ggml_cuda_hc_write_read_find(cgraph, i, m) || m.mul == nullptr) {
+                continue;
+            }
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fuse_root(m.streams)), m.mul);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_fuse_root(m.u)), m.mul);
+            i = m.r2_mul;
         }
     }
 
@@ -5896,13 +5911,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    // halo-hybrid: keep the state-gather index alive until the gdn that reads it in place of the gather
-    // (ggml_cuda_try_defer_gdn_state_gather); otherwise the last KDA layer of a split finds s_copy's bytes reused
+    // halo-hybrid: keep the state-gather index alive until the gdn or gdp_conv_front that reads it in place of the gather
+    // (ggml_cuda_try_defer_gdn_state_gather / ggml_cuda_try_defer_gdp_conv_gather); otherwise the last layer of a split finds s_copy's bytes reused
     if (!disable_fusion && !ggml_cuda_gdn_state_gather_disabled()) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const int ig = ggml_cuda_gdn_state_gather_find(cgraph, i);
             if (ig >= 0) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[ig]);
+                continue;
+            }
+            if (!ggml_cuda_kda_conv_rows_disabled() && !ggml_cuda_gdn_conv_front_disabled()) {
+                ggml_cuda_gdp_conv_front_match m;
+                if (ggml_cuda_gdp_conv_gather_find(cgraph, i, m) >= 0) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[m.last]);
+                }
             }
         }
     }
