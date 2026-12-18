@@ -2344,6 +2344,78 @@ static int ggml_cuda_try_fuse_hc_stream_write(ggml_backend_cuda_context * cuda_c
         return 0;
     }
 
+    // Also absorb an immediately following hc_stream_read_rms_norm consuming `add` (new_streams):
+    // MUL_MAT(w_read, add) -> RESHAPE -> RMS_NORM -> MUL(norm_w), keeping new_streams in registers.
+    const int r0 = ggml_cuda_fuse_next(cgraph, k + 1);
+    if (r0 < cgraph->n_nodes) {
+        const ggml_tensor * mm = cgraph->nodes[r0];
+        if (mm->op == GGML_OP_MUL_MAT && mm->type == GGML_TYPE_F32 && !(mm->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                mm->src[1] == add && mm->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(mm->src[0]) &&
+                mm->src[0]->ne[0] == S && mm->src[0]->ne[1] == 1 && mm->src[0]->ne[2] == 1 && mm->src[0]->ne[3] == 1 &&
+                ggml_cuda_fuse_uses1(cgraph, r0)) {
+            const int r1 = ggml_cuda_fuse_next(cgraph, r0 + 1);
+            if (r1 < cgraph->n_nodes) {
+                const ggml_tensor * rn = cgraph->nodes[r1];
+                const ggml_tensor * rx = rn->src[0];
+                if (rn->op == GGML_OP_RMS_NORM && rn->type == GGML_TYPE_F32 && !(rn->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        rn->ne[2] == 1 && rn->ne[3] == 1 && rn->ne[0] * rn->ne[1] == add->ne[1] &&
+                        rx->op == GGML_OP_RESHAPE && rx->src[0] == mm && ggml_is_contiguous(rx) &&
+                        ggml_cuda_fuse_uses1(cgraph, r1)) {
+                    bool views_ok = true;
+                    for (int t = r0 + 1; t < r1 && views_ok; ++t) {
+                        const ggml_tensor * v = cgraph->nodes[t];
+                        if (v == rx) {
+                            views_ok = ggml_cuda_fuse_uses1(cgraph, t);
+                        } else if (ggml_cuda_fuse_root(v) == mm) {
+                            views_ok = false;
+                        }
+                    }
+                    const int r2 = views_ok ? ggml_cuda_fuse_next(cgraph, r1 + 1) : cgraph->n_nodes;
+                    if (r2 < cgraph->n_nodes) {
+                        ggml_tensor * mul = cgraph->nodes[r2];
+                        const ggml_tensor * norm_w = nullptr;
+                        if (mul->op == GGML_OP_MUL && mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul)) {
+                            if (mul->src[0] == rn) {
+                                norm_w = mul->src[1];
+                            } else if (mul->src[1] == rn) {
+                                norm_w = mul->src[0];
+                            }
+                        }
+                        if (norm_w && norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(norm_w) &&
+                                norm_w->ne[0] == rn->ne[0] && norm_w->ne[1] == 1 && norm_w->ne[2] == 1 && norm_w->ne[3] == 1) {
+                            for (int t = r1 + 1; t < r2 && views_ok; ++t) {
+                                const ggml_tensor * root = ggml_cuda_fuse_root(cgraph->nodes[t]);
+                                if (root == rn || root == mm) {
+                                    views_ok = false;
+                                }
+                            }
+                            const ggml_tensor * w_read = mm->src[0];
+                            // Pass 1 finishes reading streams & u before __syncthreads(); Pass 2 writes mul after.
+                            // For n_tokens == 1 (single block) with vals cached in regs (n_embd <= 8192), mul may safely
+                            // alias dead inputs streams or u; for n_tokens > 1, exact same-base u alias is still token-local.
+                            const bool reg_cached = rn->ne[0] <= 1024 * 8;
+                            const bool safe_streams = ggml_cuda_fuse_disjoint(mul, streams) || (reg_cached && rn->ne[1] == 1);
+                            const bool safe_u       = ggml_cuda_fuse_disjoint(mul, u) || (reg_cached && (rn->ne[1] == 1 || mul->data == u->data));
+                            if (views_ok &&
+                                    ggml_cuda_fuse_disjoint(mul, add) &&
+                                    ggml_cuda_fuse_disjoint(mul, mix) &&
+                                    safe_streams &&
+                                    ggml_cuda_fuse_disjoint(mul, w) &&
+                                    safe_u &&
+                                    ggml_cuda_fuse_disjoint(mul, w_read) &&
+                                    ggml_cuda_fuse_disjoint(mul, norm_w)) {
+                                float eps = 0.0f;
+                                memcpy(&eps, rn->op_params, sizeof(float));
+                                ggml_cuda_hc_stream_write_read_rms_norm(*cuda_ctx, mix, streams, w, u, add, w_read, norm_w, mul, eps);
+                                return r2 - i;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     ggml_cuda_hc_stream_write(*cuda_ctx, mix, streams, w, u, add);
     return k - i;
 }
