@@ -747,14 +747,23 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
     const bool prepass = WT != GGML_TYPE_BF16 && M * K > prepass_min;
     if (prepass) {
-        // the producer may have written the f16 copy already (hc.cu, f16 side copies): the same conversion
+        // the producer may have written the f16 copy already (hc.cu / dsv4-hc.cu, f16 side copies): the same conversion;
+        // on miss, reuse f16_side_buf in-place when it already has enough capacity (zero extra cudaMalloc) so sibling
+        // projections on the same activation (wk/wv/wg in GDP) skip redundant F32->F16 conversions.
         const half * pre = ggml_cuda_f16_side_find(ctx, src1);
         ggml_cuda_pool_alloc<half> x16_buf(ctx.pool());
-        if (pre == nullptr) {
-            x16_buf.alloc((size_t) N * K);
-            mmqw_f32_to_f16_sat<<<(N * K + 255) / 256, 256, 0, stream>>>((const float *) src1->data, x16_buf.get(), N * K);
+        const half * x16 = pre;
+        if (x16 == nullptr) {
+            half * dst16 = (ggml_is_contiguous(src1) && ctx.f16_side_buf != nullptr && (size_t) N * K <= ctx.f16_side_cap)
+                ? ggml_cuda_f16_side_reserve(ctx, src1)
+                : nullptr;
+            if (dst16 == nullptr) {
+                x16_buf.alloc((size_t) N * K);
+                dst16 = x16_buf.get();
+            }
+            mmqw_f32_to_f16_sat<<<(N * K + 255) / 256, 256, 0, stream>>>((const float *) src1->data, dst16, N * K);
+            x16 = dst16;
         }
-        const half * x16 = pre ? pre : x16_buf.get();
         if (big) { MMQW_LAUNCH16(128, 128, 64, 2, 4, 1, 1); } else { MMQW_LAUNCH16(64, 128, 64, 2, 2, 1, 1); }
         return true;
     }

@@ -109,8 +109,10 @@ void ggml_cuda_op_softcap_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor 
     const bool pos_scales = (scale > 0.0f && softcap > 0.0f);
     const int64_t k = ggml_nelements(src0);
 
-    block_q8_1 * q8 = (dst->ne[2] == 1 && dst->ne[3] == 1 && dst->ne[0] % QK8_1 == 0 && ggml_is_contiguous(dst))
-        ? ggml_cuda_q8_side_reserve_rows(ctx, dst, dst->ne[0], dst->ne[1], dst->ne[0])
+    const int64_t nrows = dst->ne[1] * dst->ne[2];
+    block_q8_1 * q8 = (dst->ne[3] == 1 && (dst->ne[2] == 1 ? dst->ne[1] <= 8 : nrows <= 80) &&
+            dst->ne[0] % QK8_1 == 0 && dst->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_is_contiguous(dst))
+        ? ggml_cuda_q8_side_reserve_rows(ctx, dst, dst->ne[0], nrows, dst->ne[0])
         : nullptr;
 
     if (q8 == nullptr && (k % 4 == 0) && (((uintptr_t) src0_d) % 16 == 0) && (((uintptr_t) dst_d) % 16 == 0)) {

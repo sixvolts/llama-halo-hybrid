@@ -67,7 +67,8 @@ block_q8_1 * ggml_cuda_q8_side_reserve(ggml_backend_cuda_context & ctx, const gg
 }
 
 block_q8_1 * ggml_cuda_q8_side_reserve_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne0_padded) {
-    if (q8_side_disabled() || ctx.q8_arena == nullptr || ne0_padded % QK8_1 != 0 || ne1 < 1 || ne1 > 8) {
+    // up to 80 rows (covers 1..8 decode tokens for dense activations AND [4096, 10, 1..8] routed MoE experts)
+    if (q8_side_disabled() || ctx.q8_arena == nullptr || ne0_padded % QK8_1 != 0 || ne1 < 1 || ne1 > 80) {
         return nullptr;
     }
     const size_t bytes = (size_t) (ne0_padded / QK8_1) * ne1 * sizeof(block_q8_1);
@@ -82,7 +83,9 @@ block_q8_1 * ggml_cuda_q8_side_reserve_rows(ggml_backend_cuda_context & ctx, con
 }
 
 const char * ggml_cuda_q8_side_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
-    if (q8_side_disabled() || src1->type != GGML_TYPE_F32 || src1->ne[1] > 8 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+    const int64_t nrows = src1->ne[1] * src1->ne[2];
+    if (q8_side_disabled() || src1->type != GGML_TYPE_F32 || nrows < 1 || nrows > 80 ||
+            (src1->ne[2] == 1 && src1->ne[1] > 8) || src1->ne[3] != 1) {
         return nullptr;
     }
     const auto it = ctx.q8_side.find(src1->data);
@@ -98,14 +101,14 @@ const char * ggml_cuda_q8_side_find(ggml_backend_cuda_context & ctx, const ggml_
     if (!same || !ggml_is_contiguous(src1)) {
         return nullptr;
     }
-    if (src1->ne[0] == e.ne0 && src1->ne[1] == e.ne1) {
+    if (src1->ne[0] == e.ne0 && nrows == e.ne1) {
         return e.q8;
     }
     // halo-hybrid: a reshape of the producer (qwen4exp's hc_down reads the [n_embd*hc, nt] view of an rms_norm that
     // registered [n_embd, hc*nt] rows). With no row padding on either side both q8_1 layouts are the flat sequence of
     // 32-element blocks of the same contiguous data, so the copy is byte-identical to what the consumer would quantize.
     // GGML_CUDA_NO_HC_BOUNDARY=1 disables (with the fused combine+norm kernel).
-    if (!ggml_cuda_hc_boundary_disabled(1) &&
+    if (!ggml_cuda_hc_boundary_disabled(1) && src1->ne[2] == 1 &&
             src1->ne[0]*src1->ne[1] == e.ne0*e.ne1 && src1->ne[0] % MATRIX_ROW_PADDING == 0 &&
             (e.ne1 == 1 || e.ne0 % MATRIX_ROW_PADDING == 0) && ggml_is_contiguous(e.prod)) {
         return e.q8;
