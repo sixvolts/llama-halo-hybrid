@@ -113,7 +113,8 @@ static __global__ void rms_norm_f32(const float * x,
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     block_q8_1  * q8                   = nullptr,
-                                    const float   scale_out            = 1.0f) {
+                                    const float   scale_out            = 1.0f,
+                                    const int     q8_row_stride        = 0) {
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
@@ -216,7 +217,8 @@ static __global__ void rms_norm_f32(const float * x,
                     const float v     = scale * xc[col] * mulc[mul_col];
                     dstc[col]         = v;
                     if (q8) {
-                        q8_side_store(q8, out_row*ncols + col, v);
+                        const int64_t q8_stride = q8_row_stride > 0 ? q8_row_stride : ncols;
+                        q8_side_store(q8, out_row*q8_stride + col, v);
                     }
                 } else if constexpr (do_scale) {
                     dstc[col] = scale_out * (scale * xc[col]);
@@ -453,7 +455,7 @@ static void rms_norm_f32_cuda(
         const bool f4 = rms_norm_f4_ok(x, dst, nullptr, ncols, 0, stride_row, stride_channel, stride_sample, 0, 0, 0);
         RMS_NORM_VEC_LAUNCH(false, false, do_scale, f4, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), nullptr, scale_out);
+            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), nullptr, scale_out, 0);
     } else if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
@@ -461,14 +463,14 @@ static void rms_norm_f32_cuda(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
         // underlying cudaLaunchKernelEx does not support default params
         nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-        nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), nullptr, scale_out);
+        nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), nullptr, scale_out, 0);
     } else {
         const dim3 block_dims(1024, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
         ggml_cuda_kernel_launch(rms_norm_f32<1024, false, false, do_scale>, launch_params, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
         // underlying cudaLaunchKernelEx does not support default params
         nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-        nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), nullptr, scale_out);
+        nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), nullptr, scale_out, 0);
     }
 }
 
@@ -499,7 +501,8 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                                   const uint32_t add_nsamples,
                                   const float    eps,
                                   cudaStream_t   stream,
-                                  block_q8_1 *   q8 = nullptr) {
+                                  block_q8_1 *   q8 = nullptr,
+                                  const int      q8_row_stride = 0) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     if (mul == nullptr) {
         rms_norm_f32_cuda(x, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
@@ -515,7 +518,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                     mul_stride_row, mul_stride_channel, mul_stride_sample);
             RMS_NORM_VEC_LAUNCH(true, false, false, f4, x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-                nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), q8, 1.0f);
+                nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), q8, 1.0f, q8_row_stride);
         } else if (ncols < 1024) {
             const dim3 block_dims(256, 1, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
@@ -523,7 +526,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
                 // underlying cudaLaunchKernelEx does not support default params
-            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), q8, 1.0f);
+            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), q8, 1.0f, q8_row_stride);
         } else {
             const dim3 block_dims(1024, 1, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
@@ -531,7 +534,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
                 // underlying cudaLaunchKernelEx does not support default params
-            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), q8, 1.0f);
+            nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), q8, 1.0f, q8_row_stride);
         }
     } else {
         const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
@@ -548,7 +551,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, add,
                 add_stride_row, add_stride_channel, add_stride_sample, add_ncols_packed, add_nrows_packed,
-                add_nchannels_packed, add_nsamples_packed, q8, 1.0f);
+                add_nchannels_packed, add_nsamples_packed, q8, 1.0f, q8_row_stride);
         } else if (ncols < 1024) {
             const dim3 block_dims(256, 1, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims,block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
@@ -556,7 +559,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, add,
                 add_stride_row, add_stride_channel, add_stride_sample, add_ncols_packed, add_nrows_packed,
-                add_nchannels_packed, add_nsamples_packed, q8, 1.0f);
+                add_nchannels_packed, add_nsamples_packed, q8, 1.0f, q8_row_stride);
         } else {
             const dim3 block_dims(1024, 1, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
@@ -564,7 +567,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
                 mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, add,
                 add_stride_row, add_stride_channel, add_stride_sample, add_ncols_packed, add_nrows_packed,
-                add_nchannels_packed, add_nsamples_packed, q8, 1.0f);
+                add_nchannels_packed, add_nsamples_packed, q8, 1.0f, q8_row_stride);
         }
     }
 }
@@ -739,14 +742,19 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nsamples  = mul_src->ne[3];
 
     // single-row consumers (mul_mat_vec_q) can take a q8_1 copy written in this launch instead of quantising again.
-    // 2..8 rows register per row ([ne0][nrows], mmvq's layout when ne00 needs no row padding) so a GEMV over the
-    // [ne00, nrows] result finds it; a flat registration would only ever match a single-row consumer
-    const int64_t nrows_all = ne01*ne02*ne03;
+    // 2..8 rows register per row with padded row stride (GGML_PAD(ne00, MATRIX_ROW_PADDING), mmvq's exact y layout)
+    // so GEMVs with non-512-multiple K (e.g. NemoChonk ffn_routed_norm ne0=768 -> stride 1024) hit q8_side too.
+    const int64_t nrows_all   = ne01*ne02*ne03;
+    const int64_t ne00_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+    int q8_row_stride = (int) ne00;
     block_q8_1 * q8 = nullptr;
     if (ne00 % QK8_1 == 0 && ggml_is_contiguous(mul_tensor)) {
-        q8 = (nrows_all >= 2 && nrows_all <= 8 && ne00 == GGML_PAD(ne00, MATRIX_ROW_PADDING))
-            ? ggml_cuda_q8_side_reserve_rows(ctx, mul_tensor, ne00, nrows_all, ne00)
-            : ggml_cuda_q8_side_reserve(ctx, mul_tensor, ggml_nelements(mul_tensor));
+        if (nrows_all >= 2 && nrows_all <= 8) {
+            q8 = ggml_cuda_q8_side_reserve_rows(ctx, mul_tensor, ne00, nrows_all, ne00_padded);
+            q8_row_stride = (int) ne00_padded;
+        } else {
+            q8 = ggml_cuda_q8_side_reserve(ctx, mul_tensor, ggml_nelements(mul_tensor));
+        }
     }
     rms_norm_mul_f32_cuda(src0_d, mul_d, nullptr, dst_d,
                           ne00, ne01, ne02, ne03,
@@ -755,7 +763,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                           mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
                           /*add_s00*/ 0, 0, 0,
                           0, 0, 0, 0,
-                          eps, stream, q8);
+                          eps, stream, q8, q8_row_stride);
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
