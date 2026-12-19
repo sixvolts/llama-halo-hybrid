@@ -921,6 +921,7 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_prefetch_whitelist(ggml_
            (type == GGML_TYPE_Q5_K    && (J == 32 || J == 64))  ||
            (type == GGML_TYPE_Q5_1    && J <= 64)               ||
            (type == GGML_TYPE_Q4_K    && (J == 16 || J == 32 || J == 48 || J == 64)) ||
+           (type == GGML_TYPE_MXFP4   && (J == 16 || J == 32))  ||
            (type == GGML_TYPE_IQ2_S   &&  J == 128)             ||
            (type == GGML_TYPE_IQ3_XXS &&  J == 128);
 }
