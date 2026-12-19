@@ -4559,6 +4559,36 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return wm.last_idx;
     };
 
+    // halo-hybrid: fuse GET_ROWS(src0, idx) -> CPY/CAST(F16/BF16) into a single direct F16/BF16 get_rows launch
+    // (build_attn_top_k_gather in sparse DSA decode: skips the F32 intermediate buffer and cuts memory traffic 3x).
+    if (node->op == GGML_OP_GET_ROWS && node->type == GGML_TYPE_F32 &&
+            !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i) == 1) {
+        const int j = ggml_cuda_fuse_next(cgraph, i + 1);
+        if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CPY && cgraph->nodes[j]->src[0] == node) {
+            const ggml_tensor * cpy  = cgraph->nodes[j];
+            const ggml_tensor * dst  = cpy->src[1];
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            const bool src0_ok = src0->type == GGML_TYPE_F16  || src0->type == GGML_TYPE_BF16 ||
+                                 src0->type == GGML_TYPE_F32  || src0->type == GGML_TYPE_Q4_0 ||
+                                 src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_Q5_0 ||
+                                 src0->type == GGML_TYPE_Q5_1 || src0->type == GGML_TYPE_Q8_0;
+            if (src0_ok && dst && (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
+                    src1->type == GGML_TYPE_I32 && src1->ne[3] == 1 &&
+                    ggml_are_same_shape(node, dst) &&
+                    src0->nb[0] == ggml_type_size(src0->type) &&
+                    src1->nb[0] == ggml_type_size(src1->type) &&
+                    dst->nb[0]  == ggml_type_size(dst->type)  &&
+                    ggml_cuda_fuse_disjoint(dst, src0) && ggml_cuda_fuse_disjoint(dst, src1)) {
+                get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
+                    src0->ne[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                    src1->ne[0], src1->ne[1], src1->ne[2], src1->nb[0], src1->nb[1], src1->nb[2],
+                    dst->nb[1], dst->nb[2], dst->nb[3], cuda_ctx->stream());
+                return j - i;
+            }
+        }
+    }
+
     // halo-hybrid (P6): CPY(f16 -> f32) [optional RESHAPE] -> MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU + MUL_MAT_ID(down)
     // [+ optional weighted_sum across experts] feeds the pre-existing F16 crossing buffer straight into
     // ggml_cuda_mmid_f16_moe, skipping both the f16 -> f32 CPY and mmid-f16's f32 -> f16 convert_src1.

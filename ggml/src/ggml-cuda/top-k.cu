@@ -307,54 +307,97 @@ static void top_k_radix_cuda(
 // restores the generic path.
 template<int BLOCK_SIZE>
 static __global__ void top_k_small(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
-    constexpr int RADIX_BITS = 8;
-    constexpr int NBINS      = 1 << RADIX_BITS;
-    __shared__ int histogram[NBINS];
+    // 3-pass radix select: 11 + 11 + 10 bits (2048 bins = 8 KiB LDS), 25% fewer HBM passes than 4x8-bit,
+    // followed by deterministic column-order tie gathering (top_k_gather_equal).
+    constexpr int MAX_BINS = 2048;
+    constexpr int NWARPS   = BLOCK_SIZE / WARP_SIZE;
+    __shared__ int histogram[MAX_BINS];
+    __shared__ int s_warp[NWARPS];
     __shared__ int s_rank;
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_prefix_mask;
     __shared__ int s_n_greater;
-    __shared__ int s_n_equal;
 
-    const int row = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
     const float * row_src = src + (size_t) row * ncols;
     int * row_dst = dst + (size_t) row * k;
 
     if (tid == 0) {
-        s_rank = k; s_prefix = 0; s_prefix_mask = 0; s_n_greater = 0; s_n_equal = 0;
+        s_rank = k; s_prefix = 0; s_prefix_mask = 0; s_n_greater = 0;
     }
     __syncthreads();
 
-    // 4 passes of 8 bits, most significant first: after each pass the prefix identifies the bin that holds the k-th
-    // largest key, and rank is how many of the keys inside that bin still have to be taken
-    for (int shift = 24; shift >= 0; shift -= RADIX_BITS) {
-        for (int b = tid; b < NBINS; b += BLOCK_SIZE) {
+    constexpr int pass_shift[3] = { 21, 10, 0 };
+    constexpr int pass_bits[3]  = { 11, 11, 10 };
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass_shift[pass];
+        const int nbins = 1 << pass_bits[pass];
+        const uint32_t bin_mask = (uint32_t) (nbins - 1);
+        for (int b = tid; b < nbins; b += BLOCK_SIZE) {
             histogram[b] = 0;
         }
         __syncthreads();
         const uint32_t prefix = s_prefix, prefix_mask = s_prefix_mask;
-        for (int col = tid; col < ncols; col += BLOCK_SIZE) {
-            const uint32_t key = top_k_float_to_ordered(row_src[col]);
-            if ((key & prefix_mask) == prefix) {
-                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+        if (pass == 0) {
+            for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+                const uint32_t key = top_k_float_to_ordered(row_src[col]);
+                atomicAdd(&histogram[key >> 21], 1);
+            }
+        } else {
+            for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+                const uint32_t key = top_k_float_to_ordered(row_src[col]);
+                if ((key & prefix_mask) == prefix) {
+                    atomicAdd(&histogram[(key >> shift) & bin_mask], 1);
+                }
             }
         }
         __syncthreads();
-        if (tid == 0) {
-            int rank = s_rank;
-            int bin = NBINS - 1;
-            while (bin > 0 && histogram[bin] < rank) {
-                rank -= histogram[bin--];
+        // parallel reverse prefix sum across 16 warps (each thread owns nbins/BLOCK_SIZE = 4 or 2 bins, high-to-low)
+        const int bpt = nbins / BLOCK_SIZE;
+        int my_sum = 0;
+        const int rev_b0 = nbins - 1 - tid * bpt;
+        for (int j = 0; j < bpt; ++j) {
+            my_sum += histogram[rev_b0 - j];
+        }
+        const int w_inc = warp_prefix_inclusive_sum<int>(my_sum);
+        if (lane == WARP_SIZE - 1) {
+            s_warp[warp] = w_inc;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int v  = lane < NWARPS ? s_warp[lane] : 0;
+            const int ws = warp_prefix_inclusive_sum<int>(v);
+            if (lane < NWARPS) {
+                s_warp[lane] = ws;
             }
-            s_rank        = rank;
-            s_prefix      = prefix | ((uint32_t) bin << shift);
-            s_prefix_mask = prefix_mask | ((uint32_t) (NBINS - 1) << shift);
+        }
+        __syncthreads();
+        const int before = (warp > 0 ? s_warp[warp - 1] : 0) + w_inc - my_sum;
+        const int after  = before + my_sum;
+        const int rank0  = s_rank;
+        if (before < rank0 && after >= rank0) {
+            int rem = rank0 - before;
+            int chosen = rev_b0;
+            for (int j = 0; j < bpt; ++j) {
+                const int cnt = histogram[rev_b0 - j];
+                if (cnt >= rem) {
+                    chosen = rev_b0 - j;
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_rank        = rem;
+            s_prefix      = prefix | ((uint32_t) chosen << shift);
+            s_prefix_mask = prefix_mask | (bin_mask << shift);
         }
         __syncthreads();
     }
 
-    // threshold = the k-th largest key; every key above it is taken, and `rank` of the keys equal to it
+    // threshold = the k-th largest key; every key above it is taken, and `rank` of the keys equal to it in column order
     const uint32_t threshold = s_prefix;
     const int      n_equal   = s_rank;
     for (int col = tid; col < ncols; col += BLOCK_SIZE) {
@@ -365,15 +408,7 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
     }
     __syncthreads();
     const int base = s_n_greater;   // == k - n_equal
-    for (int col = tid; col < ncols; col += BLOCK_SIZE) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
-        if (key == threshold) {
-            const int slot = atomicAdd(&s_n_equal, 1);
-            if (slot < n_equal) {
-                row_dst[base + slot] = col;
-            }
-        }
-    }
+    top_k_gather_equal<BLOCK_SIZE>(row_src, row_dst, ncols, threshold, n_equal, base);
 }
 
 static bool top_k_small_enabled() {
@@ -577,7 +612,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         top_k_small_k_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;
     }
-    if (top_k_small_enabled() && nrows <= 64 && ncols <= 16384 && k <= ncols) {
+    if (top_k_small_enabled() && ((nrows <= 64 && ncols <= 32768) || (nrows >= 64 && ncols <= 262144)) && k <= ncols) {
         top_k_small<512><<<nrows, 512, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         return;
     }

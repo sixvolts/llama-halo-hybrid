@@ -90,9 +90,11 @@ void ggml_cuda_op_qsa_mask(ggml_backend_cuda_context & ctx, const ggml_cuda_qsa_
 // one block per group of G rows. LDS: the union bitmap and the union itself in ascending cell order, each entry the cell
 // with its rows' membership bits on top. The bitmap words are split over the threads to rank the union; the work per
 // union entry (kq_mask reads, output) is split by rank, since the selected cells cluster.
-#define QSA_LIST_NTHR  256
-#define QSA_LIST_SHIFT 27
-#define QSA_LIST_CELL  ((1 << QSA_LIST_SHIFT) - 1)
+#define QSA_LIST_NTHR      256
+#define QSA_LIST_SHIFT     27
+#define QSA_LIST_CELL      ((1 << QSA_LIST_SHIFT) - 1)
+#define QSA_LIST_BIT_WORDS 4096 // 131,072 cells per bitmap pass (16 KiB LDS -> stays <= 48 KiB up to 1M+ context)
+#define QSA_LIST_BIT_CHUNK (QSA_LIST_BIT_WORDS * 32)
 template <typename idx_t>
 static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const half * __restrict__ kq, const int64_t s1,
         const int64_t n_kv, const int64_t R, const char * __restrict__ idx, const int64_t n_top, const int64_t idx_ne1,
@@ -107,22 +109,10 @@ static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const h
     const int lane = tid % WARP_SIZE;
     const int64_t g  = blockIdx.x;
     const int64_t r0 = g*G;
-    const int nw  = (int) ((n_kv + 31) / 32);
+    const int nw_alloc = (int) min((n_kv + 31) / 32, (int64_t) QSA_LIST_BIT_WORDS);
     uint32_t * s_bits = s_dyn;
-    int *      s_uni  = (int *) (s_dyn + nw);
-    for (int w = tid; w < nw; w += QSA_LIST_NTHR) { s_bits[w] = 0; }
-    __syncthreads();
+    int *      s_uni  = (int *) (s_dyn + nw_alloc);
     const int nrows = (int) min((int64_t) G, R - r0);
-    for (int r = 0; r < nrows; ++r) {
-        const idx_t * ir = (const idx_t *) (idx + ((r0 + r) % idx_ne1) * idx_nb1);
-        for (int64_t k = tid; k < n_top; k += QSA_LIST_NTHR) {
-            const int64_t c = (int64_t) ir[k];
-            if (c >= 0 && c < n_kv) {
-                atomicOr(&s_bits[c >> 5], 1u << (c & 31));
-            }
-        }
-    }
-    __syncthreads();
 
     const auto scan = [&](int v) {   // 2-barrier warp-shuffle exclusive prefix over QSA_LIST_NTHR threads
         const int inc = warp_prefix_inclusive_sum<int>(v);
@@ -140,44 +130,67 @@ static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const h
         __syncthreads();
         return (warp > 0 ? s_warp[warp - 1] : 0) + inc - v;
     };
-    const int per = (nw + QSA_LIST_NTHR - 1) / QSA_LIST_NTHR;
-    const int w0  = min(nw, tid*per), w1 = min(nw, w0 + per);
-    int local = 0;
-    for (int w = w0; w < w1; ++w) { local += __popc(s_bits[w]); }
-    const int base = scan(local);
-    s_base[tid] = base;
-    if (tid == QSA_LIST_NTHR - 1) { s_total = base + local; }
-    {
-        int p = base;
-        for (int w = w0; w < w1; ++w) {
-            uint32_t b = s_bits[w];
-            while (b) {
-                s_uni[p++] = w*32 + __ffs(b) - 1;
-                b &= b - 1;
-            }
-        }
-    }
-    __syncthreads();
 
-    // membership: the union rank of every selected cell
-    for (int r = 0; r < nrows; ++r) {
-        const idx_t * ir = (const idx_t *) (idx + ((r0 + r) % idx_ne1) * idx_nb1);
-        for (int64_t k = tid; k < n_top; k += QSA_LIST_NTHR) {
-            const int64_t c = (int64_t) ir[k];
-            if (c >= 0 && c < n_kv) {
-                const int w = (int) (c >> 5), o = w / per;
-                int rank = s_base[o];
-                for (int u = o*per; u < w; ++u) { rank += __popc(s_bits[u]); }
-                rank += __popc(s_bits[w] & ((1u << (c & 31)) - 1u));
-                atomicOr(&s_uni[rank], 1 << (QSA_LIST_SHIFT + r));
+    int uni_off = 0;
+    for (int64_t c0 = 0; c0 < n_kv; c0 += QSA_LIST_BIT_CHUNK) {
+        const int64_t c_len = min((int64_t) QSA_LIST_BIT_CHUNK, n_kv - c0);
+        const int nw = (int) ((c_len + 31) / 32);
+        for (int w = tid; w < nw; w += QSA_LIST_NTHR) { s_bits[w] = 0; }
+        __syncthreads();
+        for (int r = 0; r < nrows; ++r) {
+            const idx_t * ir = (const idx_t *) (idx + ((r0 + r) % idx_ne1) * idx_nb1);
+            for (int64_t k = tid; k < n_top; k += QSA_LIST_NTHR) {
+                const int64_t c = (int64_t) ir[k];
+                if (c >= c0 && c < c0 + c_len) {
+                    const int lc = (int) (c - c0);
+                    atomicOr(&s_bits[lc >> 5], 1u << (lc & 31));
+                }
             }
         }
+        __syncthreads();
+
+        const int per = (nw + QSA_LIST_NTHR - 1) / QSA_LIST_NTHR;
+        const int w0  = min(nw, tid*per), w1 = min(nw, w0 + per);
+        int local = 0;
+        for (int w = w0; w < w1; ++w) { local += __popc(s_bits[w]); }
+        const int base = scan(local);
+        s_base[tid] = base;
+        if (tid == QSA_LIST_NTHR - 1) { s_total = base + local; }
+        {
+            int p = uni_off + base;
+            for (int w = w0; w < w1; ++w) {
+                uint32_t b = s_bits[w];
+                while (b) {
+                    s_uni[p++] = (int) (c0 + w*32 + __ffs(b) - 1);
+                    b &= b - 1;
+                }
+            }
+        }
+        __syncthreads();
+
+        // membership: the union rank of every selected cell in this chunk
+        for (int r = 0; r < nrows; ++r) {
+            const idx_t * ir = (const idx_t *) (idx + ((r0 + r) % idx_ne1) * idx_nb1);
+            for (int64_t k = tid; k < n_top; k += QSA_LIST_NTHR) {
+                const int64_t c = (int64_t) ir[k];
+                if (c >= c0 && c < c0 + c_len) {
+                    const int lc = (int) (c - c0);
+                    const int w = lc >> 5, o = w / per;
+                    int rank = s_base[o];
+                    for (int u = o*per; u < w; ++u) { rank += __popc(s_bits[u]); }
+                    rank += __popc(s_bits[w] & ((1u << (lc & 31)) - 1u));
+                    atomicOr(&s_uni[uni_off + rank], 1 << (QSA_LIST_SHIFT + r));
+                }
+            }
+        }
+        __syncthreads();
+        uni_off += s_total;
+        __syncthreads();
     }
-    __syncthreads();
 
     // survivors: some member row's value (half) (0.0f + kq_mask) is finite, as the written mask's compaction decides;
     // each thread a contiguous run of ranks, so the output keeps the cell order
-    const int total = s_total;
+    const int total = uni_off;
     const int len   = (total + QSA_LIST_NTHR - 1) / QSA_LIST_NTHR;
     const int p0    = min(total, tid*len), p1 = min(total, p0 + len);
     int keep = 0;
@@ -217,9 +230,10 @@ static __global__ void __launch_bounds__(QSA_LIST_NTHR) k_qsa_mask_lists(const h
     }
 }
 
-// the LDS the list kernel needs: the bitmap and the union (wider contexts keep the written mask)
+// the LDS the list kernel needs: the chunked bitmap (<= 16 KiB) and the union
 size_t ggml_cuda_qsa_mask_lists_smem(int64_t n_kv, int64_t n_top, int group) {
-    return size_t((n_kv + 31) / 32 + group*n_top) * sizeof(uint32_t);
+    const int64_t nw = std::min<int64_t>((n_kv + 31) / 32, QSA_LIST_BIT_WORDS);
+    return size_t(nw + group*n_top) * sizeof(uint32_t);
 }
 
 void ggml_cuda_qsa_mask_lists(const ggml_cuda_qsa_mask_args & a, int32_t * lists, half * vals, int cap, int group, cudaStream_t stream) {
