@@ -2,10 +2,28 @@
 #include "hc.cuh"
 #include <cstdint>
 
-template <int block_size>
+template <int block_size, bool do_mul_add = false>
 static __global__ void norm_f32(
         const float * x, float * dst, const int ncols, const int nchannels, const int nsamples,
-        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps) {
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps,
+        const float * mul                  = nullptr,
+        const int64_t mul_stride_row       = 0,
+        const int64_t mul_stride_channel   = 0,
+        const int64_t mul_stride_sample    = 0,
+        const uint3   mul_ncols_packed     = make_uint3(0, 0, 0),
+        const uint3   mul_nrows_packed     = make_uint3(0, 0, 0),
+        const uint3   mul_nchannels_packed = make_uint3(0, 0, 0),
+        const uint3   mul_nsamples_packed  = make_uint3(0, 0, 0),
+        const float * add                  = nullptr,
+        const int64_t add_stride_row       = 0,
+        const int64_t add_stride_channel   = 0,
+        const int64_t add_stride_sample    = 0,
+        const uint3   add_ncols_packed     = make_uint3(0, 0, 0),
+        const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
+        const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
+        const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
+        block_q8_1  * q8                   = nullptr,
+        const int     q8_row_stride        = 0) {
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
     const int tid   = threadIdx.x;
@@ -17,8 +35,23 @@ static __global__ void norm_f32(
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
-            const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
-            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+            const float * xc      = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
+            const int64_t out_row = (int64_t) (sample*nchannels + channel)*nrows + row;
+            float       * dstc    = dst + out_row*ncols;
+
+            [[maybe_unused]] const float * mulc = nullptr;
+            [[maybe_unused]] const float * addc = nullptr;
+            if constexpr (do_mul_add) {
+                const uint32_t mul_row     = fastmodulo(row, mul_nrows_packed);
+                const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
+                const uint32_t mul_sample  = fastmodulo(sample, mul_nsamples_packed);
+                mulc = mul + mul_sample * mul_stride_sample + mul_channel * mul_stride_channel + mul_row * mul_stride_row;
+
+                const uint32_t add_row     = fastmodulo(row, add_nrows_packed);
+                const uint32_t add_channel = fastmodulo(channel, add_nchannels_packed);
+                const uint32_t add_sample  = fastmodulo(sample, add_nsamples_packed);
+                addc = add + add_sample * add_stride_sample + add_channel * add_stride_channel + add_row * add_stride_row;
+            }
 
             float2 mean_var = make_float2(0.0f, 0.0f);
 
@@ -35,8 +68,20 @@ static __global__ void norm_f32(
             const float var = mean_var.y / ncols - mean * mean;
             const float inv_std = rsqrtf(var + eps);
 
+            const int64_t q8_stride = q8_row_stride > 0 ? q8_row_stride : ncols;
             for (int col = tid; col < ncols; col += block_size) {
-                dstc[col] = (xc[col] - mean) * inv_std;
+                float v = (xc[col] - mean) * inv_std;
+                if constexpr (do_mul_add) {
+                    const int mul_col = fastmodulo(col, mul_ncols_packed);
+                    const int add_col = fastmodulo(col, add_ncols_packed);
+                    v = v * mulc[mul_col] + addc[add_col];
+                }
+                dstc[col] = v;
+                if constexpr (do_mul_add) {
+                    if (q8) {
+                        q8_side_store(q8, out_row*q8_stride + col, v);
+                    }
+                }
             }
 
             if constexpr (block_size > WARP_SIZE) {
@@ -619,6 +664,87 @@ void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+void ggml_cuda_op_norm_fused_add(ggml_backend_cuda_context & ctx,
+                                 ggml_tensor *               dst,
+                                 ggml_tensor *               mul_tensor,
+                                 ggml_tensor *               add_tensor) {
+    const ggml_tensor * norm_src = dst->src[0];
+    float               eps      = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(float));
+
+    const ggml_tensor * mul_src = mul_tensor->src[0] == dst ? mul_tensor->src[1] : mul_tensor->src[0];
+    const ggml_tensor * add_src = add_tensor->src[0] == mul_tensor ? add_tensor->src[1] : add_tensor->src[0];
+    GGML_ASSERT(mul_tensor->src[0] == dst || mul_tensor->src[1] == dst);
+    GGML_ASSERT(add_tensor->src[0] == mul_tensor || add_tensor->src[1] == mul_tensor);
+
+    const float * src0_d = (const float *) norm_src->data;
+    const float * mul_d  = (const float *) mul_src->data;
+    const float * add_d  = (const float *) add_src->data;
+    float *       dst_d  = (float *)       add_tensor->data;
+    cudaStream_t  stream = ctx.stream();
+
+    GGML_ASSERT(norm_src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(mul_tensor->type == GGML_TYPE_F32 && add_tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(eps >= 0.0f);
+
+    const int64_t ne00 = norm_src->ne[0];
+    const int64_t ne01 = norm_src->ne[1];
+    const int64_t ne02 = norm_src->ne[2];
+    const int64_t ne03 = norm_src->ne[3];
+
+    const size_t  ts0    = ggml_type_size(norm_src->type);
+    const int64_t s01    = norm_src->nb[1] / ts0;
+    const int64_t s02    = norm_src->nb[2] / ts0;
+    const int64_t s03    = norm_src->nb[3] / ts0;
+
+    const size_t  ts_mul  = ggml_type_size(mul_src->type);
+    const int64_t mul_s01 = mul_src->nb[1] / ts_mul;
+    const int64_t mul_s02 = mul_src->nb[2] / ts_mul;
+    const int64_t mul_s03 = mul_src->nb[3] / ts_mul;
+
+    const size_t  ts_add  = ggml_type_size(add_src->type);
+    const int64_t add_s01 = add_src->nb[1] / ts_add;
+    const int64_t add_s02 = add_src->nb[2] / ts_add;
+    const int64_t add_s03 = add_src->nb[3] / ts_add;
+
+    const uint3 mul_ncols_packed     = init_fastdiv_values((uint32_t) mul_src->ne[0]);
+    const uint3 mul_nrows_packed     = init_fastdiv_values((uint32_t) mul_src->ne[1]);
+    const uint3 mul_nchannels_packed = init_fastdiv_values((uint32_t) mul_src->ne[2]);
+    const uint3 mul_nsamples_packed  = init_fastdiv_values((uint32_t) mul_src->ne[3]);
+
+    const uint3 add_ncols_packed     = init_fastdiv_values((uint32_t) add_src->ne[0]);
+    const uint3 add_nrows_packed     = init_fastdiv_values((uint32_t) add_src->ne[1]);
+    const uint3 add_nchannels_packed = init_fastdiv_values((uint32_t) add_src->ne[2]);
+    const uint3 add_nsamples_packed  = init_fastdiv_values((uint32_t) add_src->ne[3]);
+
+    // Register q8_side copy for wide LayerNorm outputs feeding a GEMV (e.g. NemoChonk indexer_q_norm -> indexer_attn_q_b)
+    const int64_t nrows_all   = ne01 * ne02 * ne03;
+    const int64_t ne00_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+    int q8_row_stride = (int) ne00;
+    block_q8_1 * q8 = nullptr;
+    if (ne00 >= 256 && ne00 % QK8_1 == 0 && ggml_is_contiguous(add_tensor) && nrows_all >= 1 && nrows_all <= 8) {
+        q8 = ggml_cuda_q8_side_reserve_rows(ctx, add_tensor, ne00, nrows_all, ne00_padded);
+        q8_row_stride = (int) ne00_padded;
+    }
+
+    const dim3 blocks_num((unsigned int) ne01, MIN((unsigned int) ne02, UINT16_MAX), MIN((unsigned int) ne03, UINT16_MAX));
+    if (ne00 < 1024) {
+        const dim3 block_dims(WARP_SIZE, 1, 1);
+        norm_f32<WARP_SIZE, true><<<blocks_num, block_dims, 0, stream>>>(
+            src0_d, dst_d, ne00, ne02, ne03, s01, s02, s03, eps,
+            mul_d, mul_s01, mul_s02, mul_s03, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+            add_d, add_s01, add_s02, add_s03, add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed,
+            q8, q8_row_stride);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        norm_f32<1024, true><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
+            src0_d, dst_d, ne00, ne02, ne03, s01, s02, s03, eps,
+            mul_d, mul_s01, mul_s02, mul_s03, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+            add_d, add_s01, add_s02, add_s03, add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed,
+            q8, q8_row_stride);
+    }
 }
 
 void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
