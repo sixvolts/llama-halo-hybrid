@@ -307,13 +307,8 @@ gdn_bf16_kkt_cuda(
                 for (int e = 0; e < 8; ++e) {
                     const int j = j0 + e;
                     // i > j means g_i <= g_j, so this exponent is never positive -- but ONLY
-                    // for a live row. On a padding row gi is forced to 0 while gb[j] keeps its
-                    // real, negative cumsum, so gi - gb[j] is large POSITIVE and __expf
-                    // overflows to +INF: bi * INF = 0 * INF = NaN. Those NaNs sit in padding
-                    // rows and the blocked inverse merges the whole tile with WMMA, so they
-                    // reach live rows. (r4d's measured Qwen3.8-27B bug, documented in the kkt.)
-                    const float d = (live && i > j && j < rows) ? (gi - s.gcs[j]) : -INFINITY;
-                    vv[e] = bi * __expf(d) * P[t][e];
+                    // for a live row. Skip __expf on upper triangle / padding rows directly.
+                    vv[e] = (live && i > j && j < rows) ? (bi * __expf(gi - s.gcs[j]) * P[t][e]) : 0.0f;
                 }
                 *(uint2 *) (&s.A[i][j0])     = gdn_f2bf4(vv[0], vv[1], vv[2], vv[3]);
                 *(uint2 *) (&s.A[i][j0 + 4]) = gdn_f2bf4(vv[4], vv[5], vv[6], vv[7]);
@@ -394,11 +389,11 @@ gdn_bf16_kkt_cuda(
         }
         GDN_BAR();
 
-        // ---- store: one row of the inverse is 64 bf16, contiguous in HBM --------------------
+        // ---- store: one row of the inverse is 64 bf16, contiguous per chunk in HBM ----------
         {
-            unsigned short * op = A_sc + ((int64_t) (c * GDN_BF16_BT) * H + hv) * GDN_BF16_BT
-                                      + (int64_t) nq * ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT) * (GDN_BF16_BT * GDN_BF16_BT * H); // halo-hybrid: a sequence spans all its chunks (was one chunk: seq 1 overwrote seq 0)
-            const size_t orow = (size_t) H * GDN_BF16_BT;
+            unsigned short * op = A_sc + (((int64_t) nq * H + hv) * ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT) + c)
+                                      * (GDN_BF16_BT * GDN_BF16_BT);
+            const size_t orow = GDN_BF16_BT;
             for (int r = tid / 8; r < rows; r += GDN_BF16_KKT_NTHR / 8) {
                 const int c8 = (tid & 7) * 8;
                 *(uint4 *) (op + (size_t) r * orow + c8) = *(const uint4 *) (&s.A[r][c8]);
@@ -548,9 +543,8 @@ gdn_bf16_scan_cuda(
     for (int ci = 0; ci < nchunk; ++ci) {
         const int c0 = ci * GDN_BF16_BT, nval = min(GDN_BF16_BT, (int) n_tokens - c0);
         const int lim = nval - 1;
-        const unsigned short * ag = A_sc + ((int64_t) c0 * H + h) * GDN_BF16_BT
-                                        + (int64_t) nq * ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT) * (GDN_BF16_BT * GDN_BF16_BT * H); // halo-hybrid: a sequence spans all its chunks (was one chunk: seq 1 overwrote seq 0)
-        const size_t ars = (size_t) H * GDN_BF16_BT;
+        const unsigned short * ag = A_sc + (((int64_t) nq * H + h) * nchunk + ci) * (GDN_BF16_BT * GDN_BF16_BT);
+        const size_t ars = GDN_BF16_BT;
         const int q_base_idx = (qg_stride == 1) ? c0 : (c0 / qg_stride);
         const float * qg = q + (int64_t) iq3 * sq3 + (int64_t) q_base_idx * sq2 + hq * sq1;
         const size_t qrs = (size_t) sq2;   // token stride of q (permuted-safe)
@@ -672,14 +666,8 @@ gdn_bf16_scan_cuda(
 
         }
 
-        float mxU = 0.0f;
         // ---- W = beta * (V - ge*U)  (beta folded here: (A*beta_col)@W == A@(beta_row*W)) ----
         {
-#pragma unroll
-            for (int i = 0; i < GDN_BF16_NTV; ++i)
-#pragma unroll
-                for (int e = 0; e < 8; ++e) mxU = fmaxf(mxU, fabsf(u[i][e]));
-
             float wa[GDN_BF16_NTV][8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {           // beta / ge read once for both tiles
@@ -744,17 +732,12 @@ gdn_bf16_scan_cuda(
                 __builtin_amdgcn_sched_group_barrier(0x100, GDN_BF16_NTV * 2, 0);
                 __builtin_amdgcn_sched_group_barrier(0x008, GDN_BF16_NTV * 2, 0);
             }
-            float gvv[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) gvv[e] = 1.0f;   // V' is stored RAW; the decay lives in
-                                                         // the sA (pair) and the state K scaling
+            // V' is stored RAW; the decay lives in the sA (pair) and the state K scaling
 #pragma unroll
             for (int i = 0; i < GDN_BF16_NTV; ++i) {
                 unsigned short * dp = &s.D[(ntb + i) * 16 + lo][mt * 16 + 8 * hi];
-                *(uint2 *) dp       = gdn_f2bf4(d[i][0] * gvv[0], d[i][1] * gvv[1],
-                                                d[i][2] * gvv[2], d[i][3] * gvv[3]);
-                *(uint2 *) (dp + 4) = gdn_f2bf4(d[i][4] * gvv[4], d[i][5] * gvv[5],
-                                                d[i][6] * gvv[6], d[i][7] * gvv[7]);
+                *(uint2 *) dp       = gdn_f2bf4(d[i][0], d[i][1], d[i][2], d[i][3]);
+                *(uint2 *) (dp + 4) = gdn_f2bf4(d[i][4], d[i][5], d[i][6], d[i][7]);
             }
 
 #undef paf
@@ -790,7 +773,7 @@ gdn_bf16_scan_cuda(
         }
         {
             const int tok = mt * 16 + lo;
-            if (tok < nval) {
+            if (tok < nval && (qg_stride == 1 || (c0 + tok) % qg_stride == qg_stride - 1)) {
                 float * op = obase + (int64_t) tok * H * VD + v0;
 #pragma unroll
                 for (int i = 0; i < GDN_BF16_NTV; ++i) {

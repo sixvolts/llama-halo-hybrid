@@ -705,14 +705,8 @@ gdn_bf16_scan_cuda(
         // issue the next chunk's K/V loads behind the U/O/P loop, whose q reads they would otherwise queue ahead of
         // (-11% per call at Qwen3.8's H = 48 once q/k/v are head-major; with 4 KiB-multiple strides it did nothing)
         GDN_BF16_PREFETCH(min(ci + 1, nchunk - 1));
-        float mxU = 0.0f;
         // ---- W = beta * (V - ge*U)  (beta folded here: (A*beta_col)@W == A@(beta_row*W)) ----
         {
-#pragma unroll
-            for (int i = 0; i < GDN_BF16_NTV; ++i)
-#pragma unroll
-                for (int e = 0; e < 8; ++e) mxU = fmaxf(mxU, fabsf(u[i][e]));
-
             float wa[GDN_BF16_NTV][8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {           // beta / ge read once for both tiles
@@ -773,15 +767,12 @@ gdn_bf16_scan_cuda(
                 __builtin_amdgcn_sched_group_barrier(0x100, GDN_BF16_NTV * 2, 0);
                 __builtin_amdgcn_sched_group_barrier(0x008, GDN_BF16_NTV * 2, 0);
             }
-            float gvv[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) gvv[e] = 1.0f;   // V' is stored RAW; the decay lives in
-                                                         // the sA (pair) and the state K scaling
+            // V' is stored RAW; the decay lives in the sA (pair) and the state K scaling
 #pragma unroll
             for (int i = 0; i < GDN_BF16_NTV; ++i) {
                 unsigned short * dp = &s.D[(ntb + i) * 16 + lo][mt * 16 + hi];
                 _Pragma("unroll")
-                for (int e = 0; e < 8; ++e) dp[2 * e] = gdn_f2bf(d[i][e] * gvv[e]);
+                for (int e = 0; e < 8; ++e) dp[2 * e] = gdn_f2bf(d[i][e]);
             }
 
 #undef paf
@@ -817,7 +808,7 @@ gdn_bf16_scan_cuda(
         }
         {
             const int tok = mt * 16 + lo;
-            if (tok < nval) {
+            if (tok < nval && (qg_stride == 1 || (c0 + tok) % qg_stride == qg_stride - 1)) {
                 float * op = obase + (int64_t) tok * H * VD + v0;
 #pragma unroll
                 for (int i = 0; i < GDN_BF16_NTV; ++i)
