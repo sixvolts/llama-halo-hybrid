@@ -63,6 +63,24 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+// halo-hybrid: fused MTP prologue (RMS_NORM(e)*w0, RMS_NORM(h)*w1 -> CONCAT(dim=0) + q8_side_store)
+void ggml_cuda_op_dual_rms_norm_concat(ggml_backend_cuda_context & ctx,
+                                       const ggml_tensor *         src0,
+                                       const ggml_tensor *         w0,
+                                       float                       eps0,
+                                       const ggml_tensor *         src1,
+                                       const ggml_tensor *         w1,
+                                       float                       eps1,
+                                       ggml_tensor *               dst);
+
+// halo-hybrid: fused residual ADD(a, b) -> RMS_NORM -> MUL(w) (+ q8_side_store)
+void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx,
+                                   const ggml_tensor *         a,
+                                   const ggml_tensor *         b,
+                                   const ggml_tensor *         w,
+                                   float                       eps,
+                                   ggml_tensor *               dst);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

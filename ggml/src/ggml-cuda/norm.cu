@@ -980,6 +980,183 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                           eps, stream);
 }
 
+// halo-hybrid: fused dual RMSNorm + concat along dim 0 (+ q8_side_store) for MTP prologues
+// (enorm(e) || hnorm(h) -> eh_proj). Grid: (n_tokens, 2, 1); blockIdx.y selects half 0 or 1.
+template <int block_size>
+static __global__ void dual_rms_norm_concat_f32(
+        const float * __restrict__ src0,
+        const float * __restrict__ w0,
+        const float                eps0,
+        const float * __restrict__ src1,
+        const float * __restrict__ w1,
+        const float                eps1,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q8,
+        const int                  ncols,
+        const int                  q8_row_stride) {
+    const int tok  = (int) blockIdx.x;
+    const int half = (int) blockIdx.y;
+    const int tid  = (int) threadIdx.x;
+
+    const float * __restrict__ xc = (half == 0 ? src0 : src1) + (int64_t) tok * ncols;
+    const float * __restrict__ wc = (half == 0 ? w0 : w1);
+    const float eps               = (half == 0 ? eps0 : eps1);
+    float * __restrict__ dstc     = dst + (int64_t) tok * (2 * ncols) + (int64_t) half * ncols;
+
+    extern __shared__ float s_sum[];
+
+    float tmp = 0.0f;
+    if (rms_norm_vec_order(ncols)) {
+        tmp = rms_norm_vec_partial(xc, ncols, tid);
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = xc[col];
+            tmp += xi * xi;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / (float) ncols + eps);
+
+    const int64_t q8_base = (int64_t) tok * q8_row_stride + (int64_t) half * ncols;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float v = scale * xc[col] * wc[col];
+        dstc[col] = v;
+        if (q8) {
+            q8_side_store(q8, q8_base + col, v);
+        }
+    }
+}
+
+void ggml_cuda_op_dual_rms_norm_concat(ggml_backend_cuda_context & ctx,
+                                       const ggml_tensor *         src0,
+                                       const ggml_tensor *         w0,
+                                       float                       eps0,
+                                       const ggml_tensor *         src1,
+                                       const ggml_tensor *         w1,
+                                       float                       eps1,
+                                       ggml_tensor *               dst) {
+    const int ncols    = (int) src0->ne[0];
+    const int n_tokens = (int) src0->ne[1];
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t out_ne0     = 2 * (int64_t) ncols;
+    const int64_t out_padded  = GGML_PAD(out_ne0, MATRIX_ROW_PADDING);
+    block_q8_1 * q8 = nullptr;
+    if (ncols % QK8_1 == 0 && n_tokens >= 1 && n_tokens <= 8 && ggml_is_contiguous(dst)) {
+        q8 = ggml_cuda_q8_side_reserve_rows(ctx, dst, out_ne0, n_tokens, out_padded);
+    }
+
+    const dim3 grid((unsigned int) n_tokens, 2, 1);
+    const float * s0_d = (const float *) src0->data;
+    const float * w0_d = (const float *) w0->data;
+    const float * s1_d = (const float *) src1->data;
+    const float * w1_d = (const float *) w1->data;
+    float *       d_d  = (float *)       dst->data;
+
+    if (ncols < 1024) {
+        const dim3 block(256, 1, 1);
+        dual_rms_norm_concat_f32<256><<<grid, block, 32 * sizeof(float), stream>>>(
+            s0_d, w0_d, eps0, s1_d, w1_d, eps1, d_d, q8, ncols, (int) out_padded);
+    } else {
+        const dim3 block(1024, 1, 1);
+        dual_rms_norm_concat_f32<1024><<<grid, block, 32 * sizeof(float), stream>>>(
+            s0_d, w0_d, eps0, s1_d, w1_d, eps1, d_d, q8, ncols, (int) out_padded);
+    }
+}
+
+// halo-hybrid: fused residual ADD(a, b) -> RMS_NORM -> MUL(w) (+ q8_side_store).
+// Caches a+b in registers when ncols <= block_size * 8 so a and b are read only once (safe even if dst aliases a or b).
+template <int block_size, int MAX_ITERS>
+static __global__ void add_rms_norm_mul_f32(
+        const float * __restrict__ a,
+        const float * __restrict__ b,
+        const float * __restrict__ w,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q8,
+        const int                  ncols,
+        const int                  q8_row_stride,
+        const float                eps) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+
+    const int64_t row_off = (int64_t) row * ncols;
+    const float * __restrict__ ac = a + row_off;
+    const float * __restrict__ bc = b + row_off;
+    float * __restrict__ dstc     = dst + row_off;
+
+    extern __shared__ float s_sum[];
+
+    const int64_t q8_base = (int64_t) row * q8_row_stride;
+    if (ncols <= block_size * MAX_ITERS) {
+        float vals[MAX_ITERS];
+        float tmp = 0.0f;
+        int it = 0;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float v = ac[col] + bc[col];
+            vals[it++] = v;
+            tmp += v * v;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / (float) ncols + eps);
+        it = 0;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float out_v = vals[it++] * scale * w[col];
+            dstc[col] = out_v;
+            if (q8) {
+                q8_side_store(q8, q8_base + col, out_v);
+            }
+        }
+    } else {
+        float tmp = 0.0f;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float v = ac[col] + bc[col];
+            tmp += v * v;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / (float) ncols + eps);
+        for (int col = tid; col < ncols; col += block_size) {
+            const float out_v = (ac[col] + bc[col]) * scale * w[col];
+            dstc[col] = out_v;
+            if (q8) {
+                q8_side_store(q8, q8_base + col, out_v);
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx,
+                                   const ggml_tensor *         a,
+                                   const ggml_tensor *         b,
+                                   const ggml_tensor *         w,
+                                   float                       eps,
+                                   ggml_tensor *               dst) {
+    const int ncols = (int) a->ne[0];
+    const int nrows = (int) a->ne[1];
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t ne0_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
+    block_q8_1 * q8 = nullptr;
+    if (ncols % QK8_1 == 0 && nrows >= 1 && nrows <= 8 && ggml_is_contiguous(dst)) {
+        q8 = ggml_cuda_q8_side_reserve_rows(ctx, dst, ncols, nrows, ne0_padded);
+    }
+
+    const dim3 grid((unsigned int) nrows, 1, 1);
+    const float * a_d = (const float *) a->data;
+    const float * b_d = (const float *) b->data;
+    const float * w_d = (const float *) w->data;
+    float *       d_d = (float *)       dst->data;
+
+    if (ncols < 1024) {
+        const dim3 block(256, 1, 1);
+        add_rms_norm_mul_f32<256, 8><<<grid, block, 32 * sizeof(float), stream>>>(
+            a_d, b_d, w_d, d_d, q8, ncols, (int) ne0_padded, eps);
+    } else {
+        const dim3 block(1024, 1, 1);
+        add_rms_norm_mul_f32<1024, 8><<<grid, block, 32 * sizeof(float), stream>>>(
+            a_d, b_d, w_d, d_d, q8, ncols, (int) ne0_padded, eps);
+    }
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
