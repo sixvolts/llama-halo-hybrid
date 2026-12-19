@@ -2431,6 +2431,10 @@ static void mul_mat_vec_q_group_ncols(const mmvq_group_args & a, const void * vy
         case 2: mul_mat_vec_q_group<type, 2><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
         case 3: mul_mat_vec_q_group<type, 3><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
         case 4: mul_mat_vec_q_group<type, 4><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 5: mul_mat_vec_q_group<type, 5><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 6: mul_mat_vec_q_group<type, 6><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 7: mul_mat_vec_q_group<type, 7><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
+        case 8: mul_mat_vec_q_group<type, 8><<<block_nums, block_dims, 0, stream>>>(a, vy, ncols_x, stride_col_y); break;
         default: GGML_ABORT("mul_mat_vec_q_group: ncols_dst %d", (int) ncols_dst);
     }
 }
@@ -2477,7 +2481,7 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
     const int64_t ne10 = src1->ne[0];
     const int64_t ne11 = src1->ne[1];
-    if (ne11 < 1 || ne11 > 4 || ne10 % ggml_blck_size(type) != 0) {
+    if (ne11 < 1 || ne11 > MMVQ_MAX_BATCH_SIZE || ne10 % ggml_blck_size(type) != 0) {
         return false;
     }
     mmvq_group_args a{};

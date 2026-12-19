@@ -638,7 +638,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
         const float * __restrict__ q_proj, const int64_t q_st,
         const float * __restrict__ k_proj, const int64_t k_st,
         const float * __restrict__ v_proj, const int64_t v_st,
-        const char  * __restrict__ st,     const int64_t nbs0, const int64_t nbs1,
+        const char  * __restrict__ st,     const int64_t nbs0, const int64_t nbs1, const int64_t nbs2,
         const int32_t * __restrict__ state_idx, const int64_t state_row_stride,
         const float * __restrict__ w,      const int64_t stride_w,
         float * __restrict__ q_out,
@@ -653,13 +653,16 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
 
     __shared__ float s_y[TILE_T][D];
 
-    const int tid   = (int) threadIdx.x;
-    const int bid_c = (int) blockIdx.x;
-    const int bid_t = (int) blockIdx.y;
-    const int c0    = bid_c * D;
-    const int c     = c0 + tid;
-    const int t0    = bid_t * TILE_T;
-    const int n     = nt - t0 < TILE_T ? nt - t0 : TILE_T;
+    const int tid      = (int) threadIdx.x;
+    const int bid_c    = (int) blockIdx.x;
+    const int bid_t    = (int) blockIdx.y;
+    const int seq      = (int) blockIdx.z;
+    const int tok_base = seq * nt;
+    const int c0       = bid_c * D;
+    const int c        = c0 + tid;
+    const int t0       = bid_t * TILE_T;
+    const int n        = nt - t0 < TILE_T ? nt - t0 : TILE_T;
+    const int C        = C_q + C_k + C_v;
 
     const int region = (c0 < C_q) ? 0 : (c0 < C_q + C_k) ? 1 : 2;
     const float * __restrict__ src_p = (region == 0) ? q_proj : (region == 1) ? k_proj : v_proj;
@@ -675,7 +678,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
 
     float hist[ns];
     if (bid_t == 0) {
-        const char * st_row = state_idx ? (st + (int64_t) state_idx[0] * state_row_stride) : st;
+        const char * st_row = state_idx ? (st + (int64_t) state_idx[seq] * state_row_stride) : (st + (int64_t) seq * nbs2);
         const char * srow   = st_row + (int64_t) c * nbs1;
 #pragma unroll
         for (int p = 0; p < ns; ++p) {
@@ -693,7 +696,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
             }
             return val;
         }
-        return src_p[(int64_t) pos * src_st + lc];
+        return src_p[(int64_t) (tok_base + pos) * src_st + lc];
     };
 
     float win[d_conv];
@@ -703,12 +706,12 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
     }
 
     for (int i = 0; i < n; ++i) {
-        win[ns] = src_p[(int64_t) (t0 + i) * src_st + lc];
+        win[ns] = src_p[(int64_t) (tok_base + t0 + i) * src_st + lc];
         const float y = gdn_conv_silu<d_conv>(win, wr);
         if (region < 2) {
             s_y[i][tid] = y;
         } else {
-            v_out[(int64_t) (t0 + i) * v_out_st + (v_into_mixed ? c : lc)] = y;
+            v_out[(int64_t) (tok_base + t0 + i) * v_out_st + (v_into_mixed ? c : lc)] = y;
         }
 #pragma unroll
         for (int j = 0; j < ns; ++j) {
@@ -718,7 +721,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
 
     if (bid_t == 0) {
         for (int k = 0; k < n_dst; ++k) {
-            float * d = out.d[k] + (int64_t) c * ns;
+            float * d = out.d[k] + (int64_t) (seq * C + c) * ns;
             const int s = out.s_idx[k];
 #pragma unroll
             for (int p = 0; p < ns; ++p) {
@@ -731,7 +734,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
                     }
                     d[p] = val;
                 } else {
-                    d[p] = src_p[(int64_t) (pos - ns) * src_st + lc];
+                    d[p] = src_p[(int64_t) (tok_base + pos - ns) * src_st + lc];
                 }
             }
         }
@@ -755,7 +758,7 @@ static __global__ void __launch_bounds__(GDN_CONV_FRONT_HEAD) gdp_conv_front_f32
         }
         sum_sq = warp_reduce_sum(sum_sq);
         const float sc = rsqrtf(sum_sq / (float) D + eps_rms) * qk_scale;
-        float * __restrict__ row = o + (int64_t) (t0 + i) * out_st + lc0;
+        float * __restrict__ row = o + (int64_t) (tok_base + t0 + i) * out_st + lc0;
 #pragma unroll
         for (int col = lane; col < D; col += WARP_SIZE) {
             row[col] = sc * s_y[i][col];
@@ -769,7 +772,10 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
     const int64_t C_k    = a.k_proj->ne[0];
     const int64_t C_v    = a.v_proj->ne[0];
     const int64_t C      = C_q + C_k + C_v;
-    const int64_t nt     = a.q_proj->ne[1];
+    const int64_t n_seqs = a.state_idx ? 1 : a.states->ne[2];
+    const int64_t nt_tot = a.q_proj->ne[1];
+    GGML_ASSERT(n_seqs >= 1 && nt_tot % n_seqs == 0);
+    const int64_t nt     = nt_tot / n_seqs;
     GGML_ASSERT((d_conv == 3 || d_conv == 4) && C_q % GDN_CONV_FRONT_HEAD == 0 &&
                 C_k % GDN_CONV_FRONT_HEAD == 0 && C_v % GDN_CONV_FRONT_HEAD == 0);
     GGML_ASSERT(a.w->ne[1] == C && a.n_dst >= 0 && a.n_dst <= GDN_CONV_FRONT_MAX_DST);
@@ -787,9 +793,10 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int64_t nbs0     = a.state_idx ? (int64_t) sizeof(float) : (int64_t) a.states->nb[0];
     const int64_t nbs1     = a.state_idx ? (int64_t) ((d_conv - 1) * sizeof(float)) : (int64_t) a.states->nb[1];
+    const int64_t nbs2     = a.state_idx ? 0 : (int64_t) a.states->nb[2];
 
     constexpr int TILE_T = 16;
-    const dim3 blocks((unsigned int) (C / GDN_CONV_FRONT_HEAD), (unsigned int) ((nt + TILE_T - 1) / TILE_T), 1);
+    const dim3 blocks((unsigned int) (C / GDN_CONV_FRONT_HEAD), (unsigned int) ((nt + TILE_T - 1) / TILE_T), (unsigned int) n_seqs);
     cudaStream_t stream = ctx.stream();
 
     if (d_conv == 4) {
@@ -797,7 +804,7 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
             (const float *) a.q_proj->data, q_st,
             (const float *) a.k_proj->data, k_st,
             (const float *) a.v_proj->data, v_st,
-            (const char *) a.states->data, nbs0, nbs1, a.state_idx, a.state_row_stride,
+            (const char *) a.states->data, nbs0, nbs1, nbs2, a.state_idx, a.state_row_stride,
             (const float *) a.w->data, a.w->nb[1] / sizeof(float),
             (float *) a.q_out->data, (float *) a.k_out->data, (float *) a.v_out->data, v_out_st, a.v_into_mixed,
             (int) C_q, (int) C_k, (int) C_v, (int) nt, a.eps_rms, a.qk_scale, a.n_dst, out);
@@ -806,7 +813,7 @@ void ggml_cuda_op_gdp_conv_front(ggml_backend_cuda_context & ctx, const ggml_cud
             (const float *) a.q_proj->data, q_st,
             (const float *) a.k_proj->data, k_st,
             (const float *) a.v_proj->data, v_st,
-            (const char *) a.states->data, nbs0, nbs1, a.state_idx, a.state_row_stride,
+            (const char *) a.states->data, nbs0, nbs1, nbs2, a.state_idx, a.state_row_stride,
             (const float *) a.w->data, a.w->nb[1] / sizeof(float),
             (float *) a.q_out->data, (float *) a.k_out->data, (float *) a.v_out->data, v_out_st, a.v_into_mixed,
             (int) C_q, (int) C_k, (int) C_v, (int) nt, a.eps_rms, a.qk_scale, a.n_dst, out);

@@ -5941,7 +5941,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (t->op != GGML_OP_MUL_MAT || !t->src[0] || !t->src[1] || t->type != GGML_TYPE_F32) return false;
             const ggml_tensor * w = t->src[0], * x = t->src[1];
             if (w->op != GGML_OP_NONE || !w->buffer || !ggml_backend_buft_is_cuda(w->buffer->buft)) return false;   // a stored weight, not a computed tensor
-            if (w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->ne[1] > 4 || x->ne[2] != 1 || x->ne[3] != 1) return false;
+            if (w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->ne[1] > MMVQ_MAX_BATCH_SIZE || x->ne[2] != 1 || x->ne[3] != 1) return false;
             return ggml_is_quantized(w->type) || w->type == GGML_TYPE_F32;
         };
         for (int i = 0; i < cgraph->n_nodes; ++i) {

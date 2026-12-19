@@ -2611,12 +2611,18 @@ static bool ggml_cuda_gdp_conv_front_find(const ggml_cgraph * g, int i, ggml_cud
     const ggml_tensor * xt = c3->src[1];
     const int64_t ns       = st->ne[0];
     const int64_t d_conv   = ns + 1;
-    if ((d_conv != 3 && d_conv != 4) || st->type != GGML_TYPE_F32 || st->ne[1] != C || st->ne[2] != 1 || st->ne[3] != 1 ||
-            !ggml_is_contiguous(c3) || c3->ne[0] != ns + nt || c3->ne[1] != C || c3->ne[2] != 1 || c3->ne[3] != 1) {
+    const int64_t n_seqs   = st->ne[2];
+    if (n_seqs < 1 || nt % n_seqs != 0) {
         return false;
     }
-    if (xt->view_src != c2 || xt->view_offs != 0 || xt->ne[0] != nt || xt->ne[1] != C || xt->ne[2] != 1 || xt->ne[3] != 1 ||
-            xt->nb[0] != (size_t) C * sizeof(float) || xt->nb[1] != sizeof(float)) {
+    const int64_t nt_seq   = nt / n_seqs;
+    if ((d_conv != 3 && d_conv != 4) || st->type != GGML_TYPE_F32 || st->ne[1] != C || st->ne[3] != 1 ||
+            !ggml_is_contiguous(c3) || c3->ne[0] != ns + nt_seq || c3->ne[1] != C || c3->ne[2] != n_seqs || c3->ne[3] != 1) {
+        return false;
+    }
+    if (xt->view_src != c2 || xt->view_offs != 0 || xt->ne[0] != nt_seq || xt->ne[1] != C || xt->ne[2] != n_seqs || xt->ne[3] != 1 ||
+            xt->nb[0] != (size_t) C * sizeof(float) || xt->nb[1] != sizeof(float) ||
+            (n_seqs > 1 && xt->nb[2] != (size_t) (nt_seq * C) * sizeof(float))) {
         return false;
     }
     for (const ggml_tensor * t = xt; t != c2; t = t->src[0]) {
@@ -2633,10 +2639,10 @@ static bool ggml_cuda_gdp_conv_front_find(const ggml_cgraph * g, int i, ggml_cud
         const ggml_tensor * s = cp->src[0];
         const ggml_tensor * d = cp->src[1];
         if ((cp->flags & GGML_TENSOR_FLAG_OUTPUT) || s->view_src != c3 || s->type != GGML_TYPE_F32 ||
-                s->ne[0] != ns || s->ne[1] != C || s->ne[2] != 1 || s->ne[3] != 1 ||
-                s->nb[0] != sizeof(float) || s->nb[1] != c3->nb[1] || s->view_offs % sizeof(float) != 0 ||
-                (int64_t) (s->view_offs / sizeof(float)) + ns > ns + nt ||
-                d->type != GGML_TYPE_F32 || !ggml_is_contiguous(d) || ggml_nelements(d) != ns * C) {
+                s->ne[0] != ns || s->ne[1] != C || s->ne[2] != n_seqs || s->ne[3] != 1 ||
+                s->nb[0] != sizeof(float) || s->nb[1] != c3->nb[1] || (n_seqs > 1 && s->nb[2] != c3->nb[2]) ||
+                s->view_offs % sizeof(float) != 0 || (int64_t) (s->view_offs / sizeof(float)) + ns > ns + nt_seq ||
+                d->type != GGML_TYPE_F32 || !ggml_is_contiguous(d) || ggml_nelements(d) != ns * C * n_seqs) {
             return false;
         }
         m.cpy[n_cpy]   = cp;
@@ -2665,8 +2671,8 @@ static bool ggml_cuda_gdp_conv_front_find(const ggml_cgraph * g, int i, ggml_cud
     const int js = ggml_cuda_fuse_next(g, jc + 1);
     if (js >= n || !ggml_cuda_fuse_unary(g->nodes[js], GGML_UNARY_OP_SILU) || g->nodes[js]->src[0] != conv ||
             g->nodes[js]->type != GGML_TYPE_F32 || (g->nodes[js]->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-            !ggml_is_contiguous(g->nodes[js]) || g->nodes[js]->ne[0] != C || g->nodes[js]->ne[1] != nt ||
-            g->nodes[js]->ne[2] != 1 || g->nodes[js]->ne[3] != 1 || kda_use_count(g, g->nodes[js]) != 3) {
+            !ggml_is_contiguous(g->nodes[js]) || g->nodes[js]->ne[0] != C || g->nodes[js]->ne[1] != nt_seq ||
+            g->nodes[js]->ne[2] != n_seqs || g->nodes[js]->ne[3] != 1 || kda_use_count(g, g->nodes[js]) != 3) {
         return false;
     }
     ggml_tensor * mixed = g->nodes[js];
@@ -2718,7 +2724,7 @@ static bool ggml_cuda_gdp_conv_front_find(const ggml_cgraph * g, int i, ggml_cud
 
     int last_node = jk_end;
     ggml_tensor * v_cont = nullptr;
-    if (nt > 1) {
+    if (nt_seq > 1) {
         const int jv = ggml_cuda_fuse_next(g, jk_end + 1);
         if (jv >= n || g->nodes[jv]->op != GGML_OP_CONT || g->nodes[jv]->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(g->nodes[jv]) || ggml_nelements(g->nodes[jv]) != C_v * nt) {

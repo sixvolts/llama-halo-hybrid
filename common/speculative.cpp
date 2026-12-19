@@ -1854,6 +1854,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        const int n_drafting_init = n_drafting;
         int i = 0;
 
         while (n_drafting > 0) {
@@ -1883,6 +1884,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // new token (the KV already holds the prefix), while chained heads re-add the
             // whole prefix at the next head. dropped sequences are simply not re-added.
             batch.clear();
+
+            // halo-hybrid: when multiple sequences draft together, keep mtp_p_cum stopping in lockstep so
+            // all sequences emit the same draft length and llama_batch_allocr::split_equal never shatters
+            // one verify step into multiple full target-model passes.
+            float sum_p_cum_step = 0.0f;
+            int   n_p_cum_step   = 0;
 
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (!drafting[seq_id]) {
@@ -1936,7 +1943,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     const float p_top1 = z_c > 0.0 ? (float) (1.0 / z_c) : 0.0f;
                     p_cum[seq_id] *= p_top1;
-                    if (p_cum[seq_id] < mtp_p_cum) {
+                    if (n_drafting_init > 1) {
+                        sum_p_cum_step += p_cum[seq_id];
+                        n_p_cum_step++;
+                    } else if (p_cum[seq_id] < mtp_p_cum) {
                         if (!mtp_p_cum_pre && (int) dp.result->size() >= params.n_min) {
                             drafting[seq_id] = false;
                             n_drafting--;
@@ -2047,6 +2057,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     batch.set_embd(idx, { h_row, 1, (size_t) n_embd });
                     i_last[seq_id] = idx;
                 }
+            }
+
+            if (n_drafting_init > 1 && mtp_p_cum > 0.0f && n_p_cum_step > 0 &&
+                    (sum_p_cum_step / n_p_cum_step) < mtp_p_cum) {
+                if (!mtp_p_cum_pre && i >= params.n_min) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (dparams[seq_id].drafting && !dparams[seq_id].result->empty() &&
+                                (int) dparams[seq_id].result->size() == i + 1) {
+                            dparams[seq_id].result->pop_back();
+                            if (dparams[seq_id].result_q && dparams[seq_id].result_q->size() > dparams[seq_id].result->size()) {
+                                dparams[seq_id].result_q->pop_back();
+                            }
+                        }
+                    }
+                }
+                break;
             }
 
             if (batch.size() == 0) {
