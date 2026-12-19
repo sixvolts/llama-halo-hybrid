@@ -994,6 +994,22 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // Small-stream hyper-connection read+RMSNorm and write (e.g. NemoChonk S=3)
 // ============================================================================
 
+static __device__ __forceinline__ half hc_f16_sat(float v) {
+    return __float2half(v != v ? v : fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+
+static half * hc_reserve_f16_side(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int64_t n_tokens) {
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if ((GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && n_tokens >= 32 && ggml_is_contiguous(dst)) {
+        return ggml_cuda_f16_side_reserve(ctx, dst);
+    }
+#else
+    GGML_UNUSED_VARS(ctx, dst, n_tokens);
+#endif
+    return nullptr;
+}
+
 template <int S, int BLOCK_SIZE, int MAX_PER_THREAD>
 static __global__ void __launch_bounds__(BLOCK_SIZE) hc_stream_read_rms_norm_f32(
         const float * __restrict__ weights,
@@ -1001,6 +1017,7 @@ static __global__ void __launch_bounds__(BLOCK_SIZE) hc_stream_read_rms_norm_f32
         const float * __restrict__ norm_w,
         float * __restrict__ dst,
         block_q8_1 * __restrict__ q8,
+        half * __restrict__ out16,
         int n_embd,
         float eps) {
     const int tok = blockIdx.x;
@@ -1052,6 +1069,9 @@ static __global__ void __launch_bounds__(BLOCK_SIZE) hc_stream_read_rms_norm_f32
         for (int j = tid; j < n_embd; j += BLOCK_SIZE) {
             const float out_v = vals[it++] * inv_rms * norm_w[j];
             out_tok[j] = out_v;
+            if (out16) {
+                out16[(int64_t) tok * n_embd + j] = hc_f16_sat(out_v);
+            }
             if (q8) {
                 q8_side_store(q8, (int64_t) tok * n_embd + j, out_v);
             }
@@ -1094,6 +1114,9 @@ static __global__ void __launch_bounds__(BLOCK_SIZE) hc_stream_read_rms_norm_f32
             }
             const float out_v = v * inv_rms * norm_w[j];
             out_tok[j] = out_v;
+            if (out16) {
+                out16[(int64_t) tok * n_embd + j] = hc_f16_sat(out_v);
+            }
             if (q8) {
                 q8_side_store(q8, (int64_t) tok * n_embd + j, out_v);
             }
@@ -1156,6 +1179,7 @@ void ggml_cuda_hc_stream_read_rms_norm(ggml_backend_cuda_context & ctx,
     block_q8_1 * q8 = (n_embd % QK8_1 == 0 && ggml_is_contiguous(dst))
         ? ggml_cuda_q8_side_reserve_rows(ctx, dst, n_embd, n_tokens, n_embd)
         : nullptr;
+    half * out16 = hc_reserve_f16_side(ctx, dst, n_tokens);
 
     constexpr int BLOCK = 1024;
     const dim3 grid(n_tokens, 1, 1);
@@ -1166,9 +1190,9 @@ void ggml_cuda_hc_stream_read_rms_norm(ggml_backend_cuda_context & ctx,
     float * dst_d      = (float *) dst->data;
 
     switch (S) {
-        case 2: hc_stream_read_rms_norm_f32<2, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, n_embd, eps); break;
-        case 3: hc_stream_read_rms_norm_f32<3, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, n_embd, eps); break;
-        case 4: hc_stream_read_rms_norm_f32<4, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, n_embd, eps); break;
+        case 2: hc_stream_read_rms_norm_f32<2, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, out16, n_embd, eps); break;
+        case 3: hc_stream_read_rms_norm_f32<3, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, out16, n_embd, eps); break;
+        case 4: hc_stream_read_rms_norm_f32<4, BLOCK, 8><<<grid, block, 0, stream>>>(w_d, st_d, nw_d, dst_d, q8, out16, n_embd, eps); break;
         default: GGML_ABORT("unsupported hc_stream S=%d", S);
     }
 }
@@ -1212,6 +1236,7 @@ static __global__ void hc_stream_write_read_rms_norm_f32(
         const float * __restrict__ norm_w,
         float * __restrict__ dst_norm,
         block_q8_1 * __restrict__ q8,
+        half * __restrict__ out16,
         int n_embd,
         float eps) {
     const int tok = (int) blockIdx.x;
@@ -1286,6 +1311,9 @@ static __global__ void hc_stream_write_read_rms_norm_f32(
         for (int j = tid; j < n_embd; j += BLOCK_SIZE) {
             const float out_v = vals[it++] * inv_rms * norm_w[j];
             out_tok[j] = out_v;
+            if (out16) {
+                out16[tok_base + j] = hc_f16_sat(out_v);
+            }
             if (q8) {
                 q8_side_store(q8, tok_base + j, out_v);
             }
@@ -1341,6 +1369,9 @@ static __global__ void hc_stream_write_read_rms_norm_f32(
             }
             const float out_v = v * inv_rms * norm_w[j];
             out_tok[j] = out_v;
+            if (out16) {
+                out16[tok_base + j] = hc_f16_sat(out_v);
+            }
             if (q8) {
                 q8_side_store(q8, tok_base + j, out_v);
             }
@@ -1362,6 +1393,7 @@ void ggml_cuda_hc_stream_write_read_rms_norm(ggml_backend_cuda_context & ctx,
     block_q8_1 * q8 = (n_embd % QK8_1 == 0 && ggml_is_contiguous(dst_norm))
         ? ggml_cuda_q8_side_reserve_rows(ctx, dst_norm, n_embd, n_tokens, n_embd)
         : nullptr;
+    half * out16 = hc_reserve_f16_side(ctx, dst_norm, n_tokens);
 
     constexpr int BLOCK = 1024;
     const dim3 grid(n_tokens, 1, 1);
@@ -1376,9 +1408,9 @@ void ggml_cuda_hc_stream_write_read_rms_norm(ggml_backend_cuda_context & ctx,
     float * dn_d       = (float *) dst_norm->data;
 
     switch (S) {
-        case 2: hc_stream_write_read_rms_norm_f32<2, BLOCK, 8><<<grid, block, 0, stream>>>(m_d, st_d, ww_d, u_d, ds_d, wr_d, nw_d, dn_d, q8, n_embd, eps); break;
-        case 3: hc_stream_write_read_rms_norm_f32<3, BLOCK, 8><<<grid, block, 0, stream>>>(m_d, st_d, ww_d, u_d, ds_d, wr_d, nw_d, dn_d, q8, n_embd, eps); break;
-        case 4: hc_stream_write_read_rms_norm_f32<4, BLOCK, 8><<<grid, block, 0, stream>>>(m_d, st_d, ww_d, u_d, ds_d, wr_d, nw_d, dn_d, q8, n_embd, eps); break;
+        case 2: hc_stream_write_read_rms_norm_f32<2, BLOCK, 8><<<grid, block, 0, stream>>>(m_d, st_d, ww_d, u_d, ds_d, wr_d, nw_d, dn_d, q8, out16, n_embd, eps); break;
+        case 3: hc_stream_write_read_rms_norm_f32<3, BLOCK, 8><<<grid, block, 0, stream>>>(m_d, st_d, ww_d, u_d, ds_d, wr_d, nw_d, dn_d, q8, out16, n_embd, eps); break;
+        case 4: hc_stream_write_read_rms_norm_f32<4, BLOCK, 8><<<grid, block, 0, stream>>>(m_d, st_d, ww_d, u_d, ds_d, wr_d, nw_d, dn_d, q8, out16, n_embd, eps); break;
         default: GGML_ABORT("unsupported hc_stream S=%d", S);
     }
 }
@@ -1393,6 +1425,7 @@ static __global__ void gdp_out_gate_rms_norm_f32(
         const float * __restrict__ norm_w,
         float * __restrict__ dst,
         block_q8_1 * __restrict__ q8,
+        half * __restrict__ out16,
         int64_t H,
         int64_t out_s2,
         float eps) {
@@ -1430,6 +1463,9 @@ static __global__ void gdp_out_gate_rms_norm_f32(
         const int e = it * WARP_SIZE + lane;
         const float r = y[it] * inv_rms * nw[e];
         dp[e] = r;
+        if (out16) {
+            out16[flat_base + e] = hc_f16_sat(r);
+        }
         if (q8) {
             q8_side_store(q8, flat_base + e, r);
         }
@@ -1449,6 +1485,7 @@ void ggml_cuda_gdp_out_gate_rms_norm(ggml_backend_cuda_context & ctx,
     block_q8_1 * q8 = (vh % QK8_1 == 0 && ggml_is_contiguous(dst))
         ? ggml_cuda_q8_side_reserve_rows(ctx, dst, vh, n_tokens, vh)
         : nullptr;
+    half * out16 = hc_reserve_f16_side(ctx, dst, n_tokens);
 
     const dim3 grid((unsigned int) H, (unsigned int) n_tokens, 1);
     const dim3 block(WARP_SIZE, 1, 1);
@@ -1458,9 +1495,9 @@ void ggml_cuda_gdp_out_gate_rms_norm(ggml_backend_cuda_context & ctx,
     float * dp       = (float *) dst->data;
 
     switch (V) {
-        case 32:  gdp_out_gate_rms_norm_f32<32> <<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, H, out_s2, eps); break;
-        case 64:  gdp_out_gate_rms_norm_f32<64> <<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, H, out_s2, eps); break;
-        case 128: gdp_out_gate_rms_norm_f32<128><<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, H, out_s2, eps); break;
+        case 32:  gdp_out_gate_rms_norm_f32<32> <<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, out16, H, out_s2, eps); break;
+        case 64:  gdp_out_gate_rms_norm_f32<64> <<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, out16, H, out_s2, eps); break;
+        case 128: gdp_out_gate_rms_norm_f32<128><<<grid, block, 0, stream>>>(op, gp, nw, dp, q8, out16, H, out_s2, eps); break;
         default:  GGML_ABORT("unsupported gdp_out V=%lld", (long long) V);
     }
 }

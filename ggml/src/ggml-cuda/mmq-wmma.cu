@@ -794,7 +794,12 @@ static bool mmqw_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         }
         return true;
     }
-    if (big) { MMQW_LAUNCH32(128, 128, 64, 2, 4, 1, 1); } else { MMQW_LAUNCH32(64, 128, 64, 2, 2, 1, 1); }
+    const half * x16 = ggml_cuda_f16_side_find(ctx, src1);
+    if (x16 != nullptr) {
+        if (big) { MMQW_LAUNCH16(128, 128, 64, 2, 4, 1, 1); } else { MMQW_LAUNCH16(64, 128, 64, 2, 2, 1, 1); }
+    } else {
+        if (big) { MMQW_LAUNCH32(128, 128, 64, 2, 4, 1, 1); } else { MMQW_LAUNCH32(64, 128, 64, 2, 2, 1, 1); }
+    }
 #undef MMQW_LAUNCH16
 #undef MMQW_LAUNCH32
     return true;
