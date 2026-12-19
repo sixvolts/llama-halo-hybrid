@@ -948,7 +948,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // float4 loads: rows of q / k / v and the state 16-byte aligned
     auto al16 = [](const void * p) { return ((uintptr_t) p) % 16 == 0; };
     const bool aligned = al16(q_d) && al16(k_d) && al16(v_d) && al16(s_d) && al16(dst_d) && al16(state_d) &&
-        sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 && sv3 % 4 == 0 &&
+        sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sk1 % 4 == 0 && sk2 % 4 == 0 && sk3 % 4 == 0 &&
+        sv1 % 4 == 0 && sv2 % 4 == 0 && sv3 % 4 == 0 &&
         state_row_stride % 4 == 0 && state_slot_stride % 4 == 0;
     // the scan keeps a state slice in dynamic LDS (~60 KB at S_k = 128): parts whose opt-in limit is smaller (NVIDIA
     // Pascal, 48 KB) keep the token loop
@@ -969,7 +970,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // sequences by the token count they scan, so a split-off tail is only right for one sequence
     static const bool gdn_bf16 = ggml_env_flag("GGML_CUDA_GDN_BF16", true);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (gdn_bf16 && !kda && qg_stride == 1 && S_k == 128 && (S_v == 64 || S_v == 128) && aligned && (n_tail == 0 || n_seqs == 1) && (state_idx == nullptr || n_seqs == 1) &&
+    if (gdn_bf16 && !kda && qg_stride >= 1 && (n_tokens - n_tail) % qg_stride == 0 &&
+            S_k == 128 && (S_v == 64 || S_v == 128) && aligned && (n_tail == 0 || n_seqs == 1) && (state_idx == nullptr || n_seqs == 1) &&
             (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) &&
             !gdn_chunked_disabled() && n_tokens >= gdn_chunked_min_tokens() && n_tokens - n_tail >= GDN_CH_C) {
         const int64_t n_main = n_tokens - n_tail;
@@ -991,10 +993,11 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 return;
             }
             const int64_t t0 = n_main;
-            launch_gated_delta_net<false, true>(q_d + t0 * sq2, k_d + t0 * sk2, v_d + t0 * sv2, g_d + t0 * sg2, b_d + t0 * sb2,
+            const int64_t qg0 = t0 / qg_stride;
+            launch_gated_delta_net<false, true>(q_d + qg0 * sq2, k_d + t0 * sk2, v_d + t0 * sv2, g_d + qg0 * sg2, b_d + t0 * sb2,
                 state_main, dst_d + t0 * S_v * H, state_d,
                 S_k, S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, step_stride, 1, nullptr, 0, attn_seq_stride, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, step_stride, qg_stride, nullptr, 0, attn_seq_stride, stream);
             return;
         }
     }

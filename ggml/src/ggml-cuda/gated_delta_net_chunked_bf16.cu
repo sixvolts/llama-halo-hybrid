@@ -222,7 +222,7 @@ gdn_bf16_kkt_cuda(
         const float * __restrict__ beta,    // [1, H, T, N] fp32
         unsigned short * __restrict__ A_sc, // [n_chunks][H][n_seqs][64][64] bf16
         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
-        int64_t sq1, int64_t sq2, int64_t sq3)
+        int64_t sk1, int64_t sk2, int64_t sk3, int qg_stride, int64_t n_g_tokens)
 {
     __shared__ gdn_bf16_kkt_smem s;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -234,8 +234,8 @@ gdn_bf16_kkt_cuda(
     const int rows = min(GDN_BF16_BT, (int) n_tokens - c0);
     const int lim = rows - 1;
 
-    const float * kp = k + (int64_t) nq * sq3 + (int64_t) c0 * sq2 + (int64_t) hg * sq1;
-    const unsigned krow = (unsigned) sq2;   // token stride, in float elements (permuted-safe)
+    const float * kp = k + (int64_t) nq * sk3 + (int64_t) c0 * sk2 + (int64_t) hg * sk1;
+    const unsigned krow = (unsigned) sk2;   // token stride, in float elements (permuted-safe)
 
     // ---- zero the parts no store ever reaches: the upper tiles of A and the TMP slack ----
     for (int i = tid; i < GDN_BF16_BT * GDN_BF16_AP / 8; i += GDN_BF16_KKT_NTHR)
@@ -265,10 +265,17 @@ gdn_bf16_kkt_cuda(
 
         // ---- per-head gate and beta for this chunk (flat cumsum on the padding) -------------
         if (tid < GDN_BF16_BT) {
-            const int64_t o = ((int64_t) nq * n_tokens + c0 + (int64_t) min(tid, rows - 1)) * H + hv;
             if (tid < rows) {
-                s.gb[tid] = g[o];
+                const int step = c0 + tid;
+                const int64_t o = ((int64_t) nq * n_tokens + step) * H + hv;
                 s.bt[tid] = beta[o];
+                if (qg_stride == 1) {
+                    s.gb[tid] = g[o];
+                } else if (step % qg_stride == 0) {
+                    s.gb[tid] = g[((int64_t) nq * n_g_tokens + step / qg_stride) * H + hv];
+                } else {
+                    s.gb[tid] = 0.0f;
+                }
             } else {
                 s.gb[tid] = 0.0f;
                 s.bt[tid] = 0.0f;
@@ -434,9 +441,11 @@ gdn_bf16_scan_cuda(
         const unsigned short * __restrict__ A_sc,   // [n_chunks][H][n_seqs][64][64] bf16
         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sk1, int64_t sk2, int64_t sk3,
         int64_t sv1, int64_t sv2, int64_t sv3,
         const uint3 neqk1_magic, const uint3 rq3_magic,
-        float scale, int64_t state_seq_stride, int64_t VD)
+        float scale, int64_t state_seq_stride, int64_t VD,
+        int qg_stride, int64_t n_g_tokens)
 {
     __shared__ gdn_bf16_scan_smem s;
     const int tid = threadIdx.x;
@@ -488,7 +497,7 @@ gdn_bf16_scan_cuda(
 #define GDN_BF16_KRU (2 * GDN_BF16_NW)
 #define GDN_BF16_VRU (4 * GDN_BF16_NW)
     GDN_BF16_PFV_T kb[GDN_BF16_NKB], vb[GDN_BF16_NVB];
-    const unsigned krs = (unsigned) sq2, vrs = (unsigned) sv2;   // token strides (permuted-safe)
+    const unsigned krs = (unsigned) sk2, vrs = (unsigned) sv2;   // token strides (permuted-safe)
     unsigned koff0[GDN_BF16_NKB], voff0[GDN_BF16_NVB];
     {
         _Pragma("unroll") for (int u = 0; u < GDN_BF16_NKB; ++u)
@@ -499,7 +508,7 @@ gdn_bf16_scan_cuda(
     // the chunk-uniform half: clamp the row reads to the last real token
 #define GDN_BF16_PFBASE(CH)                                                                       \
         const int pc0_ = (CH) * GDN_BF16_BT, prl_ = min(GDN_BF16_BT, (int) n_tokens - pc0_) - 1;  \
-        const float * kb_ = k + (int64_t) iq3 * sq3 + (int64_t) pc0_ * sq2 + hq * sq1;            \
+        const float * kb_ = k + (int64_t) iq3 * sk3 + (int64_t) pc0_ * sk2 + hq * sk1;            \
         const float * vb_ = v + (int64_t) nq * sv3 + (int64_t) pc0_ * sv2 + (int64_t) h * sv1 + v0; \
         const unsigned kcl = (unsigned) prl_ * krs + (unsigned) kc;                               \
         const unsigned vcl = (unsigned) prl_ * vrs + (unsigned) vc;
@@ -542,7 +551,8 @@ gdn_bf16_scan_cuda(
         const unsigned short * ag = A_sc + ((int64_t) c0 * H + h) * GDN_BF16_BT
                                         + (int64_t) nq * ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT) * (GDN_BF16_BT * GDN_BF16_BT * H); // halo-hybrid: a sequence spans all its chunks (was one chunk: seq 1 overwrote seq 0)
         const size_t ars = (size_t) H * GDN_BF16_BT;
-        const float * qg = q + (int64_t) iq3 * sq3 + (int64_t) c0 * sq2 + hq * sq1;
+        const int q_base_idx = (qg_stride == 1) ? c0 : (c0 / qg_stride);
+        const float * qg = q + (int64_t) iq3 * sq3 + (int64_t) q_base_idx * sq2 + hq * sq1;
         const size_t qrs = (size_t) sq2;   // token stride of q (permuted-safe)
         const float * gbase = g + ((int64_t) nq * n_tokens + c0) * H + h;
         const float * bbase = beta + ((int64_t) nq * n_tokens + c0) * H + h;
@@ -551,9 +561,16 @@ gdn_bf16_scan_cuda(
         // ---- gates: chunk-local inclusive cumsum, then ge/gv/rs/bt (flat on padding) --------
         if (tid < GDN_BF16_BT) {
             if (tid < nval) {
+                const int step = c0 + tid;
                 s.bt[tid] = bbase[(int64_t) tid * H];
                 s.gcs[tid] = 0.0f;   // placeholder; filled by the cumsum
-                s.ge[tid] = gbase[(int64_t) tid * H];
+                if (qg_stride == 1) {
+                    s.ge[tid] = gbase[(int64_t) tid * H];
+                } else if (step % qg_stride == 0) {
+                    s.ge[tid] = g[((int64_t) nq * n_g_tokens + step / qg_stride) * H + h];
+                } else {
+                    s.ge[tid] = 0.0f;
+                }
             } else {
                 s.bt[tid] = 0.0f;
                 s.ge[tid] = 0.0f;
@@ -614,12 +631,17 @@ gdn_bf16_scan_cuda(
 #define pSnf(i, ko) gdn_fragO(sb, oSn[i] + (ko) * 2u)
 #define pkmf(ko)    gdn_fragO(sb, okm + (ko) * 2u)
 #define pknf(i, ko) gdn_fragO(sb, okn[i] + (ko) * 2u)
-            const unsigned qo = gdn_rowGo((unsigned) qrs, mt * 16, lim, lane);
+            const int r_q = mt * 16 + lo;
+            const bool q_live = (qg_stride == 1) || (r_q <= lim && (c0 + r_q) % qg_stride == qg_stride - 1);
+            const unsigned qo = (qg_stride == 1)
+                ? gdn_rowGo((unsigned) qrs, mt * 16, lim, lane)
+                : (unsigned) (((c0 + (r_q < lim ? r_q : lim)) / qg_stride) - q_base_idx) * (unsigned) qrs + 4u * (unsigned) (lane >> 4);
 #define pqf(ko) gdn_fragGo32(qg, qo + (ko))
 #pragma unroll
             for (int sk = 0; sk < GDN_BF16_KD / 16; ++sk) {
                 const int ko = sk * 16;
                 gdn_v8bf ak = pkmf(ko), aq = pqf(ko);
+                if (!q_live) aq = (gdn_v8bf) {};
 #pragma unroll
                 for (int i = 0; i < GDN_BF16_NTV; ++i) {
                     gdn_v8bf b = pSnf(i, ko);
@@ -862,14 +884,16 @@ template <int HG_RATIO>
 __global__ static void gdn_bf16_kkt_cuda(
         const float * __restrict__ k, const float * __restrict__ g, const float * __restrict__ beta,
         unsigned short * __restrict__ A_sc, int64_t H, int64_t H_k, int64_t n_tokens,
-        int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3) { NO_DEVICE_CODE; }
+        int64_t n_seqs, int64_t sk1, int64_t sk2, int64_t sk3, int qg_stride, int64_t n_g_tokens) { NO_DEVICE_CODE; }
 __global__ static void gdn_bf16_scan_cuda(
         const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ g, const float * __restrict__ beta, const float * __restrict__ state_in,
         float * __restrict__ attn_out, float * __restrict__ state_out,
         const unsigned short * __restrict__ A_sc, int64_t H, int64_t H_k, int64_t n_tokens,
-        int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
-        uint3 neqk1_magic, uint3 rq3_magic, float scale, int64_t state_seq_stride, int64_t VD) { NO_DEVICE_CODE; }
+        int64_t n_seqs, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sk1, int64_t sk2, int64_t sk3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        uint3 neqk1_magic, uint3 rq3_magic, float scale, int64_t state_seq_stride, int64_t VD,
+        int qg_stride, int64_t n_g_tokens) { NO_DEVICE_CODE; }
 
 #endif // defined(RDNA4)
 
@@ -880,13 +904,13 @@ template <int HG_RATIO>
 static bool launch_gdn_bf16_kkt(
         const float * k_d, const float * g_d, const float * b_d, unsigned short * A_sc,
         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
-        int64_t sq1, int64_t sq2, int64_t sq3, cudaStream_t stream) {
+        int64_t sk1, int64_t sk2, int64_t sk3, int qg_stride, int64_t n_g_tokens, cudaStream_t stream) {
     const int n_chunks = (int) ((n_tokens + GDN_BF16_BT - 1) / GDN_BF16_BT);
     const dim3 grid((unsigned) H_k, (unsigned) n_chunks, (unsigned) n_seqs);
     const dim3 block(GDN_BF16_KKT_NTHR);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
     return ggml_cuda_kernel_launch_try(gdn_bf16_kkt_cuda<HG_RATIO>, launch_params,
-        k_d, g_d, b_d, A_sc, H, H_k, n_tokens, n_seqs, sq1, sq2, sq3);
+        k_d, g_d, b_d, A_sc, H, H_k, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens);
 }
 
 static bool launch_gdn_bf16_scan(
@@ -895,9 +919,11 @@ static bool launch_gdn_bf16_scan(
         float * dst_d, float * state_d, const unsigned short * A_sc,
         int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sk1, int64_t sk2, int64_t sk3,
         int64_t sv1, int64_t sv2, int64_t sv3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_seq_stride, int64_t VD, cudaStream_t stream) {
+        float scale, int64_t state_seq_stride, int64_t VD,
+        int qg_stride, int64_t n_g_tokens, cudaStream_t stream) {
     const dim3 grid((unsigned) (VD / GDN_BF16_BV), (unsigned) H, (unsigned) n_seqs);
     const dim3 block(GDN_BF16_NTHR);
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
@@ -905,8 +931,8 @@ static bool launch_gdn_bf16_scan(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
     return ggml_cuda_kernel_launch_try(gdn_bf16_scan_cuda, launch_params,
         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc,
-        H, H_k, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-        neqk1_magic, rq3_magic, scale, state_seq_stride, VD);
+        H, H_k, n_tokens, n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3,
+        neqk1_magic, rq3_magic, scale, state_seq_stride, VD, qg_stride, n_g_tokens);
 }
 
 bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext, int64_t n_tokens_limit, const float * s_d_ext) {
@@ -950,9 +976,15 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx, 
     const int64_t sq1 = nbq1 / sizeof(float);
     const int64_t sq2 = nbq2 / sizeof(float);
     const int64_t sq3 = nbq3 / sizeof(float);
+    const int64_t sk1 = nbk1 / sizeof(float);
+    const int64_t sk2 = nbk2 / sizeof(float);
+    const int64_t sk3 = nbk3 / sizeof(float);
     const int64_t sv1 = nbv1 / sizeof(float);
     const int64_t sv2 = nbv2 / sizeof(float);
     const int64_t sv3 = nbv3 / sizeof(float);
+    const int     qg_stride  = (int) (nev2 / neq2);
+    const int64_t n_g_tokens = neq2;
+    GGML_ASSERT(qg_stride >= 1 && neq2 * qg_stride == nev2 && src_g->ne[2] == neq2);
 
     const float scale = 1.0f / sqrtf((float) S_k);
     const int64_t state_seq_stride = H * S_k * S_v;
@@ -968,17 +1000,17 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx, 
 
     const int64_t hg_ratio = H / neqk1;
     switch (hg_ratio) {
-        case 1:  if (!launch_gdn_bf16_kkt<1>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream)) return false; break;
-        case 2:  if (!launch_gdn_bf16_kkt<2>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream)) return false; break;
-        case 3:  if (!launch_gdn_bf16_kkt<3>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream)) return false; break;
-        case 4:  if (!launch_gdn_bf16_kkt<4>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream)) return false; break;
-        case 6:  if (!launch_gdn_bf16_kkt<6>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream)) return false; break;
-        case 8:  if (!launch_gdn_bf16_kkt<8>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, stream)) return false; break;
+        case 1:  if (!launch_gdn_bf16_kkt<1>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens, stream)) return false; break;
+        case 2:  if (!launch_gdn_bf16_kkt<2>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens, stream)) return false; break;
+        case 3:  if (!launch_gdn_bf16_kkt<3>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens, stream)) return false; break;
+        case 4:  if (!launch_gdn_bf16_kkt<4>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens, stream)) return false; break;
+        case 6:  if (!launch_gdn_bf16_kkt<6>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens, stream)) return false; break;
+        case 8:  if (!launch_gdn_bf16_kkt<8>(k_d, g_d, b_d, A_sc.get(), H, neqk1, n_tokens, n_seqs, sk1, sk2, sk3, qg_stride, n_g_tokens, stream)) return false; break;
         default: return false; // halo-hybrid: other GQA ratios keep the fp32 path (was an abort)
     }
     return launch_gdn_bf16_scan(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc.get(),
-        H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, neqk1, rq3,
-        scale, state_seq_stride, S_v, stream);
+        H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, neqk1, rq3,
+        scale, state_seq_stride, S_v, qg_stride, n_g_tokens, stream);
 }
 
 #endif // GGML_USE_HIP && __HIP_PLATFORM_AMD__
