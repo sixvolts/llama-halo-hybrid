@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-env.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -349,8 +350,64 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
-    auto * mask = build_indexer_mask(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
+    auto * indices = build_indexer_top_k(inp, x, il);
+    const float kq_scale = 1.0f/sqrtf(n_embd_head_k);
+    if (!indices) {
+        return build_attn(inp->get_attn(), l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, il, nullptr);
+    }
+
+    auto * attn = inp->get_attn();
+    const auto * mctx_cur = attn->mctx;
+    ggml_tensor * raw_mask = attn->get_kq_mask();
+
+    // Decode fast path: gather the top-k K/V rows directly when the cache is wide enough, so decode attention
+    // scales as O(indexer_top_k) instead of O(n_kv) and avoids materialising the dense mask.
+    if (!cparams.training && raw_mask->type == GGML_TYPE_F16) {
+        const ggml_backend_dev_t dev_attn = model.dev_layer(il);
+        const bool igpu = dev_attn != nullptr && ggml_backend_dev_type(dev_attn) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        const int64_t width_qsa = indices->ne[0];
+        ggml_tensor * k_probe = mctx_cur->get_k(ctx0, il);
+        ggml_tensor * v_probe = mctx_cur->get_v(ctx0, il);
+        if (v_probe->nb[1] <= v_probe->nb[2] && attn_top_k_gather_n_sel(k_probe->ne[2], width_qsa, igpu) == width_qsa) {
+            if (attn->self_k_rot) {
+                q = llama_mul_mat_hadamard(ctx0, q, attn->self_k_rot);
+                k = llama_mul_mat_hadamard(ctx0, k, attn->self_k_rot);
+            }
+            if (attn->self_v_rot) {
+                v = llama_mul_mat_hadamard(ctx0, v, attn->self_v_rot);
+            }
+            ggml_build_forward_expand(gf, q);
+            ggml_build_forward_expand(gf, v);
+            ggml_build_forward_expand(gf, k);
+            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k, attn->get_k_idxs(), il));
+            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v, attn->get_v_idxs(), il));
+            ggml_tensor * cur = build_attn_top_k_gather(raw_mask, k_probe, v_probe, q, indices, width_qsa, kq_scale, il);
+            cb(cur, "kqv_out", il);
+            if (attn->self_v_rot) {
+                cur = llama_mul_mat_hadamard(ctx0, cur, attn->self_v_rot);
+            }
+            return build_lora_mm(l.wo, cur);
+        }
+    }
+
+    // Expand indices before the mask build so FILL, FILL, SET_ROWS, ADD_INPLACE land consecutively for qsa-mask fusion.
+    ggml_build_forward_expand(gf, indices);
+    ggml_tensor * kq_mask_all = ggml_fill(ctx0, raw_mask, -INFINITY);
+    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
+            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, indices, indices->ne[0], indices->ne[1], indices->ne[3], 1,
+            indices->nb[1], indices->nb[2], indices->ne[3]*indices->nb[3], 0);
+    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+    zeros = ggml_fill(ctx0, zeros, 0.0f);
+    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k,
+            kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3],
+            kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+    ggml_tensor * mask = ggml_add_inplace(ctx0, kq_mask_top_k, raw_mask);
+
+    static const bool sparse_fa = ggml_env_flag("LLAMA_QSA_SPARSE_FA", true);
+    const int64_t n_kv_max = sparse_fa ? indices->ne[0] : 0;
+    return build_attn(attn, l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, il, mask, n_kv_max);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -378,7 +435,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
@@ -408,19 +465,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(indices, "indexer_top_k", il);
-
-    ggml_tensor * kq_mask_all = ggml_fill(ctx0, mask, -INFINITY);
-    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
-            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
-    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, indices, indices->ne[0], indices->ne[1], indices->ne[3], 1,
-            indices->nb[1], indices->nb[2], indices->ne[3]*indices->nb[3], 0);
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
-    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k,
-            kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3],
-            kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
-    return ggml_add(ctx0, kq_mask_top_k, mask);
+    return indices;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {

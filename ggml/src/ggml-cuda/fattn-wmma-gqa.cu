@@ -30,10 +30,7 @@ typedef __attribute__((ext_vector_type(16))) _Float16 fgqa_frag_t;
 namespace {
 
 constexpr int kD       = 256;
-constexpr int kGqa     = 12;               // query heads per KV head
 constexpr int kQueries = 4;                // queries per block
-constexpr int kRows    = kQueries * kGqa;  // 48
-constexpr int kRB      = kRows / 16;       // 3 row blocks
 constexpr int kKeys    = 16;               // cells per key tile
 constexpr int kKSteps  = kD / 16;          // 16
 constexpr int kKStepsW = kKSteps / 2;      // S waves split D in two halves
@@ -42,7 +39,6 @@ constexpr int kVtStride = kKeys + 8;       // v_lds (V^T) row pitch (halves)
 constexpr int kSStride = 17;               // s_lds row pitch (floats)
 constexpr int kKRegs   = (kKeys * (kD / 8)) / 256;   // 2 uint4 of K per thread per tile
 constexpr int kVRegs   = (kKeys * kD) / (256 * 8);   // 2 uint4 of V per thread per tile
-static_assert(kRows % 16 == 0, "row blocks");
 static_assert(kKSteps == 2 * 8, "8 waves own two 16-dim O tiles each");
 
 static __device__ __forceinline__ fgqa_v8f fgqa_wmma(const fgqa_frag_t a, const fgqa_frag_t b, const fgqa_v8f c) {
@@ -104,10 +100,11 @@ static __device__ __forceinline__ void fgqa_sync_lds() {
 } // namespace
 
 // grid: (ceil(n_q / 4), n_kv_heads); 256 threads = 8 waves
+// kGqa: query heads per KV head (12 -> 48 rows / 3 RB; 16 -> 64 rows / 4 RB, exact 32 KB LDS)
 // MB: the lists and the rows' mask values at their entries come from ggml_cuda_qsa_mask_lists (vals); mask is unused
-template <bool MB>
+template <int kGqa, bool MB>
 __launch_bounds__(256, 2)
-static __global__ void flash_attn_wmma_gqa12(
+static __global__ void flash_attn_wmma_gqa(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const half * __restrict__ mask, const int32_t * __restrict__ lists, const half * __restrict__ vals,
         float * __restrict__ dst, const float scale, const int n_q, const int list_stride,
@@ -115,6 +112,10 @@ static __global__ void flash_attn_wmma_gqa12(
         const int64_t nbv1, const int64_t nbv2, const int64_t s31, const int64_t nbd1, const int64_t nbd2,
         const float * __restrict__ gate, const int64_t gate_s, const int64_t gate_hs, half * __restrict__ d16) {
 #if defined(AMD_WMMA_AVAILABLE)
+    constexpr int kRows = kQueries * kGqa;
+    constexpr int kRB   = kRows / 16;
+    static_assert(kRows % 16 == 0 && 2 * kRB <= 8, "row blocks");
+
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
     const int wave    = tid >> 5;
@@ -129,7 +130,7 @@ static __global__ void flash_attn_wmma_gqa12(
     const int       count = list[0];
     list += 1;
 
-    // row (rb, r) -> query rr / 12, head rr % 12 of this KV head, rr = rb*16 + r
+    // row (rb, r) -> query rr / kGqa, head rr % kGqa of this KV head, rr = rb*16 + r
     const auto row_query = [&](int rb, int r) { return q0 + (rb * 16 + r) / kGqa; };
     const auto row_head  = [&](int rb, int r) { return kv_head * kGqa + (rb * 16 + r) % kGqa; };
 
@@ -137,8 +138,9 @@ static __global__ void flash_attn_wmma_gqa12(
     __shared__ __attribute__((aligned(16))) half  v_lds[kD * kVtStride];
     __shared__ __attribute__((aligned(16))) float s_lds[2][kRB][16][kSStride];
     __shared__ __attribute__((aligned(16))) half  p_lds[kRows][kKeys + 8];
-    __shared__ float row_sum[kRows];
+    // row_scale is dead after the tile loop; reusing it for row_sum keeps kGqa=16 at exactly 32,768 B LDS (2 WG/WGP)
     __shared__ float row_scale[kRows];
+    float * row_sum = row_scale;
 
     // S: waves 0..5 = 3 row blocks x 2 halves of D
     const int s_rb = wave % kRB;
@@ -501,7 +503,7 @@ static bool fa_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
     if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
             dst->type != GGML_TYPE_F32 || Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
-            K->ne[2] == 0 || Q->ne[2] != kGqa * K->ne[2] || V->ne[2] != K->ne[2] || Q->ne[1] < 64 ||
+            K->ne[2] == 0 || (Q->ne[2] != 12 * K->ne[2] && Q->ne[2] != 16 * K->ne[2]) || V->ne[2] != K->ne[2] || Q->ne[1] < 64 ||
             Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[3] != 1 || mask->ne[2] != 1 ||
             mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || n_kv_max <= 0 ||
             max_bias != 0.0f || logit_softcap != 0.0f) {
@@ -540,11 +542,19 @@ static void fa_gqa12_launch(ggml_backend_cuda_context & ctx, const ggml_tensor *
         }
     }
     const dim3 grid((n_q + kQueries - 1) / kQueries, (unsigned) K->ne[2], 1);
+    const int  gqa = (int) (Q->ne[2] / K->ne[2]);
     if (skip != nullptr) {
-        flash_attn_wmma_gqa12<true><<<grid, 256, 0, stream>>>(
-            (const char *) Q->data, (const char *) K->data, (const char *) V->data, nullptr, skip->lists, skip->vals,
-            out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
-            0, nbo1, nbo2, gate, gate_s, gate_hs, d16);
+        if (gqa == 16) {
+            flash_attn_wmma_gqa<16, true><<<grid, 256, 0, stream>>>(
+                (const char *) Q->data, (const char *) K->data, (const char *) V->data, nullptr, skip->lists, skip->vals,
+                out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
+                0, nbo1, nbo2, gate, gate_s, gate_hs, d16);
+        } else {
+            flash_attn_wmma_gqa<12, true><<<grid, 256, 0, stream>>>(
+                (const char *) Q->data, (const char *) K->data, (const char *) V->data, nullptr, skip->lists, skip->vals,
+                out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
+                0, nbo1, nbo2, gate, gate_s, gate_hs, d16);
+        }
         skip->mask   = nullptr;   // keep skip->buf / skip->buf_cap allocated for reuse
         skip->lists  = nullptr;
         skip->vals   = nullptr;
@@ -553,10 +563,17 @@ static void fa_gqa12_launch(ggml_backend_cuda_context & ctx, const ggml_tensor *
     } else {
         ggml_cuda_pool_alloc<int32_t> lists(ctx.pool(), size_t(groups) * (cap + 1));
         ggml_cuda_flash_attn_ext_compact_mask(mask, lists.get(), cap, kQueries, stream);
-        flash_attn_wmma_gqa12<false><<<grid, 256, 0, stream>>>(
-            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, lists.get(),
-            nullptr, out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
-            mask->nb[1] / (int64_t) sizeof(half), nbo1, nbo2, gate, gate_s, gate_hs, d16);
+        if (gqa == 16) {
+            flash_attn_wmma_gqa<16, false><<<grid, 256, 0, stream>>>(
+                (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, lists.get(),
+                nullptr, out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
+                mask->nb[1] / (int64_t) sizeof(half), nbo1, nbo2, gate, gate_s, gate_hs, d16);
+        } else {
+            flash_attn_wmma_gqa<12, false><<<grid, 256, 0, stream>>>(
+                (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, lists.get(),
+                nullptr, out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
+                mask->nb[1] / (int64_t) sizeof(half), nbo1, nbo2, gate, gate_s, gate_hs, d16);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

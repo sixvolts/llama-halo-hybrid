@@ -3122,7 +3122,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+            int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot) {
@@ -3186,11 +3187,11 @@ ggml_tensor * llm_graph_context::build_attn(
             // grew with the window (an MTP draft ubatch at a 134K window ran out of memory on a full card)
             ggml_tensor * m_r = ggml_view_2d(ctx0, kq_mask, nk, nt, kq_mask->nb[1],
                     r.a*kq_mask->nb[0] + r.t0*kq_mask->nb[1]);
-            ggml_tensor * o_r = build_attn_mha(q_r, k_r, v_r, nullptr, m_r, sinks, v_mla, 0, kq_scale, il);
+            ggml_tensor * o_r = build_attn_mha(q_r, k_r, v_r, nullptr, m_r, sinks, v_mla, n_kv_max, kq_scale, il);
             cur = cur ? ggml_concat(ctx0, cur, o_r, 1) : o_r;
         }
     } else {
-        cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, n_kv_max, kq_scale, il);
     }
     cb(cur, "kqv_out", il);
 
