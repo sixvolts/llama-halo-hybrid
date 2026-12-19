@@ -598,6 +598,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_MXFP4:
                     return 8;
                 default:
                     return 1;
@@ -1300,7 +1301,6 @@ static void mul_mat_vec_q_moe_launch(
 // kernel groups the pairs by expert and the GEMV runs one block per (row block, distinct expert), reading the expert's
 // rows once and applying them to every token that routed to it.
 #define MMVQ_GRP_MAX_PAIRS 256 // n_tokens * n_expert_used
-#define MMVQ_GRP_MAX_COLS  MMVQ_MAX_BATCH_SIZE
 
 // grp: [0] = number of distinct experts D, then D records of (2 + max_cols) ints: expert, count, count x (token << 16 | slot)
 // in token-major pair order (the first token's experts first). A token never routes to one expert twice, so count <=
@@ -1498,6 +1498,173 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     }
 }
 
+// halo-hybrid: multi-wave grouped MoE GEMV specialized for MXFP4 (1 row per wave, 4 waves per block):
+// keeps tmp[c_max_cols] 1D (zero VGPR spill up to 12 cols), gives RDNA4/3.5 full 4-wave WG occupancy,
+// shares y[] in SGPRs/L1 across all 4 waves, and takes a uniform scalar fast path when cnt == 1.
+template <int c_max_cols, bool has_fusion>
+static __global__ void mul_mat_vec_q_moe_grouped_mxfp4(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * grp_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+        float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT grp = grp_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk  = ggml_cuda_type_traits<GGML_TYPE_MXFP4>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<GGML_TYPE_MXFP4>::qi;
+    constexpr int vdr = get_vdr_mmvq(GGML_TYPE_MXFP4);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    ggml_cuda_pdl_sync();
+
+    const int d = blockIdx.y;
+    if (d >= grp[0]) {
+        return;
+    }
+    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= nrows_x) {
+        return;
+    }
+
+    bool use_gate = false;
+    const void  * vgate      = nullptr;
+    const float * x_bias     = nullptr;
+    const float * gate_bias  = nullptr;
+    ggml_glu_op   active_glu = GGML_GLU_OP_SWIGLU;
+    float         glu_limit  = 0.0f;
+
+    if constexpr (has_fusion) {
+        use_gate   = fusion.gate != nullptr;
+        vgate      = fusion.gate;
+        x_bias     = (const float *) fusion.x_bias;
+        gate_bias  = (const float *) fusion.gate_bias;
+        active_glu = fusion.glu_op;
+        glu_limit  = fusion.glu_limit;
+    }
+
+    const int32_t * rec      = grp + 1 + d*(2 + c_max_cols);
+    const uint32_t channel_x = rec[0];
+    const int      cnt       = rec[1];
+    const int blocks_per_row_x = ncols_x / qk;
+    const int kbx_offset       = channel_x*stride_channel_x + row*stride_row_x;
+
+    auto apply_epilogue = [&](float result, float gate_val) -> float {
+        if constexpr (has_fusion) {
+            const uint32_t bias_idx = channel_x*stride_channel_dst + row;
+            if (x_bias) {
+                result += x_bias[bias_idx];
+            }
+            if (use_gate) {
+                if (gate_bias) {
+                    gate_val += gate_bias[bias_idx];
+                }
+                switch (active_glu) {
+                    case GGML_GLU_OP_SWIGLU:
+                        result *= ggml_cuda_op_silu_single(gate_val);
+                        break;
+                    case GGML_GLU_OP_GEGLU:
+                        result *= ggml_cuda_op_gelu_single(gate_val);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_OAI:
+                        result = ggml_cuda_op_swiglu_oai_single(gate_val, result);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_CLAMP:
+                        result = ggml_cuda_op_swiglu_clamp_single(gate_val, result, glu_limit);
+                        break;
+                    default:
+                        result = result * gate_val;
+                        break;
+                }
+            }
+        } else {
+            GGML_UNUSED_VARS(gate_val);
+        }
+        return result;
+    };
+
+    if (cnt == 1) {
+        const int      pk      = rec[2];
+        const uint32_t tok     = pk >> 16;
+        const uint32_t slt     = pk & 0xFFFF;
+        const block_q8_1 * y0  = ((const block_q8_1 *) vy) + fastmodulo(slt, nchannels_y)*stride_channel_y + tok*stride_col_y;
+        const uint32_t dst_off = slt*stride_channel_dst + tok*stride_col_dst;
+
+        float acc = 0.0f;
+        float acc_gate = 0.0f;
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (threadIdx.x % (qi/vdr));
+            acc += vec_dot_mxfp4_q8_1(vx, &y0[kby], kbx_offset + kbx, kqs);
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    acc_gate += vec_dot_mxfp4_q8_1(vgate, &y0[kby], kbx_offset + kbx, kqs);
+                }
+            }
+        }
+        ggml_cuda_pdl_lc();
+        acc = warp_reduce_sum<warp_size>(acc);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                acc_gate = warp_reduce_sum<warp_size>(acc_gate);
+            }
+        }
+        if (threadIdx.x == 0) {
+            dst[dst_off + row] = apply_epilogue(acc, acc_gate);
+        }
+        return;
+    }
+
+    const block_q8_1 * y[c_max_cols];
+    uint32_t           dst_off[c_max_cols];
+#pragma unroll
+    for (int j = 0; j < c_max_cols; ++j) {
+        const int      pk  = rec[2 + (j < cnt ? j : 0)];
+        const uint32_t tok = pk >> 16;
+        const uint32_t slt = pk & 0xFFFF;
+        y[j]       = ((const block_q8_1 *) vy) + fastmodulo(slt, nchannels_y)*stride_channel_y + tok*stride_col_y;
+        dst_off[j] = slt*stride_channel_dst + tok*stride_col_dst;
+    }
+
+    float tmp[c_max_cols]      = {0.0f};
+    float tmp_gate[c_max_cols] = {0.0f};
+
+    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+        vec_dot_mxfp4_q8_1_moe_cols<c_max_cols>(vx, y, kbx_offset + kbx, kby, kqs, cnt, tmp);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                vec_dot_mxfp4_q8_1_moe_cols<c_max_cols>(vgate, y, kbx_offset + kbx, kby, kqs, cnt, tmp_gate);
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+
+    for (int j = 0; j < c_max_cols; ++j) {
+        if (j >= cnt) {
+            break;
+        }
+        tmp[j] = warp_reduce_sum<warp_size>(tmp[j]);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                tmp_gate[j] = warp_reduce_sum<warp_size>(tmp_gate[j]);
+            }
+        }
+        if (threadIdx.x == 0) {
+            dst[dst_off[j] + row] = apply_epilogue(tmp[j], tmp_gate[j]);
+        }
+    }
+
+    if constexpr (!has_fusion) {
+        GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit);
+    }
+}
+
 template <ggml_type type, int c_max_cols>
 static void mul_mat_vec_q_moe_grouped_launch_cols(
         const void * vx, const void * vy, const int32_t * grp, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1505,6 +1672,25 @@ static void mul_mat_vec_q_moe_grouped_launch_cols(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const int n_pairs, const int warp_size, cudaStream_t stream) {
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        constexpr int nwarps = 4;
+        const int64_t nblocks_rows = (nrows_x + nwarps - 1) / nwarps;
+        const dim3 block_nums(nblocks_rows, n_pairs);
+        const dim3 block_dims(warp_size, nwarps);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+        if (has_fusion) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped_mxfp4<c_max_cols, true>, launch_params,
+                vx, vy, grp, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped_mxfp4<c_max_cols, false>, launch_params,
+                vx, vy, grp, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst);
+        }
+        return;
+    }
+
     // q5_0: four rows a wave (2026-11-07, gfx1151; its 22-byte blocks take 16-bit loads, more rows keep more in flight):
     // Swift Q8T hybrid in situ at 4 tokens (27 distinct experts) 162 -> 149 us, at 5/6/8 tokens (bench) 286/338/455 ->
     // 254/303/410. q4_K loses at 4 rows (232 -> 247 us), q5_0 at 8 (149 -> 152). q8_0 at 4 rows was 1% faster in a launch but
@@ -1515,7 +1701,6 @@ static void mul_mat_vec_q_moe_grouped_launch_cols(
     const dim3 block_dims(warp_size, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     if (has_fusion) {
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, rows_per_block, c_max_cols, true>, launch_params,
             vx, vy, grp, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
@@ -1543,6 +1728,7 @@ bool ggml_cuda_mmvq_moe_grouped_enabled(ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_MXFP4:
             return true;
         default:
             return false;
@@ -1560,8 +1746,8 @@ static void ggml_cuda_mul_mat_vec_q_moe_grouped(ggml_backend_cuda_context & ctx,
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst, cudaStream_t stream) {
     const int n_pairs  = n_tokens*n_slots;
     // a 6-column instance for 5..6 tokens (q5_0 -5..7% against the 8-column one; the others unchanged)
-    const int max_cols = n_tokens <= 4 ? 4 : n_tokens <= 6 ? 6 : MMVQ_GRP_MAX_COLS;
-    GGML_ASSERT(n_pairs <= MMVQ_GRP_MAX_PAIRS && n_tokens <= MMVQ_GRP_MAX_COLS);
+    const int max_cols = n_tokens <= 4 ? 4 : n_tokens <= 6 ? 6 : MMVQ_MAX_BATCH_SIZE;
+    GGML_ASSERT(n_pairs <= MMVQ_GRP_MAX_PAIRS && n_tokens <= MMVQ_MAX_BATCH_SIZE);
 
     // the persistent table (stream-ordered reuse across launches); the pool only if it could not be allocated
     ggml_cuda_pool_alloc<int32_t> grp_pool(ctx.pool());
@@ -1592,7 +1778,7 @@ static void ggml_cuda_mul_mat_vec_q_moe_grouped(ggml_backend_cuda_context & ctx,
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, \
                 n_pairs, warp_size, stream); \
         } else { \
-            mul_mat_vec_q_moe_grouped_launch_cols<T, MMVQ_GRP_MAX_COLS>(vx, vy, grp, fusion, dst, ncols_x, nchannels_y_fd, nrows_x, \
+            mul_mat_vec_q_moe_grouped_launch_cols<T, MMVQ_MAX_BATCH_SIZE>(vx, vy, grp, fusion, dst, ncols_x, nchannels_y_fd, nrows_x, \
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, \
                 n_pairs, warp_size, stream); \
         } \
@@ -1606,6 +1792,7 @@ static void ggml_cuda_mul_mat_vec_q_moe_grouped(ggml_backend_cuda_context & ctx,
         MMVQ_GRP_CASE(GGML_TYPE_Q4_K)
         MMVQ_GRP_CASE(GGML_TYPE_Q5_K)
         MMVQ_GRP_CASE(GGML_TYPE_Q6_K)
+        MMVQ_GRP_CASE(GGML_TYPE_MXFP4)
         default:
             GGML_ABORT("grouped MoE GEMV: unsupported type %s", ggml_type_name(type));
     }
@@ -2518,7 +2705,14 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
-    if (ids && ncols_dst > 1 && ne03 == 1 && ggml_cuda_mmvq_moe_grouped_enabled(src0->type) &&
+    const int cc_dev = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    // MXFP4 on 512-expert MoE: small verify widths (n<=4..5) hit L3/MALL without grouping kernel bubbles;
+    // RDNA4 (64 MB L3, 640 GB/s) switches to grouped at n>=6 (replacing MMQ), RDNA3.5 (32 MB MALL, 212 GB/s) at n>=5.
+    const int grp_min_cols = (src0->type == GGML_TYPE_MXFP4)
+        ? (GGML_CUDA_CC_IS_RDNA4(cc_dev) ? 6 : 5)
+        : 2;
+
+    if (ids && ncols_dst >= grp_min_cols && ne03 == 1 && ggml_cuda_mmvq_moe_grouped_enabled(src0->type) &&
             ncols_dst*nchannels_dst <= MMVQ_GRP_MAX_PAIRS) {
         ggml_cuda_mul_mat_vec_q_moe_grouped(ctx, src0->data, src0->type, src1_q8_1_d, ids_d, ids, fusion_local, dst_d, ne00, ne01,
             ncols_dst, nchannels_dst, ids_stride, nchannels_y, s01, stride_col_y, stride_col_dst,
@@ -2825,7 +3019,7 @@ void ggml_cuda_mmvq_grp_init(ggml_backend_cuda_context & ctx) {
     if (ctx.mmvq_grp != nullptr) {
         return;
     }
-    const size_t bytes = (1 + (size_t) MMVQ_GRP_MAX_PAIRS*(2 + MMVQ_GRP_MAX_COLS)) * sizeof(int32_t);
+    const size_t bytes = (1 + (size_t) MMVQ_GRP_MAX_PAIRS*(2 + MMVQ_MAX_BATCH_SIZE)) * sizeof(int32_t);
     void * p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
         (void) cudaGetLastError();

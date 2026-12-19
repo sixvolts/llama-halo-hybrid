@@ -5,6 +5,11 @@
 #include <cstdint>
 
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
+#if defined(GGML_USE_HIP)
+    int x32;
+    __builtin_memcpy(&x32, (const uint8_t *) x + 4*i32, sizeof(int));
+    return x32;
+#else
     const uint8_t * x8 = (const uint8_t *) x;
 
     int x32  = x8[4*i32 + 0] <<  0;
@@ -13,6 +18,7 @@ static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32
     x32     |= x8[4*i32 + 3] << 24;
 
     return x32;
+#endif
 }
 
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
@@ -315,6 +321,16 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
     int sumi = 0;
+#if defined(GGML_USE_HIP)
+    uint64_t aux64;
+    __builtin_memcpy(&aux64, bq4->qs + 4*iqs, sizeof(uint64_t));
+    const int2 v0 = get_int_from_table_16((int) (aux64 & 0xFFFFFFFFu), kvalues_mxfp4);
+    const int2 v1 = get_int_from_table_16((int) (aux64 >> 32),         kvalues_mxfp4);
+    sumi = ggml_cuda_dp4a(v0.x, q8[0], sumi);
+    sumi = ggml_cuda_dp4a(v0.y, q8[4], sumi);
+    sumi = ggml_cuda_dp4a(v1.x, q8[1], sumi);
+    sumi = ggml_cuda_dp4a(v1.y, q8[5], sumi);
+#else
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
         const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
@@ -323,9 +339,45 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
+#endif
 
     const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
     return d * sumi;
+}
+
+template <int c_max_cols>
+static __device__ __forceinline__ void vec_dot_mxfp4_q8_1_moe_cols(
+    const void * __restrict__ vbq, const block_q8_1 * const (&y_cols)[c_max_cols],
+    const int kbx, const int kby, const int iqs, const int cnt,
+    float (&tmp)[c_max_cols]) {
+
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+
+#if defined(GGML_USE_HIP)
+    uint64_t aux64;
+    __builtin_memcpy(&aux64, bq4->qs + 4*iqs, sizeof(uint64_t));
+    const int2 v0 = get_int_from_table_16((int) (aux64 & 0xFFFFFFFFu), kvalues_mxfp4);
+    const int2 v1 = get_int_from_table_16((int) (aux64 >> 32),         kvalues_mxfp4);
+#else
+    const int2 v0 = get_int_from_table_16(get_int_b1(bq4->qs, iqs + 0), kvalues_mxfp4);
+    const int2 v1 = get_int_from_table_16(get_int_b1(bq4->qs, iqs + 1), kvalues_mxfp4);
+#endif
+    const float dx = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
+
+#pragma unroll
+    for (int j = 0; j < c_max_cols; ++j) {
+        if (j >= cnt) {
+            break;
+        }
+        const block_q8_1 * bq8_1 = &y_cols[j][kby];
+        const int * q8 = (const int *) bq8_1->qs + iqs;
+        int sumi = 0;
+        sumi = ggml_cuda_dp4a(v0.x, q8[0], sumi);
+        sumi = ggml_cuda_dp4a(v0.y, q8[4], sumi);
+        sumi = ggml_cuda_dp4a(v1.x, q8[1], sumi);
+        sumi = ggml_cuda_dp4a(v1.y, q8[5], sumi);
+        tmp[j] += dx * __low2float(bq8_1->ds) * sumi;
+    }
 }
 
 #define VDR_NVFP4_Q8_1_MMVQ 4
