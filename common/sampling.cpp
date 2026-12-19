@@ -743,6 +743,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sam
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
         // a lazy grammar (tool calls) can switch on at an accepted token: from then on, compare as usual, since
@@ -751,7 +753,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sam
             const llama_token y = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
             common_sampler_accept(gsmpl, y, true);
             result.push_back(y);
-            if (draft[i] != y) {
+            if (draft[i] != y || (llama_vocab_is_eog(vocab, y) && i + 1 < draft.size())) {
                 return result;
             }
             continue;
@@ -772,7 +774,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sam
         if (qx <= 0.0 || llama_get_sampled_token_ith(ctx, idxs[i]) != LLAMA_TOKEN_NULL) {
             common_sampler_accept(gsmpl, y, true);
             result.push_back(y);
-            if (x != y) {
+            if (x != y || (llama_vocab_is_eog(vocab, y) && i + 1 < draft.size())) {
                 return result;
             }
             continue;
@@ -786,15 +788,24 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sam
         if (common_rs_uniform(rng_state) * qx < px) {
             common_sampler_accept(gsmpl, x, true);
             result.push_back(x);
+            if (llama_vocab_is_eog(vocab, x) && i + 1 < draft.size()) {
+                return result;
+            }
             continue;
         }
 
         // rejected: draw from the residual max(0, p - q), renormalised
+        // sort q by token id for O(log |q|) lookup when cur.size is large
+        std::vector<std::pair<llama_token, float>> q_sorted;
+        q_sorted.reserve(q.size());
+        for (const auto & c : q) {
+            q_sorted.emplace_back(c.id, c.p);
+        }
+        std::sort(q_sorted.begin(), q_sorted.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
         auto q_of = [&](llama_token id) -> double {
-            for (const auto & c : q) {
-                if (c.id == id) { return c.p; }
-            }
-            return 0.0;
+            auto it = std::lower_bound(q_sorted.begin(), q_sorted.end(), id,
+                    [](const auto & a, llama_token v) { return a.first < v; });
+            return (it != q_sorted.end() && it->first == id) ? (double) it->second : 0.0;
         };
         double z = 0.0;
         for (size_t k = 0; k < cur.size; ++k) {

@@ -221,12 +221,31 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         if (dv_n > 0 && dv_n < dv_t) {
             ggml_tensor * w_pre = ggml_view_2d(ctx0, model.output, model.output->ne[0], dv_n, model.output->nb[1], 0);
             ggml_tensor * logits = build_lora_mm(w_pre, x);
-            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, dv_t - dv_n, x->ne[1]);
-            pad = ggml_fill_inplace(ctx0, pad, -INFINITY);
-            logits = ggml_concat(ctx0, logits, pad, 0);
-            if (dv_t < n_rows) {
-                ggml_tensor * w_tail = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_rows - dv_t, model.output->nb[1], dv_t * model.output->nb[1]);
-                logits = ggml_concat(ctx0, logits, build_lora_mm(w_tail, x), 0);
+            // halo-hybrid: when the tail is empty (all special tokens lie in [0, dv_n)) and every output sequence
+            // uses backend sampling (no raw-logits D2H copy), emit the compact [dv_n, n_out] logits directly:
+            // skips -INFINITY fill + concat and cuts backend top-k scan by n_rows / dv_n (2.67x on NemoChonk).
+            bool all_backend_sampled = (dv_t == n_rows) && !samplers.empty();
+            if (all_backend_sampled) {
+                for (uint32_t i = 0; i < ubatch.n_tokens && all_backend_sampled; ++i) {
+                    if (!ubatch.output[i]) {
+                        continue;
+                    }
+                    for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                        if (samplers.find(ubatch.seq_id[i][j]) == samplers.end()) {
+                            all_backend_sampled = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!all_backend_sampled) {
+                ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, dv_t - dv_n, x->ne[1]);
+                pad = ggml_fill_inplace(ctx0, pad, -INFINITY);
+                logits = ggml_concat(ctx0, logits, pad, 0);
+                if (dv_t < n_rows) {
+                    ggml_tensor * w_tail = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_rows - dv_t, model.output->nb[1], dv_t * model.output->nb[1]);
+                    logits = ggml_concat(ctx0, logits, build_lora_mm(w_tail, x), 0);
+                }
             }
             res->t_logits = logits;
         } else {

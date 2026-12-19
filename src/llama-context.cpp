@@ -894,7 +894,7 @@ void llama_context::sched_reserve() {
     gf_res_prev_active = nullptr;
     reset_dec_cache(true);
     {
-        const int64_t env_slots = ggml_env_int("LLAMA_DEC_GRAPH_CACHE", 8);
+        const int64_t env_slots = ggml_env_int("LLAMA_DEC_GRAPH_CACHE", 16);
         dec_cache_slots = env_slots <= 0 ? 0u : (uint32_t) std::min<int64_t>(env_slots, DEC_CACHE_MAX_TOKENS);
     }
 
@@ -3031,7 +3031,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             !pipeline_active &&
             ubatch.n_tokens >= 1 && ubatch.n_tokens <= DEC_CACHE_MAX_TOKENS &&
             n_outputs_a > 0 &&
-            (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+            (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
             !(use_lanes && ubatch.n_tokens > 1 && mctx->peek_ubatch(1) && mctx->peek_ubatch(1)->n_tokens > 1);
 
         if (can_dec_cache) {
