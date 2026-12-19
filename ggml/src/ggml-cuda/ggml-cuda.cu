@@ -4134,6 +4134,35 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
+            // halo-hybrid: also absorb an immediately following RMS_NORM -> MUL(norm_w) (e.g. NemoChonk ffn_routed_norm)
+            if (match.experts->ne[0] <= 1024 && match.experts->ne[0] % 4 == 0 &&
+                    ((uintptr_t) match.experts->data % 16) == 0 &&
+                    !(match.dst->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_cuda_fuse_uses1(cgraph, output_idx)) {
+                const int j1 = ggml_cuda_fuse_next(cgraph, output_idx + 1);
+                const int j2 = j1 < cgraph->n_nodes ? ggml_cuda_fuse_next(cgraph, j1 + 1) : cgraph->n_nodes;
+                if (j2 < cgraph->n_nodes &&
+                        cgraph->nodes[j1]->op == GGML_OP_RMS_NORM && cgraph->nodes[j1]->src[0] == match.dst &&
+                        !(cgraph->nodes[j1]->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_cuda_fuse_uses1(cgraph, j1) &&
+                        cgraph->nodes[j2]->op == GGML_OP_MUL && cgraph->nodes[j2]->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(cgraph->nodes[j2])) {
+                    const ggml_tensor * rn  = cgraph->nodes[j1];
+                    ggml_tensor *       mul = cgraph->nodes[j2];
+                    const ggml_tensor * nw  = mul->src[0] == rn ? mul->src[1] : (mul->src[1] == rn ? mul->src[0] : nullptr);
+                    if (nw && nw->type == GGML_TYPE_F32 && ggml_is_contiguous(nw) &&
+                            nw->ne[0] == match.experts->ne[0] && nw->ne[1] == 1 && nw->ne[2] == 1 && nw->ne[3] == 1 &&
+                            ggml_cuda_fuse_views_belong(cgraph, output_idx, j2, { match.dst, rn }) &&
+                            ggml_cuda_fuse_disjoint(mul, match.experts) &&
+                            ggml_cuda_fuse_disjoint(mul, match.weights) &&
+                            ggml_cuda_fuse_disjoint(mul, match.expert_scale) &&
+                            ggml_cuda_fuse_disjoint(mul, nw)) {
+                        float eps = 0.0f;
+                        memcpy(&eps, rn->op_params, sizeof(float));
+                        ggml_cuda_op_moe_weighted_reduction_rms_norm(
+                            *cuda_ctx, match.experts, match.expert_scale, match.weights, nw, eps, mul);
+                        return j2 - i;
+                    }
+                }
+            }
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);

@@ -279,6 +279,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         ggml_tensor * routed_latent = nullptr;
+        bool routed_normed = false;
         if (shortcut && l.ffn_norm) {
             // Submit routed MoE BEFORE GDP/DSA + shared expert so that when ffn_{up,down}_exps live
             // on ROCm1 (APU) and attention/GDP + shared live on ROCm0 (R9700), ggml_backend_sched
@@ -296,6 +297,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il, logits);
+            const bool same_dev_moe = l.ffn_up_exps && l.ffn_up_exps->buffer && l.ffn_routed_norm && l.ffn_routed_norm->buffer &&
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(l.ffn_up_exps->buffer)) ==
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(l.ffn_routed_norm->buffer));
+            if (same_dev_moe) {
+                // Keep ffn_routed_norm immediately after moe_weighted_reduction on same-device MoE layers
+                // so CUDA fuses reduction + RMSNorm + padded q8_side_store into one launch (0 extra VRAM).
+                routed_latent = build_norm(routed_latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+                routed_normed = true;
+            }
             ggml_build_forward_expand(gf, routed_latent);
         }
         cb(cur, "attn_norm", il);
@@ -318,7 +328,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
                 ggml_build_forward_expand(gf, shared);
-                auto * routed = build_norm(routed_latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+                auto * routed = routed_normed ? routed_latent : build_norm(routed_latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
                 cur = ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, routed));
             } else {
                 cur = build_ffn(cur,
