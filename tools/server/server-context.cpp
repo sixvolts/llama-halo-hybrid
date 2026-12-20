@@ -3435,6 +3435,26 @@ private:
             }
         });
 
+        // halo-hybrid: keep multi-slot neural MTP verify batches within MMVQ_MAX_BATCH_SIZE (8) so 3-concurrent
+        // decode runs 3x(1+1)=6 tokens on mmvq + grouped MXFP4 GEMV + q8_side instead of falling off the n=9
+        // cliff into J=16 MMQ (leaving 1- and 2-slot batches untouched).
+        if (spec && generating.size() >= 3 && !drafting.empty()) {
+            const int n_gen = (int) generating.size();
+            const int batch_cap = std::max(1, 8 / n_gen - 1);
+            for (server_slot * slot_p : drafting) {
+                const auto & stypes = slot_p->task->params.speculative.types;
+                const bool has_mtp = std::find(stypes.begin(), stypes.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != stypes.end();
+                const bool has_pl  = std::find(stypes.begin(), stypes.end(), COMMON_SPECULATIVE_TYPE_PROMPT_LOOKUP) != stypes.end();
+                if (has_mtp && !has_pl) {
+                    auto & dp = common_speculative_get_draft_params(spec.get(), slot_p->id);
+                    const int cap = std::max(batch_cap, (int) slot_p->task->params.speculative.draft.n_min);
+                    if (dp.n_max > cap) {
+                        dp.n_max = cap;
+                    }
+                }
+            }
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
