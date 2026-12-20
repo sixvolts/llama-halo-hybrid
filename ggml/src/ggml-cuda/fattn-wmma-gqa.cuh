@@ -12,4 +12,5 @@ bool ggml_cuda_flash_attn_ext_wmma_gqa12_gated(ggml_backend_cuda_context & ctx, 
         ggml_tensor * out, half * d16);
 
 // whether ggml_cuda_flash_attn_ext and the gated form run this kernel for dst (a FLASH_ATTN_EXT)
+bool ggml_cuda_flash_attn_ext_wmma_gqa12_fits(int device, const ggml_tensor * dst);
 bool ggml_cuda_flash_attn_ext_wmma_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);

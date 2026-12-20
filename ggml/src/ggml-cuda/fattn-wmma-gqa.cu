@@ -97,12 +97,39 @@ static __device__ __forceinline__ void fgqa_sync_lds() {
 #endif
 }
 
+struct fgqa_q8_k {
+    uint16_t d_bits;
+    int32_t  q[2]; // 8 int8_t values
+};
+
+struct fgqa_q8_v {
+    uint16_t d_bits;
+    int32_t  q[4]; // 16 int8_t values
+};
+
+struct fgqa_f16_v {
+    uint4 r[kVRegs];
+};
+
+static __device__ __forceinline__ uint2 fgqa_dequant_q8_4(const int32_t w, const float d) {
+    const int8_t q0 = (int8_t) (w);
+    const int8_t q1 = (int8_t) (w >> 8);
+    const int8_t q2 = (int8_t) (w >> 16);
+    const int8_t q3 = (int8_t) (w >> 24);
+    const half2 h01 = __floats2half2_rn(d * float(q0), d * float(q1));
+    const half2 h23 = __floats2half2_rn(d * float(q2), d * float(q3));
+    uint2 out;
+    __builtin_memcpy(&out.x, &h01, sizeof(uint32_t));
+    __builtin_memcpy(&out.y, &h23, sizeof(uint32_t));
+    return out;
+}
+
 } // namespace
 
 // grid: (ceil(n_q / 4), n_kv_heads); 256 threads = 8 waves
 // kGqa: query heads per KV head (12 -> 48 rows / 3 RB; 16 -> 64 rows / 4 RB, exact 32 KB LDS)
 // MB: the lists and the rows' mask values at their entries come from ggml_cuda_qsa_mask_lists (vals); mask is unused
-template <int kGqa, bool MB>
+template <int kGqa, bool MB, ggml_type type_KV = GGML_TYPE_F16>
 __launch_bounds__(256, 2)
 static __global__ void flash_attn_wmma_gqa(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
@@ -191,10 +218,17 @@ static __global__ void flash_attn_wmma_gqa(
         return i < count ? list[i] : -1;
     };
 
+    using k_reg_t = typename std::conditional<type_KV == GGML_TYPE_Q8_0, fgqa_q8_k, uint4>::type;
+    using v_reg_t = typename std::conditional<type_KV == GGML_TYPE_Q8_0, fgqa_q8_v, fgqa_f16_v>::type;
+
     const int  v_key   = lane % kKeys;
     const int  v_slice = (tid / kKeys) * (kVRegs * 8);
+    const int  v_blk   = v_slice / QK8_0;
+    const int  v_qoff  = v_slice % QK8_0;
     const char * k_base = K + int64_t(kv_head) * nbk2;
-    const char * v_base = V + int64_t(kv_head) * nbv2 + v_slice * sizeof(half);
+    const char * v_base = (type_KV == GGML_TYPE_Q8_0)
+        ? (V + int64_t(kv_head) * nbv2 + int64_t(v_blk) * sizeof(block_q8_0))
+        : (V + int64_t(kv_head) * nbv2 + v_slice * sizeof(half));
 
     // V: one cell per lane, a 16-dim slice per thread, so the transposed LDS writes stay conflict-free
     // the cells a thread loads are themselves read from the list a step ahead (idx_*), so that each K/V/mask load
@@ -206,32 +240,82 @@ static __global__ void flash_attn_wmma_gqa(
             ci[n] = tile_cell(t0, (tid + n * 256) / (kD / 8));
         }
     };
-    const auto load_v = [&](const int c, uint4 * regs) {
-        const uint4 * src = reinterpret_cast<const uint4 *>(v_base + int64_t(c < 0 ? 0 : c) * nbv1);
+    const auto load_v = [&](const int c, v_reg_t & vr) {
+        if constexpr (type_KV == GGML_TYPE_Q8_0) {
+            if (c >= 0) {
+                const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(v_base + int64_t(c) * nbv1);
+                __builtin_memcpy(&vr.d_bits, &blk->d, sizeof(uint16_t));
+                __builtin_memcpy(vr.q, blk->qs + v_qoff, sizeof(vr.q));
+            } else {
+                vr.d_bits = 0;
+                vr.q[0] = 0; vr.q[1] = 0; vr.q[2] = 0; vr.q[3] = 0;
+            }
+        } else {
+            const uint4 * src = reinterpret_cast<const uint4 *>(v_base + int64_t(c < 0 ? 0 : c) * nbv1);
 #pragma unroll
-        for (int j = 0; j < kVRegs; ++j) {
-            regs[j] = c >= 0 ? src[j] : make_uint4(0u, 0u, 0u, 0u);
+            for (int j = 0; j < kVRegs; ++j) {
+                vr.r[j] = c >= 0 ? src[j] : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     };
-    // K: a wave reads one cell's 512 contiguous bytes
-    const auto load_k = [&](const int * ci, uint4 * regs) {
+    // K: a wave reads one cell's contiguous row (512 B for F16, 272 B for Q8_0)
+    const auto load_k = [&](const int * ci, k_reg_t * regs) {
 #pragma unroll
         for (int n = 0; n < kKRegs; ++n) {
             const int idx = tid + n * 256;
             const int c   = ci[n];
             const int d8  = (idx % (kD / 8)) * 8;
-            regs[n] = c >= 0 ? *reinterpret_cast<const uint4 *>(k_base + int64_t(c) * nbk1 + d8 * sizeof(half))
-                             : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (type_KV == GGML_TYPE_Q8_0) {
+                if (c >= 0) {
+                    const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(k_base + int64_t(c) * nbk1) + (d8 / QK8_0);
+                    __builtin_memcpy(&regs[n].d_bits, &blk->d, sizeof(uint16_t));
+                    __builtin_memcpy(regs[n].q, blk->qs + (d8 % QK8_0), sizeof(regs[n].q));
+                } else {
+                    regs[n].d_bits = 0;
+                    regs[n].q[0] = 0; regs[n].q[1] = 0;
+                }
+            } else {
+                regs[n] = c >= 0 ? *reinterpret_cast<const uint4 *>(k_base + int64_t(c) * nbk1 + d8 * sizeof(half))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     };
-    const auto stage_k = [&](const uint4 * regs) {
+    const auto stage_k = [&](const k_reg_t * regs) {
 #pragma unroll
         for (int n = 0; n < kKRegs; ++n) {
             const int idx = tid + n * 256;
-            *reinterpret_cast<uint4 *>(&k_lds[(idx / (kD / 8)) * kKStride + (idx % (kD / 8)) * 8]) = regs[n];
+            uint4 val;
+            if constexpr (type_KV == GGML_TYPE_Q8_0) {
+                half dh;
+                __builtin_memcpy(&dh, &regs[n].d_bits, sizeof(uint16_t));
+                const float df = __half2float(dh);
+                const uint2 lo = fgqa_dequant_q8_4(regs[n].q[0], df);
+                const uint2 hi = fgqa_dequant_q8_4(regs[n].q[1], df);
+                val = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                val = regs[n];
+            }
+            *reinterpret_cast<uint4 *>(&k_lds[(idx / (kD / 8)) * kKStride + (idx % (kD / 8)) * 8]) = val;
         }
     };
-    const auto stage_v = [&](const uint4 * regs) {
+    const auto stage_v = [&](const v_reg_t & vr) {
+        uint4 regs[kVRegs];
+        if constexpr (type_KV == GGML_TYPE_Q8_0) {
+            half dh;
+            __builtin_memcpy(&dh, &vr.d_bits, sizeof(uint16_t));
+            const float df = __half2float(dh);
+            const uint2 u0 = fgqa_dequant_q8_4(vr.q[0], df);
+            const uint2 u1 = fgqa_dequant_q8_4(vr.q[1], df);
+            const uint2 u2 = fgqa_dequant_q8_4(vr.q[2], df);
+            const uint2 u3 = fgqa_dequant_q8_4(vr.q[3], df);
+            regs[0] = make_uint4(u0.x, u0.y, u1.x, u1.y);
+            regs[1] = make_uint4(u2.x, u2.y, u3.x, u3.y);
+        } else {
+#pragma unroll
+            for (int j = 0; j < kVRegs; ++j) {
+                regs[j] = vr.r[j];
+            }
+        }
         // neighbouring lanes hold neighbouring cells of the same dims: swapping halves with the partner lane lets each
         // lane store a cell pair of one dim as one word, the even lane the even dim and the odd lane the odd dim
         const bool odd = (v_key & 1) != 0;
@@ -358,9 +442,9 @@ static __global__ void flash_attn_wmma_gqa(
     // Software-pipelined sweep (gufo's): phase A accumulates tile j's PV while the score waves compute tile j + 1's S;
     // phase B runs tile j + 1's softmax while staging K for tile j + 2 and V for tile j + 1, whose registers were
     // loaded one step earlier. Every row sees the same S, P, rescale and accumulation sequence as a plain sweep.
-    uint4 k_regs[kKRegs] = {};
-    uint4 v_regs[kVRegs] = {};
-    half  m_regs[4];
+    k_reg_t k_regs[kKRegs] = {};
+    v_reg_t v_regs = {};
+    half    m_regs[4];
     int   ki[kKRegs];        // cells of K(k_t + 16), V and mask of tile k_t: loaded a step before their use
     int   vi;
     int   mi[4];
@@ -483,7 +567,7 @@ static __global__ void flash_attn_wmma_gqa(
 #endif // defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP)
-static bool fa_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+static bool fa_gqa12_fits(int device, const ggml_tensor * dst) {
     // GGML_CUDA_FA_GQA12=0 = off (the MMA kernel's 16 x 4 union walk); GGML_CUDA_FA_GQA12_R4=0 = RDNA4 off only
     static const bool enabled    = ggml_env_flag("GGML_CUDA_FA_GQA12", true);
     static const bool enabled_r4 = ggml_env_flag("GGML_CUDA_FA_GQA12_R4", true);
@@ -492,7 +576,7 @@ static bool fa_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int cc = ggml_cuda_info().devices[device].cc;
     const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc) || (GGML_CUDA_CC_IS_RDNA4(cc) && enabled_r4);
     if (!enabled || !arch_ok || mask == nullptr || sinks != nullptr) {
         return false;
@@ -501,7 +585,9 @@ static bool fa_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
-    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
+    const bool kv_f16 = K->type == GGML_TYPE_F16  && V->type == GGML_TYPE_F16;
+    const bool kv_q8  = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
+    if (Q->type != GGML_TYPE_F32 || (!kv_f16 && !kv_q8) || mask->type != GGML_TYPE_F16 ||
             dst->type != GGML_TYPE_F32 || Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
             K->ne[2] == 0 || (Q->ne[2] != 12 * K->ne[2] && Q->ne[2] != 16 * K->ne[2]) || V->ne[2] != K->ne[2] || Q->ne[1] < 64 ||
             Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[3] != 1 || mask->ne[2] != 1 ||
@@ -509,11 +595,38 @@ static bool fa_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * d
             max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
-    // 16-byte rows for the vector loads; dst is [D, heads, queries]
-    return !(Q->nb[0] != sizeof(float) || Q->nb[1] % 16 || Q->nb[2] % 16 || K->nb[0] != sizeof(half) || K->nb[1] % 16 ||
-            K->nb[2] % 16 || V->nb[0] != sizeof(half) || V->nb[1] % 16 || V->nb[2] % 16 || dst->nb[0] != sizeof(float) ||
-            dst->ne[0] != 256 || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] ||
-            (uintptr_t) Q->data % 16 || (uintptr_t) K->data % 16 || (uintptr_t) V->data % 16);
+    // 16-byte rows for Q and F16 K/V vector loads; 2-byte rows for Q8_0 (34 B blocks); dst is [D, heads, queries]
+    if (Q->nb[0] != sizeof(float) || Q->nb[1] % 16 || Q->nb[2] % 16 || (uintptr_t) Q->data % 16 ||
+            dst->nb[0] != sizeof(float) || dst->ne[0] != 256 || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1]) {
+        return false;
+    }
+    if (kv_f16) {
+        return !(K->nb[0] != sizeof(half) || K->nb[1] % 16 || K->nb[2] % 16 ||
+                 V->nb[0] != sizeof(half) || V->nb[1] % 16 || V->nb[2] % 16 ||
+                 (uintptr_t) K->data % 16 || (uintptr_t) V->data % 16);
+    }
+    return !(K->nb[0] != sizeof(block_q8_0) || K->nb[1] % 2 || K->nb[2] % 2 ||
+             V->nb[0] != sizeof(block_q8_0) || V->nb[1] % 2 || V->nb[2] % 2 ||
+             (uintptr_t) K->data % 2 || (uintptr_t) V->data % 2);
+}
+
+template <int kGqa, bool MB>
+static void fa_gqa12_launch_kv(
+        const ggml_type type_kv, const dim3 grid, cudaStream_t stream,
+        const char * Q, const char * K, const char * V, const half * mask, const int32_t * lists, const half * vals,
+        float * out, const float scale, const int n_q, const int list_stride,
+        const int64_t nbq1, const int64_t nbq2, const int64_t nbk1, const int64_t nbk2,
+        const int64_t nbv1, const int64_t nbv2, const int64_t s31, const int64_t nbo1, const int64_t nbo2,
+        const float * gate, const int64_t gate_s, const int64_t gate_hs, half * d16) {
+    if (type_kv == GGML_TYPE_Q8_0) {
+        flash_attn_wmma_gqa<kGqa, MB, GGML_TYPE_Q8_0><<<grid, 256, 0, stream>>>(
+            Q, K, V, mask, lists, vals, out, scale, n_q, list_stride,
+            nbq1, nbq2, nbk1, nbk2, nbv1, nbv2, s31, nbo1, nbo2, gate, gate_s, gate_hs, d16);
+    } else {
+        flash_attn_wmma_gqa<kGqa, MB, GGML_TYPE_F16><<<grid, 256, 0, stream>>>(
+            Q, K, V, mask, lists, vals, out, scale, n_q, list_stride,
+            nbq1, nbq2, nbk1, nbk2, nbv1, nbv2, s31, nbo1, nbo2, gate, gate_s, gate_hs, d16);
+    }
 }
 
 // out: dst itself, or (gated) a contiguous [D*heads, queries] tensor with the same element order
@@ -545,12 +658,12 @@ static void fa_gqa12_launch(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int  gqa = (int) (Q->ne[2] / K->ne[2]);
     if (skip != nullptr) {
         if (gqa == 16) {
-            flash_attn_wmma_gqa<16, true><<<grid, 256, 0, stream>>>(
+            fa_gqa12_launch_kv<16, true>(K->type, grid, stream,
                 (const char *) Q->data, (const char *) K->data, (const char *) V->data, nullptr, skip->lists, skip->vals,
                 out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
                 0, nbo1, nbo2, gate, gate_s, gate_hs, d16);
         } else {
-            flash_attn_wmma_gqa<12, true><<<grid, 256, 0, stream>>>(
+            fa_gqa12_launch_kv<12, true>(K->type, grid, stream,
                 (const char *) Q->data, (const char *) K->data, (const char *) V->data, nullptr, skip->lists, skip->vals,
                 out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
                 0, nbo1, nbo2, gate, gate_s, gate_hs, d16);
@@ -564,12 +677,12 @@ static void fa_gqa12_launch(ggml_backend_cuda_context & ctx, const ggml_tensor *
         ggml_cuda_pool_alloc<int32_t> lists(ctx.pool(), size_t(groups) * (cap + 1));
         ggml_cuda_flash_attn_ext_compact_mask(mask, lists.get(), cap, kQueries, stream);
         if (gqa == 16) {
-            flash_attn_wmma_gqa<16, false><<<grid, 256, 0, stream>>>(
+            fa_gqa12_launch_kv<16, false>(K->type, grid, stream,
                 (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, lists.get(),
                 nullptr, out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
                 mask->nb[1] / (int64_t) sizeof(half), nbo1, nbo2, gate, gate_s, gate_hs, d16);
         } else {
-            flash_attn_wmma_gqa<12, false><<<grid, 256, 0, stream>>>(
+            fa_gqa12_launch_kv<12, false>(K->type, grid, stream,
                 (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, lists.get(),
                 nullptr, out, scale, n_q, cap + 1, Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
                 mask->nb[1] / (int64_t) sizeof(half), nbo1, nbo2, gate, gate_s, gate_hs, d16);
@@ -579,12 +692,21 @@ static void fa_gqa12_launch(ggml_backend_cuda_context & ctx, const ggml_tensor *
 }
 #endif // defined(GGML_USE_HIP)
 
+bool ggml_cuda_flash_attn_ext_wmma_gqa12_fits(int device, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(device, dst);
+    return false;
+#else
+    return fa_gqa12_fits(device, dst);
+#endif // !defined(GGML_USE_HIP)
+}
+
 bool ggml_cuda_flash_attn_ext_wmma_gqa12_fits(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP)
     GGML_UNUSED_VARS(ctx, dst);
     return false;
 #else
-    return fa_gqa12_fits(ctx, dst);
+    return fa_gqa12_fits(ctx.device, dst);
 #endif // !defined(GGML_USE_HIP)
 }
 
@@ -593,7 +715,7 @@ bool ggml_cuda_flash_attn_ext_wmma_gqa12(ggml_backend_cuda_context & ctx, ggml_t
     GGML_UNUSED_VARS(ctx, dst);
     return false;
 #else
-    if (!fa_gqa12_fits(ctx, dst)) {
+    if (!fa_gqa12_fits(ctx.device, dst)) {
         return false;
     }
     fa_gqa12_launch(ctx, dst, (float *) dst->data, dst->nb[1], dst->nb[2], nullptr, 0, 0, nullptr);
@@ -609,7 +731,7 @@ bool ggml_cuda_flash_attn_ext_wmma_gqa12_gated(ggml_backend_cuda_context & ctx, 
 #else
     // gate: [D*heads, queries] contiguous rows, or the strided [D, heads, queries] view it is copied from
     const int64_t width = fa->ne[0] * fa->ne[1];
-    if (!fa_gqa12_fits(ctx, fa) || !ggml_is_contiguous(fa) || gate->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 ||
+    if (!fa_gqa12_fits(ctx.device, fa) || !ggml_is_contiguous(fa) || gate->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(out) || ggml_nelements(out) != ggml_nelements(fa) || out->ne[0] != width ||
             gate->nb[0] != sizeof(float) || gate->ne[3] != 1 || ggml_nelements(gate) != ggml_nelements(fa)) {
         return false;
