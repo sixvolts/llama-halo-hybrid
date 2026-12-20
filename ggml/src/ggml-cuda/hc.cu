@@ -84,8 +84,7 @@ block_q8_1 * ggml_cuda_q8_side_reserve_rows(ggml_backend_cuda_context & ctx, con
 
 const char * ggml_cuda_q8_side_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
     const int64_t nrows = src1->ne[1] * src1->ne[2];
-    if (q8_side_disabled() || src1->type != GGML_TYPE_F32 || nrows < 1 || nrows > 80 ||
-            (src1->ne[2] == 1 && src1->ne[1] > 8) || src1->ne[3] != 1) {
+    if (q8_side_disabled() || src1->type != GGML_TYPE_F32 || nrows < 1 || nrows > 80 || src1->ne[3] != 1) {
         return nullptr;
     }
     const auto it = ctx.q8_side.find(src1->data);

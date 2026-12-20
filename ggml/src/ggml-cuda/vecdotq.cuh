@@ -22,12 +22,18 @@ static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32
 }
 
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
+#if defined(GGML_USE_HIP)
+    int x32;
+    __builtin_memcpy(&x32, (const uint16_t *) x + 2*i32, sizeof(int));
+    return x32;
+#else
     const uint16_t * x16 = (const uint16_t *) x; // assume at least 2 byte alignment
 
     int x32  = x16[2*i32 + 0] <<  0;
     x32     |= x16[2*i32 + 1] << 16;
 
     return x32;
+#endif
 }
 
 static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32) {

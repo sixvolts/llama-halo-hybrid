@@ -2659,7 +2659,7 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     const char * src1_q8_1_d = src1_q8_1_pre;
     const int64_t nrows_side = ne11 * ne12;
-    const bool side_find_ok = (ne12 == 1 ? ne11 <= 8 : nrows_side <= 80) && ne13 == 1 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1);
+    const bool side_find_ok = (ids ? nrows_side <= 80 : (ne12 == 1 && ne11 <= 8)) && ne13 == 1 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1);
     const bool side_res_ok  = ne11 <= 8 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1);
     if (!src1_q8_1_d && side_find_ok) {
         src1_q8_1_d = ggml_cuda_q8_side_find(ctx, src1);   // a producer or an earlier GEMV already wrote the q8_1 copy
