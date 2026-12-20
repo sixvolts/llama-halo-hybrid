@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "hc.cuh"
 #include "quantize.cuh"
+#include "softcap.cuh"
 #include "mmid.cuh"
 #include "mmvq.cuh"
 
@@ -113,7 +114,7 @@ struct mmq_moe_bufs {
 // the weight type/shape (gate and up) can share one preparation.
 static mmq_args ggml_cuda_mmq_moe_prepare(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        const ggml_tensor * dst, mmq_moe_bufs & bufs) {
+        const ggml_tensor * dst, mmq_moe_bufs & bufs, const float * softcap_params = nullptr) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
@@ -199,8 +200,12 @@ static mmq_args ggml_cuda_mmq_moe_prepare(
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
         } else if (dedup_bcast) {
+            GGML_ASSERT(softcap_params == nullptr);
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+        } else if (softcap_params != nullptr) {
+            quantize_mmq_q8_1_softcap_relu_sqr_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, softcap_params[0], softcap_params[1], stream);
         } else {
             quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
@@ -234,8 +239,9 @@ static mmq_args ggml_cuda_mmq_moe_prepare(
 }
 
 
-void ggml_cuda_mul_mat_q(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_q_impl(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const float * softcap_params) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -305,13 +311,17 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
-            } else if (const char * pre = ggml_cuda_mmq_side_find(ctx, src1, src0->type)) {
+            } else if (softcap_params == nullptr && (src1_q8_1_pre = ggml_cuda_mmq_side_find(ctx, src1, src0->type)) != nullptr) {
                 // halo-hybrid: the producer already wrote this exact copy (hc.cu, k_hc_combine_norm / k_gdn_out_norm_gate)
-                src1_q8_1_pre = pre;
             } else {
                 src1_q8_1.alloc(nbytes_src1_q8_1);
-                quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
-                                       ne11, ne12, ne13, stream);
+                if (softcap_params != nullptr) {
+                    quantize_mmq_q8_1_softcap_relu_sqr_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                                           ne11, ne12, ne13, softcap_params[0], softcap_params[1], stream);
+                } else {
+                    quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                                           ne11, ne12, ne13, stream);
+                }
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -334,8 +344,20 @@ void ggml_cuda_mul_mat_q(
     }
 
     mmq_moe_bufs bufs(ctx.pool());
-    const mmq_args args = ggml_cuda_mmq_moe_prepare(ctx, src0, src1, ids, dst, bufs);
+    const mmq_args args = ggml_cuda_mmq_moe_prepare(ctx, src0, src1, ids, dst, bufs, softcap_params);
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
+}
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, nullptr);
+}
+
+void ggml_cuda_mul_mat_q_softcap_relu_sqr(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const float scale, const float softcap) {
+    const float sc_params[2] = { scale, softcap };
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, sc_params);
 }
 
 // GGML_CUDA_MMQ_GATEUP: 0 off, 1 gate/up share one quantize + expert sort, 2 (default) fused gate+up+GLU kernel

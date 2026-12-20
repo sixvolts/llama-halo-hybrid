@@ -5285,6 +5285,35 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR },
             { GGML_UNARY_OP_TANH, GGML_UNARY_OP_RELU })) {
+        // halo-hybrid: at MMQ prefill widths, fuse softcap_relu_sqr directly into quantize_mmq_q8_1 of the
+        // following MUL_MAT_ID (MoE ffn_down_exps), skipping the 80 MiB/layer F32 write + re-read completely.
+        const ggml_tensor * sqr = cgraph->nodes[i + 4];
+        if (!(sqr->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_cuda_fuse_uses1(cgraph, i + 4)) {
+            const int j = ggml_cuda_fuse_next(cgraph, i + 5);
+            if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) {
+                ggml_tensor * mm = cgraph->nodes[j];
+                const ggml_tensor * raw = node->src[0];
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (mm->src[1] == sqr && mm->type == GGML_TYPE_F32 &&
+                        ggml_is_quantized(mm->src[0]->type) &&
+                        raw->type == GGML_TYPE_F32 && ggml_is_contiguous(raw) &&
+                        ggml_are_same_shape(raw, sqr) && raw->ne[0] % 4 == 0 &&
+                        raw->ne[1] > 1 && raw->ne[3] == 1 &&
+                        (((uintptr_t) raw->data) % 16 == 0) &&
+                        (raw->nb[1] % 16 == 0) && (raw->nb[2] % 16 == 0) &&
+                        ggml_cuda_fuse_views_belong(cgraph, i, j, { sqr }) &&
+                        !blackwell_mma_available(cc) &&
+                        mm->ne[2] > get_mmvq_mmid_max_batch(mm->src[0]->type, cc, mm->ne[1]) &&
+                        !ggml_cuda_mmid_f16_takes(*cuda_ctx, mm) &&
+                        ggml_cuda_should_use_mmq(mm->src[0]->type, cc, mm->src[1]->ne[2], mm->src[0]->ne[2])) {
+                    float scale, softcap;
+                    memcpy(&scale,   (const float *) node->op_params + 0, sizeof(float));
+                    memcpy(&softcap, (const float *) cgraph->nodes[i + 2]->op_params + 0, sizeof(float));
+                    ggml_cuda_mul_mat_q_softcap_relu_sqr(*cuda_ctx, mm->src[0], raw, mm->src[2], mm, scale, softcap);
+                    return j - i;
+                }
+            }
+        }
         ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, cgraph->nodes[i + 4], node, cgraph->nodes[i + 2]);
         return 4;
     }
