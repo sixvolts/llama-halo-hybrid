@@ -414,6 +414,45 @@ static __global__ void lightning_indexer_kernel_tile(
     const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
     const int i_stream    = blockIdx.z;
 
+    const int kl = tid % KEY_LANES;
+    const int tl = tid / KEY_LANES;
+    const int i_batch = start_batch + tl;
+
+    // Preload mask values once and early-exit completely masked-out tiles (e.g. causal prefill upper triangle)
+    float m_val[KEYS_PER_THREAD];
+    bool any_active = false;
+    const half * m_base = i_batch < n_batch
+        ? (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3)
+        : nullptr;
+#pragma unroll
+    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+        const int i_kv = start_kv + kl + j*KEY_LANES;
+        if (m_base != nullptr && i_kv < n_kv) {
+            const float mv = __half2float(m_base[i_kv]);
+            m_val[j] = mv;
+            if (mv != -INFINITY) {
+                any_active = true;
+            }
+        } else {
+            m_val[j] = -INFINITY;
+        }
+    }
+    if constexpr (TOKENS_PER_BLOCK >= 8) {
+        if (!__syncthreads_or(any_active)) {
+            if (i_batch < n_batch) {
+                float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    const int i_kv = start_kv + kl + j*KEY_LANES;
+                    if (i_kv < n_kv) {
+                        dst_base[i_kv] = -INFINITY;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     // the row padding keeps the keys of consecutive threads in distinct banks
     __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
     __shared__ float2 q_shared[N_HEAD][TOKENS_PER_BLOCK][N_EMBD_H2];
@@ -478,9 +517,6 @@ static __global__ void lightning_indexer_kernel_tile(
 
     // phase 3 - float products of the widened keys for every head, ReLU, weight
 
-    const int kl = tid % KEY_LANES;
-    const int tl = tid / KEY_LANES;
-
     float qk[N_HEAD][KEYS_PER_THREAD] = { { 0.0f } };
 
     for (int c = 0; c < N_EMBD_H2; ++c) {
@@ -512,19 +548,17 @@ static __global__ void lightning_indexer_kernel_tile(
 
     // phase 4 - add the mask and write, consecutive threads write consecutive keys
 
-    const int i_batch = start_batch + tl;
     if (i_batch >= n_batch) {
         return;
     }
 
-    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 
 #pragma unroll
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = score[j] + m_val[j];
         }
     }
 }
@@ -702,7 +736,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     LIGHTNING_INDEXER_TILE_CASE(tokens_per_block, n_embd, n_head, K, GGML_TYPE_F32) \
     GGML_ABORT("fatal error");
 
-    } else if (n_embd == 128 && n_head == 4 && n_batch >= 16) {
+    } else if (n_embd == 128 && n_head == 4 && n_batch >= 9) {
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
         constexpr int TOKENS_PER_BLOCK = 16;

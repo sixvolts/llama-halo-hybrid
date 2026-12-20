@@ -102,6 +102,35 @@ static __global__ void k_get_rows_float(
 }
 
 template<typename dst_t>
+static __global__ void k_get_rows_float_vec_small(
+        const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
+        const int64_t ne00v, const int64_t ne10,
+        const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+
+    ggml_cuda_pdl_lc();
+    const int64_t i10 = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    const int64_t i   = threadIdx.x;
+    if (i10 >= ne10 || i >= ne00v) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+        const uint2 dm = fast_div_modulo((uint32_t)z, ne12_fdv);
+        const int i11 = dm.x;
+        const int i12 = dm.y;
+
+        const int i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
+
+        int4       * GGML_CUDA_RESTRICT dst_row  = (int4 *)      (dst_ptr + i10*s1 + i11*s2 + i12*s3);
+        const int4 * GGML_CUDA_RESTRICT src0_row = (const int4 *)((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
+        dst_row[i] = src0_row[i];
+    }
+}
+
+template<typename dst_t>
 static __global__ void k_get_rows_float_vec(
         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
         const int64_t ne00v,
@@ -266,6 +295,19 @@ static void get_rows_cuda_float(
             (((uintptr_t) src0_d) % 16 == 0) && (((uintptr_t) dst_d) % 16 == 0);
 
         if (can_vec) {
+            if (ne00v <= WARP_SIZE && ne10 >= 8) {
+                constexpr int ROWS_PER_BLOCK = CUDA_GET_ROWS_BLOCK_SIZE / WARP_SIZE;
+                const dim3 small_block(WARP_SIZE, ROWS_PER_BLOCK, 1);
+                const dim3 small_grid((unsigned int) ((ne10 + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 1, MIN(ne11*ne12, UINT16_MAX));
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{small_grid, small_block, 0, stream};
+                ggml_cuda_kernel_launch(k_get_rows_float_vec_small<dst_t>, launch_params,
+                    (const dst_t *) src0_d, src1_d, dst_d,
+                    ne00v, ne10, ne11, ne12_fdv,
+                    s1, s2, s3,
+                    nb01, nb02, nb03,
+                    s10, s11, s12);
+                return;
+            }
             const int block_num_y = vec_block_num_y;
             const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};

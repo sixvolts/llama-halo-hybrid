@@ -2747,7 +2747,12 @@ int64_t llm_graph_context::attn_top_k_gather_n_sel(int64_t n_kv, int64_t width, 
         const int64_t v = ggml_env_int("LLAMA_QSA_GATHER", INT64_MIN);   // unset: the per-device default; <= 0: off
         return v == INT64_MIN ? (int64_t) -1 : (v <= 0 ? INT64_MAX : v);
     }();
-    const int64_t min_kv = min_kv_env >= 0 ? min_kv_env : (igpu ? 24576 : 16384);
+    int64_t min_kv = min_kv_env >= 0 ? min_kv_env : (igpu ? 24576 : 16384);
+    if (min_kv_env < 0 && n_tokens > 4 && width > 0) {
+        // Gather cost scales with n_tokens * width (~3x row traffic vs dense read once):
+        // raise crossover for multi-slot verify batches so dense FA wins when n_kv is small relative to batch size.
+        min_kv = std::max(min_kv, (int64_t) n_tokens * width * 2);
+    }
 
     // the gather relies on flash attention: a non-transposed V cache and an f16 mask.
     // alibi encodes distances in the mask, and only the dense path is exercised with it.

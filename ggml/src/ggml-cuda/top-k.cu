@@ -612,7 +612,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         top_k_small_k_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;
     }
-    if (top_k_small_enabled() && ((nrows <= 64 && ncols <= 32768) || (nrows >= 64 && ncols <= 262144)) && k <= ncols) {
+    if (top_k_small_enabled() && ncols <= 262144 && k <= ncols) {
         top_k_small<512><<<nrows, 512, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         return;
     }
