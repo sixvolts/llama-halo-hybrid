@@ -437,20 +437,18 @@ static __global__ void lightning_indexer_kernel_tile(
             m_val[j] = -INFINITY;
         }
     }
-    if constexpr (TOKENS_PER_BLOCK >= 8) {
-        if (!__syncthreads_or(any_active)) {
-            if (i_batch < n_batch) {
-                float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+    if (!__syncthreads_or(any_active)) {
+        if (i_batch < n_batch) {
+            float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 #pragma unroll
-                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-                    const int i_kv = start_kv + kl + j*KEY_LANES;
-                    if (i_kv < n_kv) {
-                        dst_base[i_kv] = -INFINITY;
-                    }
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const int i_kv = start_kv + kl + j*KEY_LANES;
+                if (i_kv < n_kv) {
+                    dst_base[i_kv] = -INFINITY;
                 }
             }
-            return;
         }
+        return;
     }
 
     // the row padding keeps the keys of consecutive threads in distinct banks
