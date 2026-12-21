@@ -45,7 +45,7 @@ on that line.
 | `LLAMA_MTP_DRAFT_TOPK=N` | 20 | Top-k candidates kept per MTP draft step (backend and CPU draft sampler; matches `--top-k 20` under rejection sampling). |
 | `LLAMA_MTP_P_CUM=F` | 0 | Cumulative top-1 confidence threshold for early-stopping MTP drafts (`0` = off; e.g. `0.50` stops once `prod(p_top1) < 0.50`). |
 | `LLAMA_MTP_P_CUM_PRE=0` | on | With `LLAMA_MTP_P_CUM`, keep the token that crossed the threshold and stop further drafting (`0` = discard it as well). |
-| `LLAMA_DEC_GRAPH_CACHE=N` | 8 | LRU cache of up to N lightweight decode graph+scheduler slots per `(n_tokens, n_outputs)` for `n_tokens <= 16` so varying speculative verify widths keep graph reuse and HIP/CUDA graph replay (`0` = off). |
+| `LLAMA_DEC_GRAPH_CACHE=N` | 16 | LRU cache of up to N lightweight decode graph+scheduler slots per `(n_tokens, n_outputs)` for `n_tokens <= 16` so varying speculative verify widths keep graph reuse and HIP/CUDA graph replay (`0` = off). |
 | `LLAMA_MOE_CACHE_DIRECT_IO=0/1` | auto | Override direct I/O (`O_DIRECT`) expert streaming for `--moe-cache-mib` when mmap'd host experts exceed `1.2×` available RAM (`0` = stay on mmap, `1` = force direct I/O; see [docs/moe-cache.md](../docs/moe-cache.md)). |
 | `LLAMA_SHARE_COMPUTE_BUFFERS=0` | on | Share target compute buffers with draft contexts (MTP/DFlash/Eagle3/draft) when both use the same devices and neither uses pipeline parallelism or MoE-cache scratch borrowing (`0` = separate buffers). |
 | `GGML_CUDA_ALLOW_MIXED_GENERATIONS=1` | off | Run with discrete GPUs of different generations visible (refused by default: untested). |
@@ -93,7 +93,7 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `GGML_CUDA_NO_MOE_TAIL=1` | the MoE tail at decode in one launch (expert down projections, router weighting, shared expert, residual) |
 | `GGML_CUDA_NO_Q8_SIDE=1` | q8_1 copies written by fused producers for the GEMVs after them |
 | `GGML_CUDA_NO_MMQ_SIDE=1` | the same for MMQ consumers |
-| `GGML_CUDA_NO_TOPK_SMALL=1` | the single-block top-k for short rows on HIP (the DSA indexer's pool selection at decode) |
+| `GGML_CUDA_NO_TOPK_SMALL=1` | the single-block top-k for rows up to 262,144 columns on HIP (DSA indexer pool/cell selection at decode and prefill) |
 | `GGML_CUDA_QSA_TK_REG=0` | the register variant of the QSA cell top-k (back to one row per block) |
 
 ### Matrix-matrix products (prefill)
