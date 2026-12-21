@@ -777,12 +777,14 @@ static int64_t gdn_chunked_min_tokens() {
     return n;
 }
 
-// the deferred state gather for kernels that read a plain state: copy row idx[0] of the cache
+// the deferred state gather for kernels that read a plain state: copy rows idx[0..n_seqs-1] of the cache
 static __global__ void gdn_gather_state_row(const float4 * __restrict__ src, const int32_t * __restrict__ idx,
                                             int64_t row_stride4, float4 * __restrict__ dst, int64_t n4) {
-    const float4 * row = src + idx[0] * row_stride4;
+    const int64_t s = blockIdx.y;
+    const float4 * row = src + (int64_t) idx[s] * row_stride4;
+    float4 * out = dst + s * n4;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
-        dst[i] = row[i];
+        out[i] = row[i];
     }
 }
 
@@ -971,7 +973,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     static const bool gdn_bf16 = ggml_env_flag("GGML_CUDA_GDN_BF16", true);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (gdn_bf16 && !kda && qg_stride >= 1 && (n_tokens - n_tail) % qg_stride == 0 &&
-            S_k == 128 && (S_v == 64 || S_v == 128) && aligned && (n_tail == 0 || n_seqs == 1) && (state_idx == nullptr || n_seqs == 1) &&
+            S_k == 128 && (S_v == 64 || S_v == 128) && aligned &&
             (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) &&
             !gdn_chunked_disabled() && n_tokens >= gdn_chunked_min_tokens() && n_tokens - n_tail >= GDN_CH_C) {
         const int64_t n_main = n_tokens - n_tail;
@@ -979,8 +981,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
         const float * s_plain = nullptr;
         if (state_idx != nullptr) {
             const int64_t n4 = S_k * S_v * H / 4;
-            s_plain = state_src.alloc((size_t) S_k * S_v * H);
-            gdn_gather_state_row<<<(int) std::min<int64_t>((n4 + 255) / 256, 1024), 256, 0, stream>>>(
+            s_plain = state_src.alloc((size_t) S_k * S_v * H * n_seqs);
+            const dim3 grid_g((unsigned) std::min<int64_t>((n4 + 255) / 256, 1024), (unsigned) n_seqs, 1);
+            gdn_gather_state_row<<<grid_g, 256, 0, stream>>>(
                 (const float4 *) s_d, state_idx, state_row_stride / 4, (float4 *) s_plain, n4);
         }
         ggml_cuda_pool_alloc<float> state_mid(ctx.pool());
