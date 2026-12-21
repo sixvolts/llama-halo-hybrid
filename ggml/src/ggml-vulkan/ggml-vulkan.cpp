@@ -15871,6 +15871,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                     return false;
                 }
+                if (op->src[0]->ne[0] != (int64_t) S_v ||
+                        op->src[0]->ne[2] != op->src[2]->ne[2] ||
+                        op->src[3]->ne[2] != op->src[2]->ne[2] ||
+                        ggml_get_op_params_i32(op, 0) > 1 ||
+                        ggml_get_op_params_i32(op, 1) > 1) {
+                    return false;
+                }
                 for (int i = 0; i < 6; i++) {
                     if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
                         return false;

@@ -3443,6 +3443,10 @@ static bool ggml_cuda_qsa_mask_skip_reserve(ggml_backend_cuda_context * cuda_ctx
     ggml_cuda_set_device(cuda_ctx->device);
     if (e.buf != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
+#ifdef USE_CUDA_GRAPH
+        // Invalidate any cached graphs that may have captured the old e.buf pointer.
+        cuda_ctx->cuda_graphs.clear();
+#endif
         CUDA_CHECK(cudaFree(e.buf));
         e.buf     = nullptr;
         e.buf_cap = 0;

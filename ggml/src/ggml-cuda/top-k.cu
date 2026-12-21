@@ -342,6 +342,7 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
         }
         __syncthreads();
         const uint32_t prefix = s_prefix, prefix_mask = s_prefix_mask;
+        const int rank0 = s_rank;
         if (pass == 0) {
             for (int col = tid; col < ncols; col += BLOCK_SIZE) {
                 const uint32_t key = top_k_float_to_ordered(row_src[col]);
@@ -378,7 +379,6 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
         __syncthreads();
         const int before = (warp > 0 ? s_warp[warp - 1] : 0) + w_inc - my_sum;
         const int after  = before + my_sum;
-        const int rank0  = s_rank;
         if (before < rank0 && after >= rank0) {
             int rem = rank0 - before;
             int chosen = rev_b0;
@@ -452,11 +452,11 @@ static __device__ __forceinline__ uint64_t top_k_block_max_u64(uint64_t val, uin
             if (other > wmax) { wmax = other; }
         }
         if (lane == 0) {
-            s_warp[0] = wmax;
+            s_warp[nwarps] = wmax;
         }
     }
     __syncthreads();
-    return s_warp[0];
+    return s_warp[nwarps];
 }
 
 template<int BLOCK_SIZE, int MAX_ITEMS>
@@ -464,7 +464,7 @@ static __global__ void top_k_small_k_stage1(
         const float * __restrict__ src,
         uint64_t * __restrict__ tmp,
         int ncols, int k, int blocks_per_row) {
-    __shared__ uint64_t s_warp[BLOCK_SIZE / 32];
+    __shared__ uint64_t s_warp[BLOCK_SIZE / 32 + 1];
 
     const int row       = blockIdx.x / blocks_per_row;
     const int row_block = blockIdx.x % blocks_per_row;
@@ -507,7 +507,7 @@ static __global__ void top_k_small_k_stage2(
         const uint64_t * __restrict__ tmp,
         int * __restrict__ dst,
         int n_cand, int k) {
-    __shared__ uint64_t s_warp[BLOCK_SIZE / 32];
+    __shared__ uint64_t s_warp[BLOCK_SIZE / 32 + 1];
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;

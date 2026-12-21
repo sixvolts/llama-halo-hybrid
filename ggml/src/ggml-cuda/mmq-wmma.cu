@@ -936,7 +936,7 @@ bool ggml_cuda_mul_mat_q_wmma_prepass(const ggml_backend_cuda_context & ctx, con
     return false;
 #else
     static const int64_t prepass_min = ggml_env_int("GGML_CUDA_Q8_WMMA_PREPASS_MIN", (int64_t) 8 * 1024 * 1024);
-    return mmqw_accepts(ctx, src0, src1) && src0->ne[0] * src0->ne[1] > prepass_min;
+    return src0->type != GGML_TYPE_BF16 && mmqw_accepts(ctx, src0, src1) && src0->ne[0] * src0->ne[1] > prepass_min;
 #endif
 }
 
