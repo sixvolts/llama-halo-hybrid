@@ -40,7 +40,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const fattn_indexed_bias bias_in) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -112,6 +113,12 @@ static __global__ void flash_attn_ext_vec(
     V += nb23*sequence + nb22*(head / gqa_ratio);
 
     const half * maskh  = (const half  *) (mask + nb33*(sequence % ne33) + nb31*ic0);
+    const fattn_indexed_bias bias = bias_in.table ? bias_in.for_head(int64_t(sequence)*ne01.z + ic0, head) : fattn_indexed_bias{};
+    float far_bias[ncols];
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        far_bias[j] = (bias.table && (ncols == 1 || ic0 + j < int(ne01.z))) ? bias.far_value(j) : 0.0f;
+    }
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -278,8 +285,12 @@ static __global__ void flash_attn_ext_vec(
                     sum = logit_softcap*tanhf(sum);
                 }
 
-                if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[j*(nb31/sizeof(half)) + i_KQ]); // rows by stride: a span mask is a view
+                if ((mask || bias.table) && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    float mv = mask ? __half2float(maskh[j*(nb31/sizeof(half)) + i_KQ]) : 0.0f; // rows by stride: a span mask is a view
+                    if (bias.table && mv != -INFINITY) {
+                        mv += bias.lookup_fast(j, k_VKQ_0 + i_KQ, far_bias[j]);
+                    }
+                    sum += slope*mv;
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -497,7 +508,7 @@ static __global__ void flash_attn_ext_vec(
                     }
                 }
                 if (gridDim.y == 1) {
-                    dst_val /= KQ_sum[j_VKQ];
+                    dst_val = fattn_normalize(dst_val, KQ_sum[j_VKQ]);
                 }
                 dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
             }
@@ -521,7 +532,8 @@ static __global__ void flash_attn_ext_vec(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33,
+        bias_in);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

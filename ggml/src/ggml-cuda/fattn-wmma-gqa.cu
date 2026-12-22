@@ -578,7 +578,7 @@ static bool fa_gqa12_fits(int device, const ggml_tensor * dst) {
     const ggml_tensor * sinks = dst->src[4];
     const int cc = ggml_cuda_info().devices[device].cc;
     const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc) || (GGML_CUDA_CC_IS_RDNA4(cc) && enabled_r4);
-    if (!enabled || !arch_ok || mask == nullptr || sinks != nullptr) {
+    if (!enabled || !arch_ok || mask == nullptr || sinks != nullptr || dst->src[6] != nullptr) {
         return false;
     }
     float max_bias, logit_softcap;

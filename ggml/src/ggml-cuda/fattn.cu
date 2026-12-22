@@ -354,9 +354,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-    // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
+    const bool has_bias = dst->src[6] != nullptr && dst->src[7] != nullptr;
+    // Edge cases like no mask, ALiBi, indexed bias, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    bool use_gqa_opt = !has_bias && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -752,9 +753,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const bool has_bias = dst->src[6] != nullptr && dst->src[7] != nullptr;
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
-    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // The kernel versions without this optimization are also used for ALiBi, indexed bias, if there is no mask, or if the KV cache is not padded,
+    bool gqa_opt_applies = !has_bias && gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -891,8 +894,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // halo-hybrid: D=256 and D=512 are governed by the measured rules below (upstream's 16-column threshold at
     // D=256 would take the draft head's 3-token verify batch off the faster tile kernel)
     // (the RDNA kernel has device code for DKQ <= 128, 256 and 512 only; 192 would launch NO_DEVICE_CODE)
-    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 128) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
-            Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
+    if (amd_wmma_available(cc) && (gqa_opt_applies || (has_bias && Q->ne[1] > 8)) && Q->ne[0] <= 128 && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+            Q->ne[1] * (has_bias ? 1 : gqa_ratio_eff) > 8) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
     // D=512 (MLA): the tile kernel is FMA-bound and its cost grows with context (GLM-5.3-Flash prefill on the R9700:

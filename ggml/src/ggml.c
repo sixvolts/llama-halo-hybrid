@@ -5611,6 +5611,40 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_set_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * bias,
+        struct ggml_tensor * bias_idxs) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    if (!bias) {
+        GGML_ASSERT(!bias_idxs);
+        a->src[6] = NULL;
+        a->src[7] = NULL;
+        return;
+    }
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+    const int64_t n_queries = q->ne[1] * q->ne[3];
+
+    GGML_ASSERT(bias_idxs != NULL);
+    GGML_ASSERT(bias->type == GGML_TYPE_F32);
+    GGML_ASSERT(bias_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(bias));
+    GGML_ASSERT(ggml_is_contiguous(bias_idxs));
+    GGML_ASSERT(bias->ne[0] > 0);
+    GGML_ASSERT(bias->ne[1] == q->ne[2]);
+    GGML_ASSERT(bias->ne[2] == n_queries);
+    GGML_ASSERT(bias->ne[3] == 1);
+    GGML_ASSERT(bias_idxs->ne[0] == k->ne[1]);
+    GGML_ASSERT(bias_idxs->ne[1] == n_queries);
+    GGML_ASSERT(bias_idxs->ne[2] == 1);
+    GGML_ASSERT(bias_idxs->ne[3] == 1);
+
+    a->src[6] = bias;
+    a->src[7] = bias_idxs;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

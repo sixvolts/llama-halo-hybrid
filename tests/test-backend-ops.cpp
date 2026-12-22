@@ -10139,10 +10139,12 @@ struct test_flash_attn_ext : public test_case {
     const bool qsa_mask; // halo-hybrid: a causal Qwen3.8 QSA selection mask (init_tensor_kq_mask_qsa)
     const int64_t mask_off; // halo-hybrid: the mask is a view of a wider, taller one, from column mask_off and row 3
                             // (a shared KV pool's per-sequence span: strided rows)
+    const int64_t bias_bins; // >0: indexed relative-position bias table [bias_bins, n_head, n_queries]
 
     std::string vars() override {
         return VARS_TO_STR17(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max)
-            + (qsa_mask ? ",qsa_mask=1" : "") + (mask_off ? ",mask_off=" + std::to_string(mask_off) : "");
+            + (qsa_mask ? ",qsa_mask=1" : "") + (mask_off ? ",mask_off=" + std::to_string(mask_off) : "")
+            + (bias_bins ? ",bias_bins=" + std::to_string(bias_bins) : "");
     }
 
     double max_nmse_err() override {
@@ -10159,9 +10161,11 @@ struct test_flash_attn_ext : public test_case {
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                         ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3},
-                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, bool qsa_mask = false, int64_t mask_off = 0)
+                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, bool qsa_mask = false, int64_t mask_off = 0,
+                        int64_t bias_bins = 0)
         : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
-          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), qsa_mask(qsa_mask), mask_off(mask_off) {}
+          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), qsa_mask(qsa_mask), mask_off(mask_off),
+          bias_bins(bias_bins) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
@@ -10228,6 +10232,14 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
         ggml_flash_attn_ext_add_sinks(out, s);
+        if (bias_bins > 0) {
+            const int64_t n_queries = q->ne[1] * q->ne[3];
+            ggml_tensor * bt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bias_bins, q->ne[2], n_queries);
+            ggml_tensor * bi = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k->ne[1], n_queries);
+            ggml_set_name(bt, "bias_table");
+            ggml_set_name(bi, "bias_indices");
+            ggml_flash_attn_ext_set_bias(out, bt, bi);
+        }
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_prec_set_acc(out, prec);
         ggml_set_name(out, "out");
@@ -10240,6 +10252,17 @@ struct test_flash_attn_ext : public test_case {
             if (strcmp(t->name, "s") == 0) {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
+            } else if (strcmp(t->name, "bias_table") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "bias_indices") == 0) {
+                std::vector<int32_t> idxs(ggml_nelements(t));
+                for (int64_t q = 0; q < t->ne[1]; ++q) {
+                    for (int64_t k = 0; k < t->ne[0]; ++k) {
+                        const int64_t d = (q * 17 + t->ne[0] - 1 - k);
+                        idxs[q * t->ne[0] + k] = (int32_t) std::min<int64_t>(std::max<int64_t>(d, 0), bias_bins - 1);
+                    }
+                }
+                ggml_backend_tensor_set(t, idxs.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "m_view") == 0) {
                 // a view of "m", initialised with it
             } else if (strcmp(t->name, "m") == 0) {
@@ -13738,6 +13761,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 64, 4, {1, 1}, 64, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q1_0, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q2_0));
     test_cases.emplace_back(new test_flash_attn_ext(128, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0));
+
+    // Inkling 2 indexed relative-position bias (vec, tile, and WMMA MMA paths; local + far-bucket d >= 1024)
+    for (int kv : { 64, 256, 1536 }) {
+        for (int nb : { 1, 4, 32 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, false, 0, 1025));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 256, 1, false, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, false, 0, 65));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 256, 32, false, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, false, 0, 65));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 2}, 256, 4, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, false, 0, 65));
     test_cases.emplace_back(new test_flash_attn_ext(64, 128, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q2_0));
     test_cases.emplace_back(new test_flash_attn_ext(128, 64, 4, {1, 1}, 64, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q2_0, GGML_TYPE_F16));
 
