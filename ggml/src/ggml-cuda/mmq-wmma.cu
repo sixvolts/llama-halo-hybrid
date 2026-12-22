@@ -29,12 +29,14 @@
 
 #ifdef MMQ_WMMA_ENABLED
 
-typedef __attribute__((ext_vector_type(8)))  float   floatx8_t;
+typedef __attribute__((ext_vector_type(8)))  float    floatx8_t;
 typedef __attribute__((ext_vector_type(16))) _Float16 halfx16_t;
 typedef __attribute__((ext_vector_type(8)))  _Float16 halfx8_t;
+typedef __attribute__((ext_vector_type(4)))  uint32_t u32x4_t;
+typedef __attribute__((ext_vector_type(8)))  uint32_t u32x8_t;
 #if defined(AMD_WMMA_AVAILABLE)
-typedef __attribute__((ext_vector_type(16))) __bf16  bf16x16_t;
-typedef __attribute__((ext_vector_type(8)))  __bf16  bf16x8_t;
+typedef __attribute__((ext_vector_type(16))) __bf16   bf16x16_t;
+typedef __attribute__((ext_vector_type(8)))  __bf16   bf16x8_t;
 #endif
 
 static __device__ __forceinline__ uint32_t mmqw_f32x2_to_bf16x2(const float a, const float b) {
@@ -69,14 +71,14 @@ static __device__ __forceinline__ void mmqw_wmma(floatx8_t & acc, const mmqw_fra
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     if constexpr (IS_BF16) {
         acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-            reinterpret_cast<const bf16x8_t &>(a), reinterpret_cast<const bf16x8_t &>(b), acc);
+            __builtin_bit_cast(bf16x8_t, a), __builtin_bit_cast(bf16x8_t, b), acc);
     } else {
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
     }
 #elif defined(AMD_WMMA_AVAILABLE)
     if constexpr (IS_BF16) {
         acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            reinterpret_cast<const bf16x16_t &>(a), reinterpret_cast<const bf16x16_t &>(b), acc);
+            __builtin_bit_cast(bf16x16_t, a), __builtin_bit_cast(bf16x16_t, b), acc);
     } else {
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
     }
@@ -86,18 +88,31 @@ static __device__ __forceinline__ void mmqw_wmma(floatx8_t & acc, const mmqw_fra
 #endif
 }
 
+// 16-byte chunk XOR swizzle for KT == 64 (8 chunks of 8 halves per row): eliminates RDNA 3.5 ds_load_b128
+// bank conflicts without row padding and saves 4 KiB LDS per 128x128 buffer (crossing the 32 KiB cliff).
+template <int KT>
+static __device__ __forceinline__ int mmqw_swz(const int row, const int col) {
+    if constexpr (KT == 64) {
+        return col ^ ((row & 7) << 3);
+    } else {
+        return col;
+    }
+}
+
 // fragment for row (lane % 16), k-slice starting at column k0 of an LDS tile with row pitch `pitch` halves
+template <int KT>
 static __device__ __forceinline__ mmqw_frag_t mmqw_load_frag(const half * __restrict__ tile, const int pitch, const int row0, const int k0) {
     const int lane = threadIdx.x % 32;
-    const half * p = tile + (row0 + lane % 16) * pitch + k0;
+    const int r    = row0 + lane % 16;
+    const half * p = tile + r * pitch;
 #if defined(RDNA4)
-    const uint4 v = *(const uint4 *) (p + 8 * (lane / 16));
-    return *(const mmqw_frag_t *) &v;
+    const u32x4_t v = *(const u32x4_t *) (p + mmqw_swz<KT>(r, k0 + 8 * (lane / 16)));
+    return __builtin_bit_cast(mmqw_frag_t, v);
 #else
-    uint4 v[2];
-    v[0] = *(const uint4 *) (p);
-    v[1] = *(const uint4 *) (p + 8);
-    return *(const mmqw_frag_t *) v;
+    const u32x4_t v0 = *(const u32x4_t *) (p + mmqw_swz<KT>(r, k0));
+    const u32x4_t v1 = *(const u32x4_t *) (p + mmqw_swz<KT>(r, k0 + 8));
+    const u32x8_t v  = { v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3] };
+    return __builtin_bit_cast(mmqw_frag_t, v);
 #endif
 }
 
@@ -194,7 +209,7 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
     constexpr int TN      = BN / (16 * WN);   // fragments per warp along n
     constexpr int TM      = BM / (16 * WM);   // fragments per warp along m
     constexpr int NT      = 32 * WN * WM;     // threads
-    constexpr int PITCH   = KT + 8;           // halves per LDS row
+    constexpr int PITCH   = (KT == 64) ? KT : (KT + 8); // halves per LDS row (KT==64 uses XOR swizzle)
     constexpr int KB      = KT / 32;          // q8_0 blocks per row per K tile
     constexpr int NSLICE  = KT / 16;
     constexpr int SU      = NSLICE < 2 ? NSLICE : 2;   // slices unrolled together (bounds the live fragments)
@@ -326,20 +341,21 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
             const int idx = tid + x * NT;
             const int row = idx / A_PER_ROW;
             const int col = (idx % A_PER_ROW) * 8;
+            const int swz_col = mmqw_swz<KT>(row, col);
             if constexpr (XF32) {
-                const float4 f0 = *(const float4 *) &ra[st][2*x + 0];
-                const float4 f1 = *(const float4 *) &ra[st][2*x + 1];
+                const float4 f0 = __builtin_bit_cast(float4, ra[st][2*x + 0]);
+                const float4 f1 = __builtin_bit_cast(float4, ra[st][2*x + 1]);
                 if constexpr (IS_BF16) {
                     const uint4 b = make_uint4(
                         mmqw_f32x2_to_bf16x2(f0.x, f0.y), mmqw_f32x2_to_bf16x2(f0.z, f0.w),
                         mmqw_f32x2_to_bf16x2(f1.x, f1.y), mmqw_f32x2_to_bf16x2(f1.z, f1.w));
-                    *(uint4 *) (as + row * PITCH + col) = b;
+                    *(uint4 *) (as + row * PITCH + swz_col) = b;
                 } else {
                     half2 h[4] = {__floats2half2_rn(f16_sat(f0.x), f16_sat(f0.y)), __floats2half2_rn(f16_sat(f0.z), f16_sat(f0.w)), __floats2half2_rn(f16_sat(f1.x), f16_sat(f1.y)), __floats2half2_rn(f16_sat(f1.z), f16_sat(f1.w))};
-                    *(uint4 *) (as + row * PITCH + col) = *(const uint4 *) h;
+                    *(uint4 *) (as + row * PITCH + swz_col) = *(const uint4 *) h;
                 }
             } else {
-                *(uint4 *) (as + row * PITCH + col) = ra[st][x];
+                *(uint4 *) (as + row * PITCH + swz_col) = ra[st][x];
             }
         }
 #pragma unroll
@@ -353,9 +369,9 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
             if constexpr (IS_BF16) {
                 const int urow = idx / (KT / 16);
                 const int u    = idx % (KT / 16);
-                half * p = bs + urow * PITCH + 16 * u;
-                *(uint4 *) (p)     = rw[st][x];
-                *(uint4 *) (p + 8) = rq[st][x];
+                half * brow = bs + urow * PITCH;
+                *(uint4 *) (brow + mmqw_swz<KT>(urow, 16 * u))     = rw[st][x];
+                *(uint4 *) (brow + mmqw_swz<KT>(urow, 16 * u + 8)) = rq[st][x];
                 GGML_UNUSED_VARS(blk, hf, row, kb, out);
                 continue;
             }
@@ -411,9 +427,9 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
                 out[1].y = mmqw_kq2(q[2], 0x07030502u, c2, s2, b2);
                 out[1].z = mmqw_kq2(q[3], 0x07010500u, c2, s2, b2);
                 out[1].w = mmqw_kq2(q[3], 0x07030502u, c2, s2, b2);
-                half * p = bs + urow * PITCH + 16 * u;
-                *(uint4 *) (p)     = out[0];
-                *(uint4 *) (p + 8) = out[1];
+                half * brow = bs + urow * PITCH;
+                *(uint4 *) (brow + mmqw_swz<KT>(urow, 16 * u))     = out[0];
+                *(uint4 *) (brow + mmqw_swz<KT>(urow, 16 * u + 8)) = out[1];
                 GGML_UNUSED_VARS(blk, hf, row, kb);
                 continue;
             }
@@ -429,9 +445,10 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
             out[1].y = mmqw_dq2(q[2], 0x07030502u, d2, nd2);
             out[1].z = mmqw_dq2(q[3], 0x07010500u, d2, nd2);
             out[1].w = mmqw_dq2(q[3], 0x07030502u, d2, nd2);
-            half * p = bs + row * PITCH + kb * 32 + 16 * hf;
-            *(uint4 *) (p)     = out[0];
-            *(uint4 *) (p + 8) = out[1];
+            half * brow = bs + row * PITCH;
+            const int bcol = kb * 32 + 16 * hf;
+            *(uint4 *) (brow + mmqw_swz<KT>(row, bcol))     = out[0];
+            *(uint4 *) (brow + mmqw_swz<KT>(row, bcol + 8)) = out[1];
         }
     };
 
@@ -447,11 +464,11 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
                 mmqw_frag_t b[TM];
 #pragma unroll
                 for (int i = 0; i < TN; ++i) {
-                    a[i] = mmqw_load_frag(as, PITCH, i * 16, s * 16);
+                    a[i] = mmqw_load_frag<KT>(as, PITCH, i * 16, s * 16);
                 }
 #pragma unroll
                 for (int j = 0; j < TM; ++j) {
-                    b[j] = mmqw_load_frag(bs, PITCH, j * 16, s * 16);
+                    b[j] = mmqw_load_frag<KT>(bs, PITCH, j * 16, s * 16);
                 }
 #pragma unroll
                 for (int i = 0; i < TN; ++i) {
@@ -511,7 +528,7 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
         constexpr int ns = CV - 1;
         constexpr int RT = BN / WN;                       // tokens per round
         constexpr int HT = RT / 2;                        // tokens per thread per round (two threads per channel)
-        static_assert((size_t) (ns + RT) * BM * sizeof(float) <= (size_t) NBUF * (BN + BM) * PITCH * sizeof(half), "LDS");
+        static_assert((size_t) (ns + RT) * BM * sizeof(float) <= 65536, "conv epilogue LDS fits in 64 KiB");
         float * sx = (float *) mmqw_smem;
 #pragma unroll
         for (int i = 0; i < TN; ++i) {
@@ -717,8 +734,10 @@ static __global__ void __launch_bounds__(32 * WN * WM) mul_mat_q_wmma(
 template <ggml_type WT, int BN, int BM, int KT, int WN, int WM, int NBUF, int PF, bool XF32, int HC = 0, bool LZ = false, bool O16 = false, int CV = 0>
 static void launch_mul_mat_q_wmma(const void * W, const void * X, float * dst, int M, int N, int K, int64_t ldx, int64_t ldd, cudaStream_t stream,
         const mmqw_mix_args mix = {}) {
-    constexpr int PITCH = KT + 8;
-    constexpr size_t smem = (size_t) NBUF * (BN + BM) * PITCH * sizeof(half);
+    constexpr int PITCH = (KT == 64) ? KT : (KT + 8);
+    constexpr size_t gemm_smem = (size_t) NBUF * (BN + BM) * PITCH * sizeof(half);
+    constexpr size_t conv_smem = CV > 0 ? (size_t) (CV - 1 + BN / WN) * BM * sizeof(float) : 0;
+    constexpr size_t smem = gemm_smem > conv_smem ? gemm_smem : conv_smem;
     const dim3 grid((M + BM - 1) / BM, (N + BN - 1) / BN, 1);
     mul_mat_q_wmma<WT, BN, BM, KT, WN, WM, NBUF, PF, XF32, HC, LZ, O16, CV><<<grid, 32 * WN * WM, smem, stream>>>(W, X, dst, M, N, K, ldx, ldd, mix);
     CUDA_CHECK(cudaGetLastError());

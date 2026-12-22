@@ -707,7 +707,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
 
-        const int vi = __vsub4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
+        const int vi = ggml_cuda_sub_u6_32(vil | vih); // vi = (vil | vih) - 32
 
         sumf += d8[i] * ggml_cuda_mmq_scale_sumi(sc, ggml_cuda_dp4a(vi, u[i], 0)); // SIMD dot product
     }
@@ -1137,7 +1137,7 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_ncols(
     for (int i = 0; i < QR6_K; ++i) {
         const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
-        vi[i] = __vsub4((vil | vih), 0x20202020);
+        vi[i] = ggml_cuda_sub_u6_32(vil | vih);
         ds[i] = d * (float) scales[4*i];
     }
 
@@ -1181,7 +1181,7 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_ncols_1d(
     for (int i = 0; i < QR6_K; ++i) {
         const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
-        vi[i] = __vsub4((vil | vih), 0x20202020);
+        vi[i] = ggml_cuda_sub_u6_32(vil | vih);
         ds[i] = d * (float) scales[4*i];
     }
 

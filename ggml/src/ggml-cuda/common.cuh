@@ -709,6 +709,16 @@ static __device__ __forceinline__ uint32_t __hgt2_mask(const half2 a, const half
 }
 #endif // (defined(CUDART_VERSION) && CUDART_VERSION < CUDART_HMASK) || defined(GGML_USE_HIP) || (defined(MUSART_VERSION) && MUSART_VERSION < MUSART_HMASK)
 
+// halo-hybrid: for 6-bit unsigned codes in [0, 63] (Q6_K quants / Q3_K scales), (x + 0x60606060u) ^ 0x80808080u
+// computes x - 32 across all 4 bytes with zero inter-byte carry in 2 VALU ops vs 6 ops in HIP __vsub4 (gufo #2290).
+static __device__ __forceinline__ int ggml_cuda_sub_u6_32(const int x) {
+#if defined(GGML_USE_HIP)
+    return (int) (((uint32_t) x + 0x60606060u) ^ 0x80808080u);
+#else
+    return __vsub4(x, 0x20202020);
+#endif
+}
+
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
 #if defined(GGML_USE_HIP)
 #if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)

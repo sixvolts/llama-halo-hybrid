@@ -923,10 +923,65 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+// halo-hybrid: avoid passing pageable host buffers >= 1 MiB directly to hipMemcpy on Linux UMA.
+// HIP permanently registers pageable pages on large copies, causing Linux memory compaction to
+// invalidate GPU mappings and evict all GPU queues for tens of seconds (gufo #2336).
+static bool ggml_hip_copy_pageable_staged(int device, void * dst, const void * src, size_t size, cudaMemcpyKind kind, cudaStream_t stream) {
+    constexpr size_t kThreshold = 1024 * 1024;
+    constexpr size_t kStageSize = 8 * 1024 * 1024;
+    if (size < kThreshold) {
+        return false;
+    }
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) {
+        return false;
+    }
+    const void * host_ptr = (kind == cudaMemcpyHostToDevice) ? src : dst;
+    hipPointerAttribute_t attr = {};
+    hipError_t err = hipPointerGetAttributes(&attr, host_ptr);
+    if (err != hipSuccess) {
+        (void) hipGetLastError();
+    } else if (attr.type != hipMemoryTypeUnregistered) {
+        return false;
+    }
+    static std::mutex stage_mtx;
+    static void * stage_buf = nullptr;
+    std::lock_guard<std::mutex> lock(stage_mtx);
+    if (stage_buf == nullptr) {
+        if (hipHostMalloc(&stage_buf, kStageSize, hipHostMallocNonCoherent) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+    }
+    ggml_cuda_set_device(device);
+    size_t off = 0;
+    while (off < size) {
+        const size_t chunk = std::min(kStageSize, size - off);
+        if (kind == cudaMemcpyHostToDevice) {
+            std::memcpy(stage_buf, (const char *) src + off, chunk);
+            CUDA_CHECK(cudaMemcpyAsync((char *) dst + off, stage_buf, chunk, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(stage_buf, (const char *) src + off, chunk, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::memcpy((char *) dst + off, stage_buf, chunk);
+        }
+        off += chunk;
+    }
+    return true;
+}
+#endif // defined(GGML_USE_HIP) && defined(__linux__)
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    if (ggml_hip_copy_pageable_staged(ctx->device, (char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread)) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP) && defined(__linux__)
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -935,6 +990,11 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    if (ggml_hip_copy_pageable_staged(ctx->device, data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread)) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP) && defined(__linux__)
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -2815,6 +2875,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    if (ggml_hip_copy_pageable_staged(cuda_ctx->device, (char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream())) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP) && defined(__linux__)
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -2825,6 +2890,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    if (ggml_hip_copy_pageable_staged(cuda_ctx->device, data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream())) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP) && defined(__linux__)
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
@@ -3255,6 +3325,11 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
         CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+#ifdef GGML_USE_HIP
+        // ROCm 10.1/10.2 leaves the null-stream fence dirty after hipGraphInstantiate
+        // (ROCm/rocm-systems#15758); querying the null stream clears it without blocking.
+        (void) hipStreamQuery(nullptr);
+#endif // GGML_USE_HIP
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -5687,6 +5762,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+#ifdef GGML_USE_HIP
+            (void) hipStreamQuery(nullptr);
+#endif // GGML_USE_HIP
         }
         if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);

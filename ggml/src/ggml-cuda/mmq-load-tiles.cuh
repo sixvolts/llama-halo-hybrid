@@ -763,7 +763,7 @@ template <ggml_type type, int J, int fallback> static __device__ __forceinline__
         const int shift_high = 2 * ksc;
         const int sc_high = ((get_int_b2(bxi->scales, ksc_high) >> shift_high) << 4) & 0x30303030;
 
-        const int sc = __vsub4(sc_low | sc_high, 0x20202020);
+        const int sc = ggml_cuda_sub_u6_32(sc_low | sc_high);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         const int8_t * sc8 = (const int8_t *) &sc;
@@ -1239,11 +1239,11 @@ template <ggml_type type, int J, int fallback> static __device__ __forceinline__
         const int kq1 = 2*txi - txi % (QI6_K/2) + QI6_K/2;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + kq0] = __vsub4(ql0 | qh0, 0x20202020);
-        x_qs[i*sram_stride + kq1] = __vsub4(ql1 | qh1, 0x20202020);
+        x_qs[i*sram_stride + kq0] = ggml_cuda_sub_u6_32(ql0 | qh0);
+        x_qs[i*sram_stride + kq1] = ggml_cuda_sub_u6_32(ql1 | qh1);
 #else
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq0] = __vsub4(ql0 | qh0, 0x20202020);
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq1] = __vsub4(ql1 | qh1, 0x20202020);
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq0] = ggml_cuda_sub_u6_32(ql0 | qh0);
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq1] = ggml_cuda_sub_u6_32(ql1 | qh1);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 
