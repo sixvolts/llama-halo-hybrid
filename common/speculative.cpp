@@ -478,6 +478,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
+    // halo-hybrid: bounded draft KV + pinned-start context ring (adapted from gufo-org/gufo #2343).
+    // Active when ctx_dft is sized smaller than ctx_tgt (LLAMA_DFLASH_CTX > 0): keeps [0, ring_sink)
+    // pinned and evicts oldest middle positions [ring_head, ring_head + evict) via seq_rm without
+    // shifting RoPE positions.
+    int32_t              ring_cap  = 0;
+    int32_t              ring_sink = 64;
+    std::vector<int32_t> ring_head;
+
     // [per-seq] deferred boundary state
     std::vector<std::vector<float>> pending_g_last;
     std::vector<llama_pos>          pending_pos_last;
@@ -964,6 +972,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
+    // halo-hybrid: bounded draft KV + pinned-start context ring (adapted from gufo-org/gufo #2343).
+    // Active when ctx_dft is sized smaller than ctx_tgt (LLAMA_DFLASH_CTX > 0): keeps [0, ring_sink)
+    // pinned and evicts oldest middle positions [ring_head, ring_head + evict) via seq_rm without
+    // shifting RoPE positions.
+    int32_t              ring_cap  = 0;
+    int32_t              ring_sink = 64;
+    std::vector<int32_t> ring_head;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
@@ -1069,6 +1085,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        const uint32_t n_ctx_dft = llama_n_ctx(ctx_dft);
+        const uint32_t n_ctx_tgt = llama_n_ctx(ctx_tgt);
+        if (n_ctx_dft < n_ctx_tgt) {
+            ring_cap  = (int32_t) (n_ctx_dft / std::max<uint32_t>(1, n_seq));
+            ring_sink = (int32_t) std::max<int64_t>(0, ggml_env_int("LLAMA_DFLASH_RING_SINK", 64));
+            ring_sink = std::min(ring_sink, std::max(0, ring_cap / 4));
+            ring_head.assign(n_seq, ring_sink);
+            LOG_INF("%s: DFlash bounded KV ring active: per-seq cap=%d, pinned sink=%d (target ctx=%u)\n",
+                    __func__, ring_cap, ring_sink, n_ctx_tgt);
+        }
     }
 
     ~common_speculative_impl_draft_dflash() override {
@@ -1154,6 +1181,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                if (ring_cap > 0) {
+                    const int32_t first_pos = (int32_t) batch_in.tokens[i_batch_beg[seq_id] + offset].pos[0];
+                    if (first_pos <= ring_sink || first_pos < ring_head[seq_id]) {
+                        ring_head[seq_id] = ring_sink;
+                    }
+                    const int32_t live     = first_pos <= ring_sink
+                        ? first_pos
+                        : ring_sink + std::max(0, first_pos - ring_head[seq_id]);
+                    const int32_t headroom = block_size + 16;
+                    if (live + n_chunk + headroom > ring_cap) {
+                        const int32_t excess = (live + n_chunk + headroom) - ring_cap;
+                        const int32_t step   = std::max(excess, std::min(64, std::max(1, ring_cap / 16)));
+                        const int32_t avail  = std::max(0, first_pos - ring_head[seq_id]);
+                        const int32_t evict  = std::min(step, avail);
+                        if (evict > 0) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id,
+                                    ring_head[seq_id], ring_head[seq_id] + evict);
+                            ring_head[seq_id] += evict;
+                        }
+                    }
+                }
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
@@ -3183,6 +3232,21 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+
+        // halo-hybrid: optional bounded KV ring for full-attention DFlash/DFlash2 drafters (LLAMA_DFLASH_CTX > 0)
+        if (llama_model_target_layer_ids_n(model_dft) > 0) {
+            const int64_t dflash_ctx = ggml_env_int("LLAMA_DFLASH_CTX", 0);
+            if (dflash_ctx > 0) {
+                const uint32_t n_seq_max = std::max<uint32_t>(1, cparams.n_seq_max);
+                const uint32_t per_seq   = (uint32_t) std::max<int64_t>(256, dflash_ctx);
+                const uint32_t cap_total = ((per_seq * n_seq_max + 255u) / 256u) * 256u;
+                if (cap_total < cparams.n_ctx) {
+                    LOG_INF("%s: capping DFlash draft n_ctx %u -> %u (LLAMA_DFLASH_CTX=%lld x %u seq)\n",
+                            __func__, cparams.n_ctx, cap_total, (long long) dflash_ctx, n_seq_max);
+                    cparams.n_ctx = cap_total;
+                }
+            }
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {

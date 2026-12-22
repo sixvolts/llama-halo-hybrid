@@ -245,6 +245,8 @@ The tables of [HALO-HYBRID.md](../HALO-HYBRID.md#changes-on-by-default) say what
 | `LLAMA_PLE_THREADS` | 8 | host threads for the per-layer embedding gather |
 | `LLAMA_QSA_GATHER` | 16384 (card), 24576 (APU) | context from which QSA decode gathers the selected cells instead of a dense walk (0 = never) |
 | `LLAMA_DFLASH_PMIN_FROM` | 4 | the DFlash `--spec-draft-p-min` cut applies from this block position on |
+| `LLAMA_DFLASH_CTX` | 0 | per-sequence KV cap for full-attention DFlash/DFlash2 drafters (0 = match target context; >0 activates the pinned-start KV ring) |
+| `LLAMA_DFLASH_RING_SINK` | 64 | initial prompt positions pinned at `[0, N)` when the bounded DFlash KV ring evicts |
 
 ## Experiments
 
