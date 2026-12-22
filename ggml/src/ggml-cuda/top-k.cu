@@ -411,6 +411,141 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
     top_k_gather_equal<BLOCK_SIZE>(row_src, row_dst, ncols, threshold, n_equal, base);
 }
 
+// halo-hybrid: register-resident single-block top-k for ncols <= 4096 (gufo #2263 TopKSmallKernel).
+// Reads src once into 4 keys/thread across 1024 threads, runs 4x8-bit radix select in 1 KiB LDS,
+// and emits >thr plus lowest-index ==thr in ascending column order via one packed BlockScan.
+static __global__ __launch_bounds__(1024) void top_k_reg_4096(
+        const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int BLOCK_SIZE = 1024;
+    constexpr int PER_THREAD = 4;
+    constexpr int NWARPS     = BLOCK_SIZE / WARP_SIZE;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_wsum[NWARPS];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_need;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int *         row_dst = dst + (size_t) row * k;
+
+    if (k >= ncols) {
+        for (int i = tid; i < ncols; i += BLOCK_SIZE) {
+            row_dst[i] = i;
+        }
+        return;
+    }
+
+    const int i0 = tid * PER_THREAD;
+    uint32_t key[PER_THREAD];
+#pragma unroll
+    for (int j = 0; j < PER_THREAD; ++j) {
+        key[j] = (i0 + j < ncols) ? top_k_float_to_ordered(row_src[i0 + j]) : 0u;
+    }
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_need   = (uint32_t) k;
+    }
+
+    uint32_t mask = 0u;
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (tid < 256) {
+            hist[tid] = 0u;
+        }
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t want   = s_need;
+#pragma unroll
+        for (int j = 0; j < PER_THREAD; ++j) {
+            if (i0 + j < ncols && (key[j] & mask) == prefix) {
+                atomicAdd(&hist[(key[j] >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            constexpr int BPT = 256 / WARP_SIZE;
+            uint32_t v[BPT];
+            uint32_t sum = 0u;
+#pragma unroll
+            for (int i = 0; i < BPT; ++i) {
+                v[i] = hist[255 - BPT * lane - i];
+                sum += v[i];
+            }
+            const uint32_t incl   = warp_prefix_inclusive_sum<uint32_t>(sum);
+            const uint32_t before = incl - sum;
+            if (before < want && incl >= want) {
+                uint32_t acc = before;
+                int b = 255 - BPT * lane - (BPT - 1);
+#pragma unroll
+                for (int i = 0; i < BPT; ++i) {
+                    if (acc + v[i] >= want) {
+                        b = 255 - BPT * lane - i;
+                        break;
+                    }
+                    acc += v[i];
+                }
+                s_need   = want - acc;
+                s_prefix = prefix | ((uint32_t) b << shift);
+            }
+        }
+        mask |= (255u << shift);
+        __syncthreads();
+    }
+
+    const uint32_t thr  = s_prefix;
+    const uint32_t need = s_need;
+
+    uint32_t gt = 0u, eq = 0u;
+#pragma unroll
+    for (int j = 0; j < PER_THREAD; ++j) {
+        if (i0 + j < ncols) {
+            gt += (key[j] >  thr) ? 1u : 0u;
+            eq += (key[j] == thr) ? 1u : 0u;
+        }
+    }
+
+    const uint32_t packed = gt | (eq << 16);
+    const uint32_t w_inc  = warp_prefix_inclusive_sum<uint32_t>(packed);
+    if (lane == WARP_SIZE - 1) {
+        s_wsum[warp] = w_inc;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t v  = lane < NWARPS ? s_wsum[lane] : 0u;
+        const uint32_t ws = warp_prefix_inclusive_sum<uint32_t>(v);
+        if (lane < NWARPS) {
+            s_wsum[lane] = ws;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t pre     = (warp > 0 ? s_wsum[warp - 1] : 0u) + w_inc - packed;
+    uint32_t       eq_rank = pre >> 16;
+    uint32_t       pos     = (pre & 0xFFFFu) + (eq_rank < need ? eq_rank : need);
+#pragma unroll
+    for (int j = 0; j < PER_THREAD; ++j) {
+        if (i0 + j < ncols) {
+            if (key[j] > thr) {
+                row_dst[pos++] = i0 + j;
+            } else if (key[j] == thr) {
+                if (eq_rank < need) {
+                    row_dst[pos++] = i0 + j;
+                }
+                ++eq_rank;
+            }
+        }
+    }
+}
+
 static bool top_k_small_enabled() {
     static const bool disabled = ggml_env_flag("GGML_CUDA_NO_TOPK_SMALL", false);
     return !disabled;
@@ -608,6 +743,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
 #if defined(GGML_USE_HIP)
+    if (top_k_small_enabled() && ncols <= 4096 && k <= ncols) {
+        top_k_reg_4096<<<nrows, 1024, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        return;
+    }
     if (top_k_small_enabled() && nrows <= 64 && k >= 1 && k <= 32 && ncols > 4096 && ncols <= 262144 && k <= ncols) {
         top_k_small_k_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;

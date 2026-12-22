@@ -277,6 +277,78 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 }
 
+#if defined(GGML_USE_HIP)
+// halo-hybrid: one-pass rank-based router top-k for 512-expert sigmoid routing at decode/verify widths
+// (gufo #2263 RouterSelectKernel). One 512-thread block per token replaces 10+ dependent warp argmax rounds.
+template <bool has_bias>
+__launch_bounds__(512)
+static __global__ void topk_moe_rank_512_cuda(const float * __restrict__ logits,
+                                              float * __restrict__       weights,
+                                              int32_t * __restrict__     ids,
+                                              const float * __restrict__ bias,
+                                              const int                  n_expert_used,
+                                              const float                clamp_val,
+                                              const float                scale_val,
+                                              const bool                 with_norm) {
+    __shared__ float4  skey[128];
+    __shared__ int32_t s_ids[32];
+    __shared__ float   s_wt[32];
+    __shared__ float   s_inv_sum;
+
+    const int row = blockIdx.x;
+    const int e   = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    float p = 1.0f / (1.0f + expf(-logits[(size_t) row * 512 + e]));
+    if (__isnanf(p)) {
+        p = -FLT_MAX;
+    }
+    float key = p;
+    if constexpr (has_bias) {
+        key = p + bias[e];
+        if (__isnanf(key)) {
+            key = -FLT_MAX;
+        }
+    }
+    reinterpret_cast<float *>(skey)[e] = key;
+    __syncthreads();
+
+    int rank = 0;
+#pragma unroll 8
+    for (int j = 0; j < 128; ++j) {
+        const float4 k4 = skey[j];
+        const int    b  = 4 * j;
+        rank += (k4.x > key || (k4.x == key && b + 0 < e)) ? 1 : 0;
+        rank += (k4.y > key || (k4.y == key && b + 1 < e)) ? 1 : 0;
+        rank += (k4.z > key || (k4.z == key && b + 2 < e)) ? 1 : 0;
+        rank += (k4.w > key || (k4.w == key && b + 3 < e)) ? 1 : 0;
+    }
+    if (rank < n_expert_used) {
+        s_ids[rank] = e;
+        s_wt[rank]  = p;
+    }
+    __syncthreads();
+
+    if (e == 0) {
+        float inv = 1.0f;
+        if (with_norm) {
+            float sum = 0.0f;
+            for (int r = 0; r < n_expert_used; ++r) {
+                sum += s_wt[r];
+            }
+            inv = 1.0f / fmaxf(sum, clamp_val);
+        }
+        s_inv_sum = inv;
+    }
+    __syncthreads();
+
+    if (e < n_expert_used) {
+        ids[(size_t) row * 512 + e]               = s_ids[e];
+        weights[(size_t) row * n_expert_used + e] = s_wt[e] * s_inv_sum * scale_val;
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 template<bool has_bias>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const float *               logits,
@@ -339,6 +411,13 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 512:
+#if defined(GGML_USE_HIP)
+            if (n_rows <= 64 && n_expert_used <= 32 && config.use_sigmoid && !config.delayed_softmax) {
+                topk_moe_rank_512_cuda<has_bias><<<n_rows, 512, 0, stream>>>(
+                    logits, weights, ids, bias, n_expert_used, clamp_val, scale_val, config.with_norm);
+                break;
+            }
+#endif // defined(GGML_USE_HIP)
             ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
