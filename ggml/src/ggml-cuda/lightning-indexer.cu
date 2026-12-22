@@ -576,6 +576,322 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
+#if defined(GGML_USE_HIP)
+// halo-hybrid: RDNA3/RDNA4 F16 WMMA lightning indexer for n_embd == 128, n_head == 4, TYPE_K == F16
+// (adapted from gufo IndexerScoreDecodeMmaKernel / IndexerScoreMmaKernel for both gfx11 and gfx12).
+// Uses A = tokens (16 x 16), B = keys (16 x 16) so lane (l % 16) owns key (k0 + l % 16) for coalesced
+// 16-float score stores, with per-16-key warp-level masked-tile early-exit via __any.
+typedef __attribute__((ext_vector_type(8)))  float    li_f32x8_t;
+typedef __attribute__((ext_vector_type(16))) _Float16 li_f16x16_t;
+typedef __attribute__((ext_vector_type(8)))  _Float16 li_f16x8_t;
+
+#if defined(RDNA4)
+typedef li_f16x8_t  li_frag_t;
+#else
+typedef li_f16x16_t li_frag_t;
+#endif
+
+static __device__ __forceinline__ li_f32x8_t li_wmma_f16(const li_frag_t & a, const li_frag_t & b, const li_f32x8_t & acc) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+#elif defined(AMD_WMMA_AVAILABLE)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+#else
+    GGML_UNUSED_VARS(a, b, acc);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int TOKENS_PER_BLOCK, int K_VECS_PER_BLOCK>
+static __global__ __launch_bounds__(256) void lightning_indexer_kernel_wmma_hip(
+        const float * __restrict__ Q, const char * __restrict__ K,
+        const float * __restrict__ W, const half * __restrict__ M,
+        float * __restrict__ dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3) {
+    GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
+    static_assert(TOKENS_PER_BLOCK == 8 || TOKENS_PER_BLOCK == 32, "supported token tile sizes");
+    constexpr int N_EMBD    = 128;
+    constexpr int N_HEAD    = 4;
+    constexpr int Q_STRIDE  = N_HEAD * N_EMBD + 8; // +8 halves padding avoids LDS bank conflicts
+    constexpr int N_WAVES   = 8;
+    constexpr int TILES_PER_WAVE = K_VECS_PER_BLOCK / (16 * N_WAVES);
+
+    __shared__ __attribute__((aligned(16))) _Float16 qs[TOKENS_PER_BLOCK][Q_STRIDE];
+    __shared__ float ws[TOKENS_PER_BLOCK][N_HEAD];
+
+    const int tid      = threadIdx.y * 32 + threadIdx.x;
+    const int wave     = threadIdx.y;
+    const int lane     = threadIdx.x;
+    const int ln       = lane & 15;
+    const int hi       = lane >> 4;
+    const int t0       = blockIdx.y * TOKENS_PER_BLOCK;
+    const int i_stream = blockIdx.z;
+
+    // Stage Q [TOKENS_PER_BLOCK, N_HEAD, N_EMBD] as F16 and W [TOKENS_PER_BLOCK, N_HEAD] as F32 into LDS
+    constexpr int Q_VECS = TOKENS_PER_BLOCK * N_HEAD * (N_EMBD / 4);
+#pragma unroll
+    for (int i = tid; i < Q_VECS; i += 256) {
+        const int tt = i >> 7;                // i / 128
+        const int h  = (i >> 5) & 3;          // (i / 32) % 4
+        const int d4 = i & 31;                // i % 32
+        const int t  = t0 + tt;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (t < n_batch) {
+            v = *(const float4 *) ((const char *) Q + h * nbq1 + t * nbq2 + i_stream * nbq3 + d4 * sizeof(float4));
+        }
+        const int off = h * N_EMBD + d4 * 4;
+        qs[tt][off + 0] = static_cast<_Float16>(v.x);
+        qs[tt][off + 1] = static_cast<_Float16>(v.y);
+        qs[tt][off + 2] = static_cast<_Float16>(v.z);
+        qs[tt][off + 3] = static_cast<_Float16>(v.w);
+    }
+
+    if (tid < TOKENS_PER_BLOCK * N_HEAD) {
+        const int tt = tid / N_HEAD;
+        const int h  = tid % N_HEAD;
+        const int t  = t0 + tt;
+        ws[tt][h] = (t < n_batch)
+            ? ((const float *) ((const char *) W + t * nbw1 + i_stream * nbw3))[h]
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const char * m_stream = (const char *) M + (i_stream % nem3) * nbm3;
+    char *       d_stream = (char *) dst + i_stream * nb3;
+    const char * k_stream = K + i_stream * nbk3;
+
+    for (int tile = 0; tile < TILES_PER_WAVE; ++tile) {
+        const int k0  = blockIdx.x * K_VECS_PER_BLOCK + (wave * TILES_PER_WAVE + tile) * 16;
+        if (k0 >= n_kv) {
+            break;
+        }
+        const int key = k0 + ln;
+        const bool key_ok = key < n_kv;
+
+        if constexpr (TOKENS_PER_BLOCK == 8) {
+#if defined(RDNA4)
+            constexpr int NE = 8;
+            const bool owns_out = (hi == 0) && key_ok;
+            float mv[NE];
+            bool any_active = false;
+#pragma unroll
+            for (int e = 0; e < NE; ++e) {
+                const int t = t0 + e;
+                if (owns_out && t < n_batch) {
+                    const float m = __half2float(((const half *) (m_stream + t * nbm1))[key]);
+                    mv[e] = m;
+                    if (m != -INFINITY) { any_active = true; }
+                } else {
+                    mv[e] = -INFINITY;
+                }
+            }
+            if (!__any(any_active)) {
+                if (owns_out) {
+#pragma unroll
+                    for (int e = 0; e < NE; ++e) {
+                        const int t = t0 + e;
+                        if (t < n_batch) {
+                            ((float *) (d_stream + t * nb1))[key] = -INFINITY;
+                        }
+                    }
+                }
+                continue;
+            }
+            const _Float16 * kr = (const _Float16 *) (k_stream + (key_ok ? key : (int) (n_kv - 1)) * nbk2);
+            li_frag_t b[8];
+#pragma unroll
+            for (int st = 0; st < 8; ++st) {
+                b[st] = *(const li_frag_t *) (kr + st * 16 + hi * 8);
+            }
+            float total[NE] = {};
+#pragma nounroll
+            for (int h = 0; h < N_HEAD; ++h) {
+                li_f32x8_t acc = {};
+#pragma unroll
+                for (int st = 0; st < 8; ++st) {
+                    const li_frag_t a = *(const li_frag_t *) (&qs[ln & 7][h * N_EMBD + st * 16 + hi * 8]);
+                    acc = li_wmma_f16(a, b[st], acc);
+                }
+                if (hi == 0) {
+#pragma unroll
+                    for (int e = 0; e < NE; ++e) {
+                        total[e] = fmaf(fmaxf(acc[e], 0.0f), ws[e][h], total[e]);
+                    }
+                }
+            }
+            if (owns_out) {
+#pragma unroll
+                for (int e = 0; e < NE; ++e) {
+                    const int t = t0 + e;
+                    if (t < n_batch) {
+                        ((float *) (d_stream + t * nb1))[key] = total[e] + mv[e];
+                    }
+                }
+            }
+#else
+            constexpr int NE = 4;
+            float mv[NE];
+            bool any_active = false;
+#pragma unroll
+            for (int e = 0; e < NE; ++e) {
+                const int t = t0 + 2 * e + hi;
+                if (key_ok && t < n_batch) {
+                    const float m = __half2float(((const half *) (m_stream + t * nbm1))[key]);
+                    mv[e] = m;
+                    if (m != -INFINITY) { any_active = true; }
+                } else {
+                    mv[e] = -INFINITY;
+                }
+            }
+            if (!__any(any_active)) {
+                if (key_ok) {
+#pragma unroll
+                    for (int e = 0; e < NE; ++e) {
+                        const int t = t0 + 2 * e + hi;
+                        if (t < n_batch) {
+                            ((float *) (d_stream + t * nb1))[key] = -INFINITY;
+                        }
+                    }
+                }
+                continue;
+            }
+            const _Float16 * kr = (const _Float16 *) (k_stream + (key_ok ? key : (int) (n_kv - 1)) * nbk2);
+            li_frag_t b[8];
+#pragma unroll
+            for (int st = 0; st < 8; ++st) {
+                b[st] = *(const li_frag_t *) (kr + st * 16);
+            }
+            float total[NE] = {};
+#pragma nounroll
+            for (int h = 0; h < N_HEAD; ++h) {
+                li_f32x8_t acc = {};
+#pragma unroll
+                for (int st = 0; st < 8; ++st) {
+                    const li_frag_t a = *(const li_frag_t *) (&qs[ln & 7][h * N_EMBD + st * 16]);
+                    acc = li_wmma_f16(a, b[st], acc);
+                }
+#pragma unroll
+                for (int e = 0; e < NE; ++e) {
+                    total[e] = fmaf(fmaxf(acc[e], 0.0f), ws[2 * e + hi][h], total[e]);
+                }
+            }
+            if (key_ok) {
+#pragma unroll
+                for (int e = 0; e < NE; ++e) {
+                    const int t = t0 + 2 * e + hi;
+                    if (t < n_batch) {
+                        ((float *) (d_stream + t * nb1))[key] = total[e] + mv[e];
+                    }
+                }
+            }
+#endif // defined(RDNA4)
+        } else {
+            // TOKENS_PER_BLOCK == 32: two 16-token WMMA tiles sharing the loaded 16-key tile
+            float mv0[8], mv1[8];
+            bool any_active = false;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+#if defined(RDNA4)
+                const int tt0 = 8 * hi + e;
+#else
+                const int tt0 = 2 * e + hi;
+#endif
+                const int ta = t0 + tt0;
+                const int tb = t0 + 16 + tt0;
+                if (key_ok && ta < n_batch) {
+                    const float m = __half2float(((const half *) (m_stream + ta * nbm1))[key]);
+                    mv0[e] = m;
+                    if (m != -INFINITY) { any_active = true; }
+                } else {
+                    mv0[e] = -INFINITY;
+                }
+                if (key_ok && tb < n_batch) {
+                    const float m = __half2float(((const half *) (m_stream + tb * nbm1))[key]);
+                    mv1[e] = m;
+                    if (m != -INFINITY) { any_active = true; }
+                } else {
+                    mv1[e] = -INFINITY;
+                }
+            }
+            if (!__any(any_active)) {
+                if (key_ok) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+#if defined(RDNA4)
+                        const int tt0 = 8 * hi + e;
+#else
+                        const int tt0 = 2 * e + hi;
+#endif
+                        const int ta = t0 + tt0;
+                        const int tb = t0 + 16 + tt0;
+                        if (ta < n_batch) { ((float *) (d_stream + ta * nb1))[key] = -INFINITY; }
+                        if (tb < n_batch) { ((float *) (d_stream + tb * nb1))[key] = -INFINITY; }
+                    }
+                }
+                continue;
+            }
+            const _Float16 * kr = (const _Float16 *) (k_stream + (key_ok ? key : (int) (n_kv - 1)) * nbk2);
+            li_frag_t b[8];
+#pragma unroll
+            for (int st = 0; st < 8; ++st) {
+#if defined(RDNA4)
+                b[st] = *(const li_frag_t *) (kr + st * 16 + hi * 8);
+#else
+                b[st] = *(const li_frag_t *) (kr + st * 16);
+#endif
+            }
+            float total0[8] = {}, total1[8] = {};
+#pragma nounroll
+            for (int h = 0; h < N_HEAD; ++h) {
+                li_f32x8_t acc0 = {}, acc1 = {};
+#pragma unroll
+                for (int st = 0; st < 8; ++st) {
+#if defined(RDNA4)
+                    const li_frag_t a0 = *(const li_frag_t *) (&qs[ln][h * N_EMBD + st * 16 + hi * 8]);
+                    const li_frag_t a1 = *(const li_frag_t *) (&qs[16 + ln][h * N_EMBD + st * 16 + hi * 8]);
+#else
+                    const li_frag_t a0 = *(const li_frag_t *) (&qs[ln][h * N_EMBD + st * 16]);
+                    const li_frag_t a1 = *(const li_frag_t *) (&qs[16 + ln][h * N_EMBD + st * 16]);
+#endif
+                    acc0 = li_wmma_f16(a0, b[st], acc0);
+                    acc1 = li_wmma_f16(a1, b[st], acc1);
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+#if defined(RDNA4)
+                    const int tt0 = 8 * hi + e;
+#else
+                    const int tt0 = 2 * e + hi;
+#endif
+                    total0[e] = fmaf(fmaxf(acc0[e], 0.0f), ws[tt0][h],      total0[e]);
+                    total1[e] = fmaf(fmaxf(acc1[e], 0.0f), ws[16 + tt0][h], total1[e]);
+                }
+            }
+            if (key_ok) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+#if defined(RDNA4)
+                    const int tt0 = 8 * hi + e;
+#else
+                    const int tt0 = 2 * e + hi;
+#endif
+                    const int ta = t0 + tt0;
+                    const int tb = t0 + 16 + tt0;
+                    if (ta < n_batch) { ((float *) (d_stream + ta * nb1))[key] = total0[e] + mv0[e]; }
+                    if (tb < n_batch) { ((float *) (d_stream + tb * nb1))[key] = total1[e] + mv1[e]; }
+                }
+            }
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -735,6 +1051,20 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ABORT("fatal error");
 
     } else if (n_embd == 128 && n_head == 4 && n_batch >= 9) {
+#if defined(GGML_USE_HIP)
+        if (k->type == GGML_TYPE_F16 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+            constexpr int TOKENS_PER_BLOCK = 32;
+            constexpr int K_VECS_PER_BLOCK = 512;
+            dim3 block(32, 8);
+            dim3 grid((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK,
+                      (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK,
+                      n_stream);
+            lightning_indexer_kernel_wmma_hip<TOKENS_PER_BLOCK, K_VECS_PER_BLOCK><<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
+#endif // defined(GGML_USE_HIP)
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
         constexpr int TOKENS_PER_BLOCK = 16;
@@ -745,61 +1075,73 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
         LIGHTNING_INDEXER_TILE_DISPATCH(16, 128, 4, k)
-    } else if (n_embd == 128 && n_head == 4 && n_batch >= 5) {
-        // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
-        constexpr int WARPS_PER_BLOCK = 8;
-        constexpr int K_VECS_PER_BLOCK = 64;
-        constexpr int TOKENS_PER_BLOCK = 8;
+    } else if (n_embd == 128 && n_head == 4 && n_batch >= 1) {
+#if defined(GGML_USE_HIP)
+        if (k->type == GGML_TYPE_F16 && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+            constexpr int TOKENS_PER_BLOCK = 8;
+            constexpr int K_VECS_PER_BLOCK = 256;
+            dim3 block(32, 8);
+            dim3 grid((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK,
+                      (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK,
+                      n_stream);
+            lightning_indexer_kernel_wmma_hip<TOKENS_PER_BLOCK, K_VECS_PER_BLOCK><<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
+#endif // defined(GGML_USE_HIP)
+        if (n_batch >= 5) {
+            constexpr int WARPS_PER_BLOCK = 8;
+            constexpr int K_VECS_PER_BLOCK = 64;
+            constexpr int TOKENS_PER_BLOCK = 8;
 
-        dim3 block(32, WARPS_PER_BLOCK);
-        int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
-        int num_batch_blocks = (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK;
-        dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
+            dim3 block(32, WARPS_PER_BLOCK);
+            int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
+            int num_batch_blocks = (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK;
+            dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
-        LIGHTNING_INDEXER_TILE_DISPATCH(8, 128, 4, k)
-    } else if (n_embd == 128 && n_head == 4 && n_batch >= 3) {
-        // MTP verify width (n_batch = 3..4): read each K row once for all 3-4 verify tokens
-        constexpr int WARPS_PER_BLOCK = 8;
-        constexpr int K_VECS_PER_BLOCK = 64;
-        constexpr int TOKENS_PER_BLOCK = 4;
+            LIGHTNING_INDEXER_TILE_DISPATCH(8, 128, 4, k)
+        } else if (n_batch >= 3) {
+            constexpr int WARPS_PER_BLOCK = 8;
+            constexpr int K_VECS_PER_BLOCK = 64;
+            constexpr int TOKENS_PER_BLOCK = 4;
 
-        dim3 block(32, WARPS_PER_BLOCK);
-        int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
-        int num_batch_blocks = (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK;
-        dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
+            dim3 block(32, WARPS_PER_BLOCK);
+            int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
+            int num_batch_blocks = (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK;
+            dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
-        LIGHTNING_INDEXER_TILE_DISPATCH(4, 128, 4, k)
-    } else if (n_embd == 128 && n_head == 4 && n_batch == 2) {
-        // MTP verify width (n_batch = 2): read each K row once for both tokens
-        constexpr int WARPS_PER_BLOCK = 4;
-        constexpr int K_VECS_PER_BLOCK = 64;
-        constexpr int TOKENS_PER_BLOCK = 2;
+            LIGHTNING_INDEXER_TILE_DISPATCH(4, 128, 4, k)
+        } else if (n_batch == 2) {
+            constexpr int WARPS_PER_BLOCK = 4;
+            constexpr int K_VECS_PER_BLOCK = 64;
+            constexpr int TOKENS_PER_BLOCK = 2;
 
-        dim3 block(32, WARPS_PER_BLOCK);
-        int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
-        int num_batch_blocks = 1;
-        dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
+            dim3 block(32, WARPS_PER_BLOCK);
+            int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
+            int num_batch_blocks = 1;
+            dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
-        LIGHTNING_INDEXER_TILE_DISPATCH(2, 128, 4, k)
-    } else if (n_embd == 128 && n_head == 4) {
-        // a batch smaller than a token tile, use vector kernel
-        constexpr int K_VECS_PER_WARP = 8;
-        constexpr int WARPS_PER_BLOCK = 8;
-        constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+            LIGHTNING_INDEXER_TILE_DISPATCH(2, 128, 4, k)
+        } else {
+            constexpr int K_VECS_PER_WARP = 8;
+            constexpr int WARPS_PER_BLOCK = 8;
+            constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
 
-        dim3 block(32, WARPS_PER_BLOCK);
-        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
-        dim3 grid(num_kv_blocks, n_batch, n_stream);
+            dim3 block(32, WARPS_PER_BLOCK);
+            int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+            dim3 grid(num_kv_blocks, n_batch, n_stream);
 
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F16)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_0)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_1)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q5_0)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q5_1)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q8_0)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_BF16)
-        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F32)
-        GGML_ABORT("fatal error");
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q8_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_BF16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F32)
+            GGML_ABORT("fatal error");
+        }
     } else {
         GGML_ABORT("fatal error");
     }

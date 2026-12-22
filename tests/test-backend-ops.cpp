@@ -14197,6 +14197,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+    // NemoChonk nh=4 F16 WMMA tail edges (decode TOKENS=8 & prefill TOKENS=32)
+    for (int kv : { 1, 7, 65, 513 }) {
+        for (int bs : { 3, 8, 33 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F16));
+        }
+    }
 
     return test_cases;
 }
