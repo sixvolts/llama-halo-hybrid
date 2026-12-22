@@ -1605,6 +1605,9 @@ struct ggml_backend_cuda_context {
     float *             hc_rstd_buf = nullptr;
     size_t              hc_rstd_cap = 0;   // floats
 
+    // halo-hybrid: persistent 1-bit sign-shortlist side-cache for MTP draft output heads (draft-head.cu)
+    struct ggml_cuda_draft_head_cache * draft_head = nullptr;
+
 #ifdef USE_CUDA_GRAPH
     // Map from graph key to cuda_graph - allows multiple graphs per context when the
     // computation is split across CPU/GPU (e.g., with --n-cpu-moe), and when the same

@@ -26,6 +26,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diagmask.cuh"
 #include "ggml-cuda/diag.cuh"
+#include "ggml-cuda/draft-head.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -840,6 +841,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(hc_mix_scratch));
     }
+    ggml_cuda_draft_head_cache_free(*this);
     for (auto & e : qsa_mask_skip) {
         if (e.buf != nullptr) {
             ggml_cuda_set_device(device);
@@ -2149,6 +2151,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        return;
+    }
+
+    // halo-hybrid: 1-bit sign-shortlist MTP draft head (draft-head.cu)
+    if (ggml_cuda_draft_head_mul_mat(ctx, src0, src1, dst)) {
         return;
     }
 

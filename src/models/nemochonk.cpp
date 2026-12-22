@@ -250,6 +250,10 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             res->t_logits = logits;
         } else {
             res->t_logits = build_lora_mm(model.output, x);
+            if (res->t_logits->op == GGML_OP_MUL_MAT) {
+                // halo-hybrid: hint backend to use the 1-bit sign-shortlist draft head (draft-head.cu)
+                res->t_logits->op_params[1] = 1;
+            }
         }
     } else {
         res->t_logits = build_lora_mm(model.output, x);
