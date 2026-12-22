@@ -288,6 +288,7 @@ public:
     // halo-hybrid: per-cell position for ggml_kq_mask_build (-1: empty or not the ubatch's one sequence)
     void set_input_pos_kv    (ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t lo = 0) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t lo = 0) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -524,6 +525,7 @@ public:
     // halo-hybrid: per-cell position for ggml_kq_mask_build (-1: empty or not the ubatch's one sequence)
     void set_input_pos_kv    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
