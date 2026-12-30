@@ -364,6 +364,7 @@ struct server_slot {
         n_predict_max = -1;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
+        llama_set_logit_screen_margin(ctx_tgt, id, -INFINITY);
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1942,6 +1943,15 @@ private:
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            }
+
+            float screen_margin = -INFINITY;
+            if (!need_pre_sample_logits && common_sampler_screen_margin(slot.smpl.get(), &screen_margin)) {
+                llama_set_logit_screen_margin(ctx_tgt, slot.id, screen_margin);
+                SLT_DBG(slot, "logit head screen enabled: margin = %.4f (chain: %s)\n", screen_margin, common_sampler_print(slot.smpl.get()).c_str());
+            } else {
+                llama_set_logit_screen_margin(ctx_tgt, slot.id, -INFINITY);
+                SLT_DBG(slot, "logit head screen disabled (need_pre=%d, chain: %s)\n", (int) need_pre_sample_logits, common_sampler_print(slot.smpl.get()).c_str());
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());

@@ -1448,6 +1448,17 @@ extern "C" {
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
 
+    // halo-hybrid: conservative lossless output-head logit screening margin per sequence.
+    // When set to a finite margin <= 0 (e.g. 0 for greedy, temp * log(min_p) for min-p), backends
+    // may prune vocab rows provably below l_max + margin (setting them to -INFINITY) while keeping
+    // all surviving rows exact. Pass -INFINITY (or NaN) to disable screening for seq_id.
+    LLAMA_API void llama_set_logit_screen_margin(struct llama_context * ctx, llama_seq_id seq_id, float margin);
+
+    // Inspect a sampler (or sampler chain) and compute a conservative lossless logit screening margin.
+    // Returns true and writes *margin_out <= 0 only when pruning logits < l_max + *margin_out cannot
+    // change the post-sampler distribution (greedy or min_p with min_keep <= 1, no top_k/top_p/penalties/etc.).
+    LLAMA_API bool llama_sampler_chain_screen_margin(const struct llama_sampler * smpl, float * margin_out);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);

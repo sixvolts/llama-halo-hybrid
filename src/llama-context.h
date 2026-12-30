@@ -292,6 +292,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, int lane = 0);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    void set_logit_screen_margin(llama_seq_id seq_id, float margin);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -402,6 +403,9 @@ private:
     };
 
     sampling_info sampling;
+
+    // halo-hybrid: conservative per-sequence output-head logit screening margin (<= 0 when enabled)
+    std::map<llama_seq_id, float> screen_margins;
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE

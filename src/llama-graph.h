@@ -852,6 +852,8 @@ struct llm_graph_params {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+    float logit_screen_margin = -INFINITY;
+
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
@@ -936,6 +938,12 @@ struct llm_graph_params {
 
         if (cparams.draft_vocab_prefix != other.cparams.draft_vocab_prefix ||
             cparams.draft_vocab_tail   != other.cparams.draft_vocab_tail) {
+            return false;
+        }
+
+        const bool same_screen = (logit_screen_margin == other.logit_screen_margin) ||
+            (!std::isfinite(logit_screen_margin) && !std::isfinite(other.logit_screen_margin));
+        if (!same_screen) {
             return false;
         }
 
@@ -1099,6 +1107,8 @@ struct llm_graph_context {
     const llama_prec_policy * prec_policy;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    const float logit_screen_margin;
 
     const llm_graph_cb & cb_func;
 

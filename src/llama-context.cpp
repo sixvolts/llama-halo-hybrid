@@ -3850,24 +3850,70 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                                      int   lane) const {
+    float logit_screen_margin = -INFINITY;
+    if ((gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+            n_outputs >= 1 && n_outputs <= 16 &&
+            !cparams.embeddings &&
+            (!loras || loras->empty()) &&
+            ubatch.output && ubatch.seq_id && ubatch.n_seq_id &&
+            (!screen_margins.empty() || !sampling.samplers.empty())) {
+        bool all_ok = true;
+        bool any_out = false;
+        float min_margin = 0.0f;
+        for (uint32_t i = 0; i < ubatch.n_tokens && all_ok; ++i) {
+            if (!ubatch.output[i]) {
+                continue;
+            }
+            if (ubatch.n_seq_id[i] <= 0) {
+                all_ok = false;
+                break;
+            }
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const llama_seq_id sid = ubatch.seq_id[i][j];
+                float m = -INFINITY;
+                bool ok = false;
+                auto it = screen_margins.find(sid);
+                if (it != screen_margins.end()) {
+                    m  = it->second;
+                    ok = std::isfinite(m) && m <= 0.0f && m >= -12.0f;
+                } else {
+                    auto sit = sampling.samplers.find(sid);
+                    if (sit != sampling.samplers.end()) {
+                        ok = llama_sampler_chain_screen_margin(sit->second, &m);
+                    }
+                }
+                if (!ok) {
+                    all_ok = false;
+                    break;
+                }
+                min_margin = any_out ? std::min(min_margin, m) : m;
+                any_out = true;
+            }
+        }
+        if (all_ok && any_out) {
+            logit_screen_margin = min_margin;
+        }
+    }
+
     return {
-        /*.arch        =*/ model.arch,
-        /*.hparams     =*/ model.hparams,
-        /*.cparams     =*/ cparams,
-        /*.ubatch      =*/ ubatch,
-        /*.gtype       =*/ gtype,
-        /*.sched       =*/ lane_sched(lane),
-        /*.backend_cpu =*/ backend_cpu,
-        /*.cvec        =*/ cvec.get(),
-        /*.loras       =*/ loras.get(),
-        /*.mctx        =*/ mctx,
-        /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
-        /*.prec_policy =*/ &model.prec_policy,
-        /*.samplers    =*/ sampling.samplers,
-        /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
-        /*.res         =*/ res,
+        /*.arch                =*/ model.arch,
+        /*.hparams             =*/ model.hparams,
+        /*.cparams             =*/ cparams,
+        /*.ubatch              =*/ ubatch,
+        /*.gtype               =*/ gtype,
+        /*.sched               =*/ lane_sched(lane),
+        /*.backend_cpu         =*/ backend_cpu,
+        /*.cvec                =*/ cvec.get(),
+        /*.loras               =*/ loras.get(),
+        /*.mctx                =*/ mctx,
+        /*.cross               =*/ &cross,
+        /*.moe_cache           =*/ moe_cache.get(),
+        /*.prec_policy         =*/ &model.prec_policy,
+        /*.samplers            =*/ sampling.samplers,
+        /*.logit_screen_margin =*/ logit_screen_margin,
+        /*.n_outputs           =*/ n_outputs,
+        /*.cb                  =*/ graph_get_cb(),
+        /*.res                 =*/ res,
     };
 }
 
@@ -5599,8 +5645,20 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     return ctx->get_embeddings_layer_inp(lid);
 }
 
+void llama_context::set_logit_screen_margin(llama_seq_id seq_id, float margin) {
+    if (std::isfinite(margin) && margin <= 0.0f && margin >= -12.0f) {
+        screen_margins[seq_id] = margin;
+    } else {
+        screen_margins.erase(seq_id);
+    }
+}
+
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+void llama_set_logit_screen_margin(llama_context * ctx, llama_seq_id seq_id, float margin) {
+    ctx->set_logit_screen_margin(seq_id, margin);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

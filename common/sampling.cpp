@@ -844,6 +844,14 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
     return common_reasoning_budget_force(gsmpl->rbudget);
 }
 
+bool common_sampler_screen_margin(const struct common_sampler * gsmpl, float * margin_out) {
+    if (!gsmpl || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr || gsmpl->params.n_probs > 0) {
+        return false;
+    }
+
+    return llama_sampler_chain_screen_margin(gsmpl->chain, margin_out);
+}
+
 // helpers
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {

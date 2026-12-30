@@ -104,6 +104,10 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
+// halo-hybrid: returns true and writes conservative lossless logit screening margin <= 0 if
+// gsmpl has no grammar, no reasoning budget, n_probs == 0, and a lossless-screenable sampler chain.
+bool common_sampler_screen_margin(const struct common_sampler * gsmpl, float * margin_out);
+
 // helpers
 
 // access the internal list of current candidate tokens

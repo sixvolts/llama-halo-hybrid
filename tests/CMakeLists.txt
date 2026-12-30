@@ -361,3 +361,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_test(test-peer-copy-batch LABEL halo)
     set_property(TEST test-peer-copy-batch PROPERTY SKIP_RETURN_CODE 77)
 endif()
+
+# halo-hybrid: 3-stage RaBitQ output-head screening + sampler margin + wide-row HIP argsort
+llama_build(test-head-screen.cpp)
+llama_test(test-head-screen LABEL halo)
+set_property(TEST test-head-screen PROPERTY SKIP_RETURN_CODE 77)

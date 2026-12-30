@@ -1620,6 +1620,8 @@ struct ggml_backend_cuda_context {
 
     // halo-hybrid: persistent 1-bit sign-shortlist side-cache for MTP draft output heads (draft-head.cu)
     struct ggml_cuda_draft_head_cache * draft_head = nullptr;
+    // halo-hybrid: persistent 3-stage RaBitQ output-head screening cache (head-screen.cu)
+    struct ggml_cuda_head_screen_cache * head_screen = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from graph key to cuda_graph - allows multiple graphs per context when the

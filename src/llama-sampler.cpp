@@ -4403,3 +4403,148 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
 }
+
+namespace {
+
+struct screen_margin_state {
+    float cur_temp   = 1.0f;
+    float margin     = -INFINITY;
+    bool  has_bound  = false;
+    bool  terminated = false;
+};
+
+static bool screen_margin_walk(const struct llama_sampler * smpl, screen_margin_state & st) {
+    if (smpl == nullptr || smpl->iface == nullptr) {
+        return false;
+    }
+    if (st.terminated) {
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_chain_i) {
+        const auto * chain = (const struct llama_sampler_chain *) smpl->ctx;
+        for (const auto & entry : chain->samplers) {
+            if (!screen_margin_walk(entry.ptr, st)) {
+                return false;
+            }
+            if (st.terminated) {
+                break;
+            }
+        }
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_empty_i) {
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_top_k_i) {
+        const auto * ctx = (const struct llama_sampler_top_k *) smpl->ctx;
+        if (ctx->k <= 0) {
+            return true;
+        }
+        if (ctx->k == 1) {
+            st.margin     = 0.0f;
+            st.has_bound  = true;
+            st.terminated = true;
+            return true;
+        }
+        return false;
+    }
+    if (smpl->iface == &llama_sampler_top_p_i) {
+        const auto * ctx = (const struct llama_sampler_top_p *) smpl->ctx;
+        return ctx->p >= 1.0f;
+    }
+    if (smpl->iface == &llama_sampler_typical_i) {
+        const auto * ctx = (const struct llama_sampler_typical *) smpl->ctx;
+        return ctx->p >= 1.0f;
+    }
+    if (smpl->iface == &llama_sampler_top_n_sigma_i) {
+        const auto * ctx = (const struct llama_sampler_top_n_sigma *) smpl->ctx;
+        return ctx->n <= 0.0f;
+    }
+    if (smpl->iface == &llama_sampler_xtc_i) {
+        const auto * ctx = (const struct llama_sampler_xtc *) smpl->ctx;
+        return ctx->probability <= 0.0f;
+    }
+    if (smpl->iface == &llama_sampler_penalties_i) {
+        const auto * ctx = (const struct llama_sampler_penalties *) smpl->ctx;
+        return ctx->penalty_last_n == 0 ||
+               (ctx->penalty_repeat == 1.0f && ctx->penalty_freq == 0.0f && ctx->penalty_present == 0.0f);
+    }
+    if (smpl->iface == &llama_sampler_dry_i) {
+        const auto * ctx = (const struct llama_sampler_dry *) smpl->ctx;
+        return ctx->dry_multiplier == 0.0f;
+    }
+    if (smpl->iface == &llama_sampler_logit_bias_i) {
+        const auto * ctx = (const struct llama_sampler_logit_bias *) smpl->ctx;
+        return ctx->logit_bias.empty();
+    }
+    if (smpl->iface == &llama_sampler_temp_i) {
+        const auto * ctx = (const struct llama_sampler_temp *) smpl->ctx;
+        if (ctx->temp <= 0.0f) {
+            st.margin     = 0.0f;
+            st.has_bound  = true;
+            st.terminated = true;
+            return true;
+        }
+        st.cur_temp *= ctx->temp;
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_temp_ext_i) {
+        const auto * ctx = (const struct llama_sampler_temp_ext *) smpl->ctx;
+        if (ctx->delta > 0.0f) {
+            return false;
+        }
+        if (ctx->temp <= 0.0f) {
+            st.margin     = 0.0f;
+            st.has_bound  = true;
+            st.terminated = true;
+            return true;
+        }
+        st.cur_temp *= ctx->temp;
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_min_p_i) {
+        const auto * ctx = (const struct llama_sampler_min_p *) smpl->ctx;
+        if (ctx->p <= 0.0f) {
+            return true;
+        }
+        if (ctx->min_keep > 1) {
+            return false;
+        }
+        const float m = st.cur_temp * logf(ctx->p) - 1e-3f;
+        st.margin    = st.has_bound ? fmaxf(st.margin, m) : m;
+        st.has_bound = true;
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_greedy_i) {
+        st.margin     = 0.0f;
+        st.has_bound  = true;
+        st.terminated = true;
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_dist_i) {
+        st.terminated = true;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool llama_sampler_chain_screen_margin(const struct llama_sampler * smpl, float * margin_out) {
+    if (smpl == nullptr) {
+        return false;
+    }
+    screen_margin_state st;
+    if (!screen_margin_walk(smpl, st) || !st.has_bound) {
+        return false;
+    }
+    if (!std::isfinite(st.margin) || st.margin < -12.0f) {
+        return false;
+    }
+    // Tiny -1e-4f pad protects near-ties against 1-ULP FP32 differences between ExactLogit and MMVQ.
+    const float margin = fminf(st.margin, -1e-4f);
+    if (margin_out != nullptr) {
+        *margin_out = margin;
+    }
+    return true;
+}

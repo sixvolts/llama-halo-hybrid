@@ -1641,6 +1641,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     prec_policy      (params.prec_policy),
     samplers         (params.samplers),
+    logit_screen_margin(params.logit_screen_margin),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
