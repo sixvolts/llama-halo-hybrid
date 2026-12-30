@@ -139,7 +139,12 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ub, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                if (unified && mem_recr->is_empty()) {
+                    // Pure-attention hybrid context (e.g. MTP draft): no recurrent layers require equal_seqs.
+                    ubatch = balloc.split_simple(n_ub);
+                } else {
+                    ubatch = balloc.split_equal(n_ub, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                }
             }
 
             if (ubatch.n_tokens == 0) {
@@ -257,11 +262,17 @@ void llama_memory_hybrid::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p
 }
 
 llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {
+    if (mem_recr->is_empty()) {
+        return mem_attn->seq_pos_min(seq_id);
+    }
     // the min of the total cache is the max of the two caches' min values
     return std::max(mem_attn->seq_pos_min(seq_id), mem_recr->seq_pos_min(seq_id));
 }
 
 llama_pos llama_memory_hybrid::seq_pos_max(llama_seq_id seq_id) const {
+    if (mem_recr->is_empty()) {
+        return mem_attn->seq_pos_max(seq_id);
+    }
     // the max of the total cache is the min of the two caches' max values
     return std::min(mem_attn->seq_pos_max(seq_id), mem_recr->seq_pos_max(seq_id));
 }

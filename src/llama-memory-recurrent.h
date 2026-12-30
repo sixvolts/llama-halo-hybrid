@@ -114,6 +114,9 @@ public:
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
 
+    // true if no layers - can happen if the layer filter removes all layers
+    bool is_empty() const;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -122,9 +125,6 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
-
-    // true if no layers - can happen if the layer filter removes all layers
-    bool is_empty() const;
 
     size_t total_size() const;
 

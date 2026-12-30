@@ -523,6 +523,17 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 }
 
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+    if (is_empty()) {
+        // No recurrent layers in this memory (e.g. MTP draft context); keep a valid dummy slot range for s_copy.
+        head = 0;
+        n    = size == 0 ? 0 : std::max<uint32_t>(1, std::min<uint32_t>(size, ubatch.n_seqs_unq));
+        rs_z = -1;
+        for (uint32_t i = 0; i < n; ++i) {
+            cells[i].src0 = (int32_t) i;
+        }
+        return true;
+    }
+
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 
@@ -1049,6 +1060,10 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         }
         ubatch.n_seq_id[0] = 1;
         ubatch.seq_id[0] = &dest_seq_id;
+
+        if (is_empty()) {
+            return true;
+        }
 
         if (!find_slot(ubatch)) {
             LLAMA_LOG_ERROR("%s: failed to find available cells in kv cache\n", __func__);

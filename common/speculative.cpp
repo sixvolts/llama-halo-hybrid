@@ -3207,6 +3207,10 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        if (cparams.n_seq_max > 1) {
+            // Multi-seq MTP catch-up batches have unequal per-slot lengths; unified KV keeps them in one ubatch.
+            cparams.kv_unified = true;
+        }
     }
 
     // the draft context holds as many tokens per sequence as the target context
