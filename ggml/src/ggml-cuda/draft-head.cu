@@ -98,6 +98,16 @@ static __global__ __launch_bounds__(256) void k_draft_head_col_energy(
     energy[col] = e;
 }
 
+// Interleave vocab rows across shortlist chunks (strided by num_chunks) so frequent low-ID BPE tokens
+// spread evenly across all chunks instead of crowding into the first few chunks. Bijection on [0, n).
+__host__ __device__ static constexpr int dh_sign_row(int slot, int n) {
+    if (n % kChunkRows != 0) {
+        return slot;
+    }
+    const int chunks = n / kChunkRows;
+    return (slot % kChunkRows) * chunks + slot / kChunkRows;
+}
+
 template <ggml_type TYPE>
 static __global__ __launch_bounds__(256) void k_draft_head_build_sign(
         const void * __restrict__ vx,
@@ -107,10 +117,11 @@ static __global__ __launch_bounds__(256) void k_draft_head_build_sign(
         uint32_t * __restrict__ bits,
         float * __restrict__ scale) {
     const int lane = threadIdx.x & (kWave - 1);
-    const int row  = blockIdx.x * (blockDim.x / kWave) + (threadIdx.x / kWave);
-    if (row >= n) {
+    const int slot = blockIdx.x * (blockDim.x / kWave) + (threadIdx.x / kWave);
+    if (slot >= n) {
         return;
     }
+    const int row = dh_sign_row(slot, n);
     float sum = 0.0f;
     for (int w = lane; w < kSignWords; w += kWave) {
         uint32_t word = 0;
@@ -122,12 +133,12 @@ static __global__ __launch_bounds__(256) void k_draft_head_build_sign(
             word |= (v >= 0.0f ? 1u : 0u) << i;
             a += fabsf(v);
         }
-        bits[(size_t) w * n + row] = word;
+        bits[(size_t) w * n + slot] = word;
         sum += a;
     }
     sum = warp_reduce_sum<kWave>(sum);
     if (lane == 0) {
-        scale[row] = sum / (float) kSignDims;
+        scale[slot] = sum / (float) kSignDims;
     }
 }
 
@@ -254,7 +265,7 @@ static __global__ __launch_bounds__(kSignThreads, 1) void k_draft_head_sign_shor
                 }
                 if (lane == 0) {
                     const int pick = (bi < n && bv > -INFINITY) ? bi : -1;
-                    ids[chunk * kPerChunk + r] = pick;
+                    ids[chunk * kPerChunk + r] = pick >= 0 ? dh_sign_row(pick, n) : -1;
                     s_pick = pick;
                 }
             }
