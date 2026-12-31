@@ -519,8 +519,11 @@ static void build_dflash2_selector(
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, logits_in, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_in, 1, logits_in->ne[0], n_sel_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_sel_tokens);
+    ggml_tensor * unary_rows  = ggml_get_rows(ctx0, logits_rows, candidates);
+    ggml_tensor * unary       = ggml_reshape_2d(ctx0, unary_rows, top_k, n_sel_tokens);
+    // Keep logits -> {top_k, reshape} -> get_rows adjacent in the cgraph so HIP can fuse
+    // compact draft-head shortlist + register top-k (skipping full-vocab fill/top_k/get_rows).
+    ggml_build_forward_expand(g.gf, unary_rows);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, embd_in);
 
     // Everything below indexes [.., sel_per_block, n_blocks]: the block
@@ -866,6 +869,27 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     }
 
     ggml_tensor * logits = build_lora_mm(output, cur_head, output_s);
+    {
+        static const bool dflash_shortlist = ggml_env_flag("LLAMA_DFLASH_SIGN_SHORTLIST", true);
+        // Do not shortlist output.weight alone on DSpark (markov_w2 shifts winning rows);
+        // also require no softcap (tanh(-inf) != -inf), non-negative logit scale, no d2t/scale tensor,
+        // and no raw-logit request on DFlash2 (n_outputs > 0).
+        const bool dflash2_raw_logits = (model.dflash_selector_hidden != nullptr) && (n_outputs > 0);
+        if (dflash_shortlist &&
+                !dflash2_raw_logits &&
+                logits->op == GGML_OP_MUL_MAT &&
+                output_s == nullptr &&
+                model.dspark_markov_w1 == nullptr &&
+                model.d2t == nullptr &&
+                hparams.f_final_logit_softcapping == 0.0f &&
+                hparams.f_logit_scale >= 0.0f) {
+            logits->op_params[1] = GGML_HINT_DRAFT_HEAD;
+            if (model.dflash_selector_hidden != nullptr) {
+                // DFlash2 selector needs high Top-16 recall: use 4096-dim cap (128 words) on wide K.
+                logits->op_params[2] = 128;
+            }
+        }
+    }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead

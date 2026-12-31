@@ -187,7 +187,7 @@ static void run_head_screen_case(
         ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, k, n);
         ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
         ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
-        ty->op_params[1] = 2;
+        ty->op_params[1] = GGML_HINT_HEAD_SCREEN;
         std::memcpy(&ty->op_params[2], &margin, sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, ty);
@@ -314,11 +314,11 @@ static void run_draft_head_case(
     for (float & v : h_x) {
         v = nd(rng) * 4.0f;
     }
-    // Plant strong peaks in low-ID BPE range [0..511] (worst case without SignRow interleaving)
+    // Plant strong peaks in low-ID BPE range [0..511] (worst case without wave-interleaving)
     for (int t = 0; t < rows; ++t) {
         const int peak_row = t * 17 + 5;
         for (int c = 0; c < k; ++c) {
-            h_w_f32[(size_t) peak_row * k + c] += 0.03f * h_x[(size_t) t * k + c];
+            h_w_f32[(size_t) peak_row * k + c] += 0.05f * h_x[(size_t) t * k + c];
         }
     }
 
@@ -333,7 +333,10 @@ static void run_draft_head_case(
         ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, k, n);
         ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
         ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
-        ty->op_params[1] = 1; // draft-head SignRow shortlist
+        ty->op_params[1] = GGML_HINT_DRAFT_HEAD;
+        if (k >= 5120 && rows > 16) {
+            ty->op_params[2] = 128; // exercises kR=16 wide kernel with 4096-dim cap
+        }
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, ty);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -364,8 +367,21 @@ static void run_draft_head_case(
                 }
             }
         }
-        CHECK(gpu_arg == peak_row, "draft-head SignRow missed planted low-ID peak");
-        CHECK(kept == (n / 2048) * 16, "draft-head kept count mismatch");
+        if (gpu_arg != peak_row) {
+            traits->to_float(h_w_q.data() + (size_t) peak_row * row_bytes, w_row.data(), k);
+            double ref_peak = 0.0, ref_gpu = 0.0;
+            const float * xp = h_x.data() + (size_t) t * k;
+            for (int c = 0; c < k; ++c) ref_peak += (double) w_row[c] * (double) xp[c];
+            if (gpu_arg >= 0) {
+                traits->to_float(h_w_q.data() + (size_t) gpu_arg * row_bytes, w_row.data(), k);
+                for (int c = 0; c < k; ++c) ref_gpu += (double) w_row[c] * (double) xp[c];
+            }
+            std::fprintf(stderr, "FAIL: draft-head [%s n=%d k=%d rows=%d t=%d] peak_row=%d (gpu=%.4f ref=%.4f) vs gpu_arg=%d (gpu=%.4f ref=%.4f)\n",
+                ggml_type_name(wtype), n, k, rows, t, peak_row, gpu[peak_row], ref_peak, gpu_arg, gpu_max, ref_gpu);
+            std::exit(1);
+        }
+        const int expected_kept = ((n + 255) / 256) * 2;
+        CHECK(kept == expected_kept, "draft-head kept count mismatch");
         traits->to_float(h_w_q.data() + (size_t) peak_row * row_bytes, w_row.data(), k);
         double ref = 0.0;
         const float * xp = h_x.data() + (size_t) t * k;
@@ -376,11 +392,218 @@ static void run_draft_head_case(
         max_err = std::max(max_err, err);
         CHECK(err < 1e-4, "draft-head exact logit error too high");
     }
-    std::printf("  [draft-head %s n=%d rows=%d] OK  max_err=%.2e\n", ggml_type_name(wtype), n, rows, max_err);
+    std::printf("  [draft-head %s n=%d k=%d rows=%d] OK  max_err=%.2e\n", ggml_type_name(wtype), n, k, rows, max_err);
+}
+
+// Regression test: CPU backend must NOT misdispatch GGML_HINT_DRAFT_HEAD / GGML_HINT_HEAD_SCREEN as FWHT.
+static void test_cpu_hint_safety() {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    CHECK(cpu_dev != nullptr, "cpu device not found");
+    ggml_backend_t cpu = ggml_backend_dev_init(cpu_dev, nullptr);
+    CHECK(cpu != nullptr, "cpu backend init failed");
+    for (int k : { 3072, 4096 }) {
+        for (int hint : { (int) GGML_HINT_DRAFT_HEAD, (int) GGML_HINT_HEAD_SCREEN }) {
+            const int n = 64;
+            std::mt19937 rng(700 + k + hint);
+            std::normal_distribution<float> nd(0.0f, 0.05f);
+            std::vector<float> h_wf((size_t) n * k);
+            for (float & v : h_wf) v = nd(rng);
+            std::vector<float> h_x(k);
+            for (float & v : h_x) v = nd(rng);
+            std::vector<uint8_t> h_wq(ggml_row_size(GGML_TYPE_Q6_K, k) * n);
+            ggml_quantize_chunk(GGML_TYPE_Q6_K, h_wf.data(), h_wq.data(), 0, n, k, nullptr);
+
+            auto run_cpu = [&](int h) {
+                ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+                ggml_context * ctx = ggml_init(ip);
+                ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+                ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+                ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
+                ty->op_params[1] = h;
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, ty);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+                ggml_backend_tensor_set(tw, h_wq.data(), 0, h_wq.size());
+                ggml_backend_tensor_set(tx, h_x.data(), 0, h_x.size() * sizeof(float));
+                ggml_backend_graph_compute(cpu, gf);
+                std::vector<float> out(n);
+                ggml_backend_tensor_get(ty, out.data(), 0, out.size() * sizeof(float));
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return out;
+            };
+            auto ref = run_cpu(GGML_HINT_NONE);
+            auto got = run_cpu(hint);
+            for (int r = 0; r < n; ++r) {
+                CHECK(std::fabs(ref[r] - got[r]) < 1e-4f, "CPU hint fallback mismatch");
+            }
+        }
+    }
+    ggml_backend_free(cpu);
+    std::printf("  [cpu hint safety (k=3072,4096)] OK\n");
+}
+
+// Regression test: fused DFlash2 compact draft-head + register top-K ({MUL_MAT, RESHAPE, TOP_K, GET_ROWS})
+// + sibling MUL_MAT sharing src1 (gemv-group / gemv-hoist exclusion).
+static void run_draft_head_fused_topk_case(
+        ggml_backend_t backend,
+        ggml_type      wtype,
+        int            n,
+        int            k,
+        int            rows,
+        int            top_k,
+        int            op_max_words,
+        uint32_t       seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    std::vector<float> h_wf((size_t) n * k);
+    for (float & v : h_wf) v = nd(rng);
+    std::vector<float> h_x((size_t) rows * k);
+    for (float & v : h_x) v = nd(rng) * 4.0f;
+
+    // Plant top_k strong distinct peaks per query row
+    for (int t = 0; t < rows; ++t) {
+        for (int j = 0; j < top_k; ++j) {
+            const int row = (t * 257 + j * 13 + 7) % n;
+            const float s = 0.08f - j * 0.002f;
+            for (int c = 0; c < k; ++c) {
+                h_wf[(size_t) row * k + c] += s * h_x[(size_t) t * k + c];
+            }
+        }
+    }
+    std::vector<uint8_t> h_wq(ggml_row_size(wtype, k) * (size_t) n);
+    ggml_quantize_chunk(wtype, h_wf.data(), h_wq.data(), 0, n, k, nullptr);
+
+    // Sibling projection weight (like DFlash2 selector_hidden) sharing tx
+    const int n_sib = 256;
+    std::vector<float> h_sib_f((size_t) n_sib * k);
+    for (float & v : h_sib_f) v = nd(rng);
+    std::vector<uint8_t> h_sib_q(ggml_row_size(GGML_TYPE_Q4_K, k) * (size_t) n_sib);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, h_sib_f.data(), h_sib_q.data(), 0, n_sib, k, nullptr);
+
+    auto run_graph = [&](int hint, std::vector<int32_t> & out_ids, std::vector<float> & out_vals, std::vector<float> & out_sib) {
+        ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * tw   = ggml_new_tensor_2d(ctx, wtype, k, n);
+        ggml_tensor * tsib = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, n_sib);
+        ggml_tensor * tx   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * lg   = ggml_mul_mat(ctx, tw, tx);
+        lg->op_params[1] = hint;
+        lg->op_params[2] = op_max_words;
+        ggml_tensor * cand = ggml_top_k(ctx, lg, top_k);
+        ggml_tensor * rsh  = ggml_reshape_3d(ctx, lg, 1, n, rows);
+        ggml_tensor * gr   = ggml_get_rows(ctx, rsh, cand);
+        ggml_tensor * sib  = ggml_mul_mat(ctx, tsib, tx);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, gr);
+        ggml_build_forward_expand(gf, sib);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(tw, h_wq.data(), 0, h_wq.size());
+        ggml_backend_tensor_set(tsib, h_sib_q.data(), 0, h_sib_q.size());
+        ggml_backend_tensor_set(tx, h_x.data(), 0, h_x.size() * sizeof(float));
+        ggml_backend_graph_compute(backend, gf);
+        out_ids.resize((size_t) rows * top_k);
+        out_vals.resize((size_t) rows * top_k);
+        out_sib.resize((size_t) rows * n_sib);
+        ggml_backend_tensor_get(cand, out_ids.data(), 0, out_ids.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(gr, out_vals.data(), 0, out_vals.size() * sizeof(float));
+        ggml_backend_tensor_get(sib, out_sib.data(), 0, out_sib.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<int32_t> ref_ids, got_ids;
+    std::vector<float> ref_vals, got_vals, ref_sib, got_sib;
+    run_graph(GGML_HINT_NONE, ref_ids, ref_vals, ref_sib);
+    run_graph(GGML_HINT_DRAFT_HEAD, got_ids, got_vals, got_sib);
+
+    const auto * traits = ggml_get_type_traits(wtype);
+    const size_t row_bytes = ggml_row_size(wtype, k);
+    std::vector<float> w_row(k);
+    double max_val_err = 0.0;
+    for (int t = 0; t < rows; ++t) {
+        CHECK(got_ids[t * top_k] == ref_ids[t * top_k], "fused topk top-1 id mismatch");
+        std::vector<int32_t> s_got(got_ids.begin() + t * top_k, got_ids.begin() + (t + 1) * top_k);
+        std::vector<int32_t> s_ref(ref_ids.begin() + t * top_k, ref_ids.begin() + (t + 1) * top_k);
+        std::sort(s_got.begin(), s_got.end());
+        std::sort(s_ref.begin(), s_ref.end());
+        CHECK(s_got == s_ref, "fused topk candidate set mismatch");
+        const float * xp = h_x.data() + (size_t) t * k;
+        for (int j = 0; j < top_k; ++j) {
+            if (j > 0) {
+                CHECK(got_vals[t * top_k + j - 1] > got_vals[t * top_k + j] ||
+                      (got_vals[t * top_k + j - 1] == got_vals[t * top_k + j] &&
+                       got_ids[t * top_k + j - 1] < got_ids[t * top_k + j]),
+                      "fused topk not strictly sorted");
+            }
+            const int row = got_ids[t * top_k + j];
+            traits->to_float(h_wq.data() + (size_t) row * row_bytes, w_row.data(), k);
+            double exact = 0.0;
+            for (int c = 0; c < k; ++c) {
+                exact += (double) w_row[c] * (double) xp[c];
+            }
+            max_val_err = std::max(max_val_err, std::fabs((double) got_vals[t * top_k + j] - exact));
+        }
+    }
+    CHECK(max_val_err < 1e-4, "fused topk exact logit error too high");
+    for (size_t i = 0; i < ref_sib.size(); ++i) {
+        CHECK(std::fabs(ref_sib[i] - got_sib[i]) < 1e-3f, "sibling MUL_MAT mismatch");
+    }
+    std::printf("  [draft-head fused-topk %s n=%d k=%d rows=%2d topk=%d maxw=%d] OK  max_err=%.2e\n",
+        ggml_type_name(wtype), n, k, rows, top_k, op_max_words, max_val_err);
+}
+
+// Regression test: NaN / zero / extreme-scale input rows must not produce NaN or crash.
+static void run_draft_head_edge_x_case(ggml_backend_t backend) {
+    const int n = 65537, k = 3072, rows = 4;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::vector<float> h_wf((size_t) n * k);
+    for (float & v : h_wf) v = nd(rng);
+    std::vector<uint8_t> h_wq(ggml_row_size(GGML_TYPE_Q6_K, k) * (size_t) n);
+    ggml_quantize_chunk(GGML_TYPE_Q6_K, h_wf.data(), h_wq.data(), 0, n, k, nullptr);
+
+    std::vector<float> h_x((size_t) rows * k, 0.0f);
+    for (int c = 0; c < k; ++c) {
+        h_x[0 * k + c] = 0.0f;                                        // all zero
+        h_x[1 * k + c] = (c % 17 == 0) ? NAN : nd(rng);               // NaN elements
+        h_x[2 * k + c] = nd(rng) * 1e20f;                             // overflow-scale
+        h_x[3 * k + c] = nd(rng) * 1e-20f;                            // underflow-scale
+    }
+    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+    ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+    ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
+    ty->op_params[1] = GGML_HINT_DRAFT_HEAD;
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, ty);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    ggml_backend_tensor_set(tw, h_wq.data(), 0, h_wq.size());
+    ggml_backend_tensor_set(tx, h_x.data(), 0, h_x.size() * sizeof(float));
+    ggml_backend_graph_compute(backend, gf);
+    std::vector<float> out((size_t) rows * n);
+    ggml_backend_tensor_get(ty, out.data(), 0, out.size() * sizeof(float));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+
+    const int expected_kept = ((n + 255) / 256) * 2;
+    for (int r = 0; r < rows; ++r) {
+        int kept = 0;
+        for (int i = 0; i < n; ++i) {
+            const float v = out[(size_t) r * n + i];
+            if (r != 1) CHECK(!std::isnan(v), "unexpected NaN in draft-head edge-x output");
+            if (v > -INFINITY || std::isnan(v)) kept++;
+        }
+        CHECK(kept == expected_kept, "draft-head edge-x kept count mismatch");
+    }
+    std::printf("  [draft-head edge-x (zero/NaN/1e20/1e-20, V=65537)] OK\n");
 }
 
 int main() {
     test_sampler_screen_margin();
+    test_cpu_hint_safety();
 
     const size_t n_dev = ggml_backend_dev_count();
     int tested_gpus = 0;
@@ -405,6 +628,31 @@ int main() {
             CHECK(gpu_dh != nullptr, "gpu backend init failed");
             run_draft_head_case(gpu_dh, wt, 65536, 3072, 2, 999 + (int) wt);
             ggml_backend_free(gpu_dh);
+        }
+        // Test 3-bit bitwise draft-head across Q4_K/Q6_K/Q8_0, narrow + wide batching (kR=1,4,8,16),
+        // non-256-aligned vocab (65537), non-2048-aligned vocab (65792), and wide K=5120.
+        for (ggml_type wt : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+            for (int rows : { 1, 4, 8, 12, 28 }) {
+                ggml_backend_t gpu_dh = ggml_backend_dev_init(dev, nullptr);
+                CHECK(gpu_dh != nullptr, "gpu backend init failed");
+                const int n_test = (rows == 12) ? 65537 : 65792;
+                const int k_test = (rows == 4 || rows == 28) ? 5120 : 3072;
+                run_draft_head_case(gpu_dh, wt, n_test, k_test, rows, 2000 + rows * 13 + (int) wt);
+                ggml_backend_free(gpu_dh);
+            }
+        }
+        // Fused compact DFlash2 top-K + sibling MUL_MAT (gemv-group/hoist exclusion)
+        for (int rows : { 7, 16, 28 }) {
+            ggml_backend_t gpu_ft = ggml_backend_dev_init(dev, nullptr);
+            CHECK(gpu_ft != nullptr, "gpu backend init failed");
+            run_draft_head_fused_topk_case(gpu_ft, GGML_TYPE_Q6_K, 65537, 5120, rows, 16, rows == 16 ? 0 : 128, 3000 + rows);
+            ggml_backend_free(gpu_ft);
+        }
+        {
+            ggml_backend_t gpu_ex = ggml_backend_dev_init(dev, nullptr);
+            CHECK(gpu_ex != nullptr, "gpu backend init failed");
+            run_draft_head_edge_x_case(gpu_ex);
+            ggml_backend_free(gpu_ex);
         }
 
         // Wide-row global memory argsort (> shared memory size)

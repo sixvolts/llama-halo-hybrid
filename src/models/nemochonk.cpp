@@ -250,9 +250,9 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             res->t_logits = logits;
         } else {
             res->t_logits = build_lora_mm(model.output, x);
-            if (res->t_logits->op == GGML_OP_MUL_MAT) {
-                // halo-hybrid: hint backend to use the 1-bit sign-shortlist draft head (draft-head.cu)
-                res->t_logits->op_params[1] = 1;
+            if (res->t_logits->op == GGML_OP_MUL_MAT && model.output_s == nullptr) {
+                // halo-hybrid: hint backend to use the 3-bit bitwise draft head shortlist (draft-head.cu)
+                res->t_logits->op_params[1] = GGML_HINT_DRAFT_HEAD;
             }
         }
     } else {
@@ -261,7 +261,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
                 std::isfinite(logit_screen_margin) && logit_screen_margin <= 0.0f &&
                 x->ne[1] >= 1 && x->ne[1] <= 16) {
             // halo-hybrid: hint backend to use 3-stage RaBitQ output-head screening (head-screen.cu)
-            res->t_logits->op_params[1] = 2;
+            res->t_logits->op_params[1] = GGML_HINT_HEAD_SCREEN;
             memcpy(&res->t_logits->op_params[2], &logit_screen_margin, sizeof(float));
         }
     }

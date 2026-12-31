@@ -2,12 +2,9 @@
 
 #include "common.cuh"
 
-// halo-hybrid: 1-bit sign-shortlist draft head (adapted from gufo-org/gufo #2263).
-// Builds a ~51 MiB 1-bit sign copy of the top-1536 highest-energy input columns of
-// output.weight (Q6_K or Q8_0) once on first use, ranks all vocab rows in 2048-row
-// chunks to select 16 candidates/chunk (2048 candidates at 262k vocab, ~99.9% argmax
-// recall), and evaluates exact Q6_K/Q8_0 dot products only on those candidate rows.
-// Only invoked on MTP draft output MUL_MAT nodes explicitly tagged with op_params[1] == 1.
+// halo-hybrid: 3-bit bit-sliced X x 1-bit W draft-head shortlist + exact Stage-2 rerank.
+// Supports Q4_K, Q6_K, and Q8_0 output heads (N <= 32, K <= 8192, V >= 32768) on wave32 GPUs.
+// Only invoked on draft output MUL_MAT nodes explicitly tagged with op_params[1] == GGML_HINT_DRAFT_HEAD.
 
 struct ggml_cuda_draft_head_cache;
 
@@ -18,3 +15,15 @@ bool ggml_cuda_draft_head_mul_mat(
         const ggml_tensor         * src0,
         const ggml_tensor         * src1,
         ggml_tensor               * dst);
+
+// Fused compact path for DFlash2 selector: MUL_MAT(GGML_HINT_DRAFT_HEAD) -> TOP_K -> GET_ROWS.
+// Skips full-vocab -INFINITY fill, full-vocab scatter, full-vocab TOP_K, and GET_ROWS by
+// evaluating Stage-2 exact logits into a compact [M, N] scratch buffer and running an in-register
+// top-k directly into dst_ids ([top_k, N] I32) and dst_vals ([1, top_k, N] F32).
+bool ggml_cuda_draft_head_topk_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * src0,
+        const ggml_tensor         * src1,
+        const ggml_tensor         * mm_node,
+        ggml_tensor               * dst_ids,
+        ggml_tensor               * dst_vals);

@@ -817,6 +817,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         cur = logits;
     } else {
         cur = build_lora_mm(head_w, cur, head_s);
+        if (head_s == nullptr && cur->op == GGML_OP_MUL_MAT) {
+            // halo-hybrid: hint backend to use the 3-bit bitwise draft head shortlist (draft-head.cu)
+            cur->op_params[1] = GGML_HINT_DRAFT_HEAD;
+        }
     }
     cb(cur, "result_output", -1);
     res->t_logits = cur;

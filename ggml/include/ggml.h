@@ -454,6 +454,8 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_HEAD_SCREEN      = 2, // halo-hybrid: 3-stage RaBitQ output-head screening
+        GGML_HINT_DRAFT_HEAD       = 3, // halo-hybrid: 3-bit bitwise draft-head shortlist
     };
 
     // model file types

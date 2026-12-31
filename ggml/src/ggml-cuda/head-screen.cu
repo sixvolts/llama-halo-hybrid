@@ -1163,7 +1163,7 @@ bool ggml_cuda_head_screen_mul_mat(
         const ggml_tensor         * src0,
         const ggml_tensor         * src1,
         ggml_tensor               * dst) {
-    if (ggml_get_op_params_i32(dst, 1) != 2) {
+    if (ggml_get_op_params_i32(dst, 1) != GGML_HINT_HEAD_SCREEN) {
         return false;
     }
     static const bool off = ggml_env_flag("GGML_CUDA_NO_HEAD_SCREEN", false);

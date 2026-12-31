@@ -2156,7 +2156,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    // halo-hybrid: 1-bit sign-shortlist MTP draft head (draft-head.cu)
+    // halo-hybrid: 3-bit bitwise draft-head shortlist (draft-head.cu)
     if (ggml_cuda_draft_head_mul_mat(ctx, src0, src1, dst)) {
         return;
     }
@@ -4331,6 +4331,40 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT) {
+        // halo-hybrid: fused compact draft-head shortlist + in-register top-K for DFlash2 selector.
+        // Matches either:
+        //   { MUL_MAT(draft_head), RESHAPE, TOP_K, GET_ROWS } (out: i+2, i+3)
+        //   { MUL_MAT(draft_head), TOP_K, RESHAPE, GET_ROWS } (out: i+1, i+3)
+        if (ggml_get_op_params_i32(node, 1) == GGML_HINT_DRAFT_HEAD && i + 3 < cgraph->n_nodes) {
+            const ggml_op ops_a[4] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_TOP_K, GGML_OP_GET_ROWS };
+            const ggml_op ops_b[4] = { GGML_OP_MUL_MAT, GGML_OP_TOP_K, GGML_OP_RESHAPE, GGML_OP_GET_ROWS };
+            const int out_a[2] = { i + 2, i + 3 };
+            const int out_b[2] = { i + 1, i + 3 };
+            ggml_tensor * rsh      = nullptr;
+            ggml_tensor * topk     = nullptr;
+            ggml_tensor * get_rows = nullptr;
+            if (ggml_can_fuse_subgraph(cgraph, i, 4, ops_a, out_a, 2) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_a, 2)) {
+                rsh      = cgraph->nodes[i + 1];
+                topk     = cgraph->nodes[i + 2];
+                get_rows = cgraph->nodes[i + 3];
+            } else if (ggml_can_fuse_subgraph(cgraph, i, 4, ops_b, out_b, 2) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_b, 2)) {
+                topk     = cgraph->nodes[i + 1];
+                rsh      = cgraph->nodes[i + 2];
+                get_rows = cgraph->nodes[i + 3];
+            }
+            if (rsh && topk && get_rows &&
+                    rsh->src[0] == node &&
+                    topk->src[0] == node &&
+                    get_rows->src[0] == rsh &&
+                    get_rows->src[1] == topk &&
+                    rsh->ne[0] == 1 && rsh->ne[1] == node->ne[0] && rsh->ne[2] == node->ne[1] && rsh->ne[3] == 1) {
+                if (ggml_cuda_draft_head_topk_fused(*cuda_ctx, node->src[0], node->src[1], node, topk, get_rows)) {
+                    return 3;
+                }
+            }
+        }
         int skip = ggml_cuda_try_fuse_hc_stream_read(cuda_ctx, cgraph, i);
         if (skip == 0) {
             skip = ggml_cuda_try_fuse_hc_stream_write(cuda_ctx, cgraph, i);
@@ -4522,6 +4556,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         auto eligible = [&](const ggml_tensor * t) {
             const ggml_tensor * w = t->src[0];
             if (t->op != GGML_OP_MUL_MAT || t->src[1] != src1 || t->type != GGML_TYPE_F32) {
+                return false;
+            }
+            // halo-hybrid: do not absorb hinted MUL_MATs (Hadamard=1, head-screen=2, draft-head=3) into grouped MMVQ
+            if (ggml_get_op_params_i32(t, 1) != 0) {
                 return false;
             }
             if (w->ne[2] != 1 || w->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
@@ -6151,6 +6189,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!disable_fusion && !no_hoist && !cuda_ctx->mmvq_group_disabled) {
         auto is_weight_gemv = [&](const ggml_tensor * t) {
             if (t->op != GGML_OP_MUL_MAT || !t->src[0] || !t->src[1] || t->type != GGML_TYPE_F32) return false;
+            if (ggml_get_op_params_i32(t, 1) != 0) return false;   // do not reorder draft-head / head-screen nodes
             const ggml_tensor * w = t->src[0], * x = t->src[1];
             if (w->op != GGML_OP_NONE || !w->buffer || !ggml_backend_buft_is_cuda(w->buffer->buft)) return false;   // a stored weight, not a computed tensor
             if (w->ne[2] != 1 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->ne[1] > MMVQ_MAX_BATCH_SIZE || x->ne[2] != 1 || x->ne[3] != 1) return false;
