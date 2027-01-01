@@ -601,6 +601,197 @@ static void run_draft_head_edge_x_case(ggml_backend_t backend) {
     std::printf("  [draft-head edge-x (zero/NaN/1e20/1e-20, V=65537)] OK\n");
 }
 
+static void run_dspark_joint_shortlist_case(
+        ggml_backend_t     backend,
+        ggml_backend_dev_t dev,
+        ggml_type          lm_type,
+        ggml_type          m2_type,
+        int                v_lm,
+        int                v_m2,
+        int                k,
+        int                r_dim,
+        int                rows,
+        int                k_top,
+        int                k_per_wave,
+        float              softcap,
+        bool               with_bias,
+        uint32_t           seed) {
+    // Also verify CPU backend rejects our GPU-only internal ops
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    CHECK(cpu_dev != nullptr, "cpu device not found");
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.03f);
+
+    std::vector<float> h_lm_f((size_t) v_lm * k);
+    for (float & v : h_lm_f) v = nd(rng);
+    std::vector<float> h_m2_f((size_t) v_m2 * r_dim);
+    for (float & v : h_m2_f) v = nd(rng);
+    std::vector<float> h_b2(v_m2, 0.0f);
+    if (with_bias) {
+        for (float & v : h_b2) v = nd(rng) * 2.0f;
+    }
+
+    std::vector<float> h_h((size_t) rows * k);
+    for (float & v : h_h) v = nd(rng) * 4.0f;
+    std::vector<float> h_m((size_t) rows * r_dim);
+    for (float & v : h_m) v = nd(rng) * 4.0f;
+
+    // Plant strong joint peaks driven by markov_w2 (not just lm_w) in distinct waves per query,
+    // plus a decoy row in [v_m2, v_lm) that must NEVER be selected.
+    const int n_waves = (v_lm + 255) / 256;
+    std::vector<std::vector<int>> planted(rows);
+    const int n_plant = std::min(k_top, 8);
+    for (int t = 0; t < rows; ++t) {
+        for (int p = 0; p < n_plant; ++p) {
+            const int wave  = (t * 11 + p * 29 + 3) % n_waves;
+            const int local = (t * 5 + p * 7 + 1) % 250;
+            const int row   = local * n_waves + wave;
+            CHECK(row < v_m2, "planted row out of range");
+            planted[t].push_back(row);
+            const float s_lm = 0.04f;
+            const float s_m2 = (p == 0) ? 1.40f : (0.85f - p * 0.04f);
+            for (int c = 0; c < k; ++c) {
+                h_lm_f[(size_t) row * k + c] += s_lm * h_h[(size_t) t * k + c];
+            }
+            for (int c = 0; c < r_dim; ++c) {
+                h_m2_f[(size_t) row * r_dim + c] += s_m2 * h_m[(size_t) t * r_dim + c];
+            }
+        }
+        // Decoy in padded region [v_m2, v_lm) with huge lm_w dot product
+        if (v_lm > v_m2) {
+            const int decoy = v_m2 + (t % (v_lm - v_m2));
+            for (int c = 0; c < k; ++c) {
+                h_lm_f[(size_t) decoy * k + c] += 1.0f * h_h[(size_t) t * k + c];
+            }
+        }
+    }
+
+    const size_t lm_bytes = ggml_row_size(lm_type, k) * (size_t) v_lm;
+    std::vector<uint8_t> h_lm_q(lm_bytes);
+    ggml_quantize_chunk(lm_type, h_lm_f.data(), h_lm_q.data(), 0, v_lm, k, nullptr);
+
+    const size_t m2_bytes = ggml_row_size(m2_type, r_dim) * (size_t) v_m2;
+    std::vector<uint8_t> h_m2_q(m2_bytes);
+    if (m2_type == GGML_TYPE_BF16 || m2_type == GGML_TYPE_F16) {
+        const auto * m2_traits = ggml_get_type_traits(m2_type);
+        m2_traits->from_float_ref(h_m2_f.data(), h_m2_q.data(), (int64_t) v_m2 * r_dim);
+    } else {
+        ggml_quantize_chunk(m2_type, h_m2_f.data(), h_m2_q.data(), 0, v_m2, r_dim, nullptr);
+    }
+
+    const int v_pad = ((v_lm + 255) / 256) * 256;
+    std::vector<float>   h_packed((size_t) rows * 2 * k_top);
+    std::vector<int32_t> h_ids((size_t) rows * k_top);
+
+    {
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t_lm = ggml_new_tensor_2d(ctx, lm_type, k, v_lm);
+        ggml_tensor * t_h  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * t_w2 = ggml_new_tensor_2d(ctx, m2_type, r_dim, v_m2);
+        ggml_tensor * t_m  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r_dim, rows);
+        ggml_tensor * t_b2 = with_bias ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, v_m2) : nullptr;
+
+        ggml_tensor * b_args[2] = { t_lm, t_h };
+        ggml_tensor * t_approx = ggml_custom_4d(
+            ctx, GGML_TYPE_F16, v_pad, rows, 1, 1,
+            b_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_dspark_base_scores"));
+
+        ggml_tensor * j_args[6] = { t_lm, t_h, t_w2, t_m, t_approx, t_b2 };
+        ggml_tensor * t_packed = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, 2 * k_top, rows, 1, 1,
+            j_args, with_bias ? 6 : 5, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_topk"));
+        t_packed->op_params[GGML_INTERNAL_OP_PARAMS + 0] = v_m2;
+        t_packed->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
+        t_packed->op_params[GGML_INTERNAL_OP_PARAMS + 2] = k_top;
+        std::memcpy(&t_packed->op_params[GGML_INTERNAL_OP_PARAMS + 3], &softcap, sizeof(float));
+
+        ggml_tensor * u_args[1] = { t_packed };
+        ggml_tensor * t_ids = ggml_custom_4d(
+            ctx, GGML_TYPE_I32, k_top, rows, 1, 1,
+            u_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_dspark_unpack_ids"));
+
+        CHECK(!ggml_backend_dev_supports_op(cpu_dev, t_approx), "CPU must reject dspark_base_scores");
+        CHECK(!ggml_backend_dev_supports_op(cpu_dev, t_packed), "CPU must reject dspark_joint_topk");
+        CHECK(!ggml_backend_dev_supports_op(cpu_dev, t_ids),    "CPU must reject dspark_unpack_ids");
+        CHECK(ggml_backend_dev_supports_op(dev, t_approx),      "GPU must support dspark_base_scores");
+        CHECK(ggml_backend_dev_supports_op(dev, t_packed),      "GPU must support dspark_joint_topk");
+        CHECK(ggml_backend_dev_supports_op(dev, t_ids),         "GPU must support dspark_unpack_ids");
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, t_packed);
+        ggml_build_forward_expand(gf, t_ids);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(t_lm, h_lm_q.data(), 0, lm_bytes);
+        ggml_backend_tensor_set(t_h,  h_h.data(),    0, h_h.size() * sizeof(float));
+        ggml_backend_tensor_set(t_w2, h_m2_q.data(), 0, m2_bytes);
+        ggml_backend_tensor_set(t_m,  h_m.data(),    0, h_m.size() * sizeof(float));
+        if (with_bias) {
+            ggml_backend_tensor_set(t_b2, h_b2.data(), 0, h_b2.size() * sizeof(float));
+        }
+
+        // Run 3 times: call 1 builds caches, call 2 warms HIP graph, call 3 replays captured HIP graph
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_graph_compute(backend, gf);
+
+        ggml_backend_tensor_get(t_packed, h_packed.data(), 0, h_packed.size() * sizeof(float));
+        ggml_backend_tensor_get(t_ids,    h_ids.data(),    0, h_ids.size() * sizeof(int32_t));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    const auto * lm_traits = ggml_get_type_traits(lm_type);
+    const auto * m2_traits = ggml_get_type_traits(m2_type);
+    const size_t lm_row_b  = ggml_row_size(lm_type, k);
+    const size_t m2_row_b  = ggml_row_size(m2_type, r_dim);
+    std::vector<float> lm_row(k), m2_row(r_dim);
+    double max_err = 0.0;
+
+    for (int t = 0; t < rows; ++t) {
+        const float   * pk = h_packed.data() + (size_t) t * 2 * k_top;
+        const int32_t * id = h_ids.data()    + (size_t) t * k_top;
+        const float   * hp = h_h.data()      + (size_t) t * k;
+        const float   * mp = h_m.data()      + (size_t) t * r_dim;
+
+        for (int j = 0; j < k_top; ++j) {
+            int32_t bit_id = 0;
+            std::memcpy(&bit_id, &pk[k_top + j], sizeof(int32_t));
+            CHECK(id[j] == bit_id, "dspark unpack_ids mismatch");
+            CHECK(id[j] >= 0 && id[j] < v_m2, "dspark id out of V_limit bounds (padded decoy leaked!)");
+            if (j > 0) {
+                CHECK(pk[j - 1] > pk[j] || (pk[j - 1] == pk[j] && id[j - 1] < id[j]),
+                      "dspark packed_topk not sorted descending");
+            }
+            lm_traits->to_float(h_lm_q.data() + (size_t) id[j] * lm_row_b, lm_row.data(), k);
+            m2_traits->to_float(h_m2_q.data() + (size_t) id[j] * m2_row_b, m2_row.data(), r_dim);
+            double acc = with_bias ? (double) h_b2[id[j]] : 0.0;
+            for (int c = 0; c < k; ++c) acc += (double) lm_row[c] * (double) hp[c];
+            for (int c = 0; c < r_dim; ++c) acc += (double) m2_row[c] * (double) mp[c];
+            if (softcap > 0.0f) {
+                acc = (double) softcap * std::tanh(acc / (double) softcap);
+            }
+            const double err = std::fabs((double) pk[j] - acc);
+            max_err = std::max(max_err, err);
+            CHECK(err < 1e-4, "dspark joint exact logit mismatch");
+        }
+        // Verify planted top-1 is at index 0 and all planted rows are recalled inside top-k
+        CHECK(id[0] == planted[t][0], "dspark joint top-1 missed planted Markov peak");
+        for (int prow : planted[t]) {
+            bool found = false;
+            for (int j = 0; j < k_top; ++j) {
+                if (id[j] == prow) { found = true; break; }
+            }
+            CHECK(found, "dspark joint top-k missed planted Markov peak");
+        }
+    }
+    std::printf("  [dspark-joint %s+%s V=%d/%d K=%d R=%d rows=%d topk=%d kpw=%d sc=%.0f b=%d] OK  max_err=%.2e\n",
+            ggml_type_name(lm_type), ggml_type_name(m2_type), v_m2, v_lm, k, r_dim, rows, k_top, k_per_wave,
+            softcap, with_bias ? 1 : 0, max_err);
+}
+
 int main() {
     test_sampler_screen_margin();
     test_cpu_hint_safety();
@@ -672,6 +863,16 @@ int main() {
         ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
         CHECK(gpu != nullptr, "gpu backend init failed");
         run_wide_argsort_case(gpu, 32768, 2);
+
+        // Joint 1b-Had + 2b DSpark shortlist custom ops:
+        //   - padded V_lm > V_m2, BF16/F16/Q8_0 markov_w2, Q8_0/Q6_K/Q4_K lm_w,
+        //   - 1-round (K=2048) & 2-round (K=2304) Hadamard, R=256 & R=128 (kFixedWords=0),
+        //   - rows=1,2,3 (non-pow2),4,36 (>kMaxBatch chunking), kpw=1 & 2, bias on/off, softcap on/off.
+        run_dspark_joint_shortlist_case(gpu, dev, GGML_TYPE_Q8_0, GGML_TYPE_BF16, 65792, 65537, 2304, 256,  4, 10, 2, 30.0f, true,  4101);
+        run_dspark_joint_shortlist_case(gpu, dev, GGML_TYPE_Q8_0, GGML_TYPE_F16,  65792, 65537, 2304, 256,  3, 16, 2, 30.0f, true,  4102);
+        run_dspark_joint_shortlist_case(gpu, dev, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 65792, 65537, 2304, 256,  1, 64, 2,  0.0f, false, 4103);
+        run_dspark_joint_shortlist_case(gpu, dev, GGML_TYPE_Q6_K, GGML_TYPE_BF16, 65792, 65537, 2048, 128,  2, 10, 1, 30.0f, true,  4104);
+        run_dspark_joint_shortlist_case(gpu, dev, GGML_TYPE_Q4_K, GGML_TYPE_BF16, 65792, 65537, 2048, 256, 36, 10, 2, 30.0f, true,  4105);
 
         ggml_backend_free(gpu);
         tested_gpus++;

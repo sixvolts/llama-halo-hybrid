@@ -206,6 +206,18 @@ struct ggml_custom_op_params {
     void           * userdata;
 };
 
+// if op is a GGML_OP_CUSTOM internal op (fun == NULL), return its identifier string; otherwise NULL
+static inline const char * ggml_internal_op_id(const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_CUSTOM) {
+        struct ggml_custom_op_params params;
+        memcpy(&params, op->op_params, sizeof(params));
+        if (params.fun == NULL) {
+            return (const char *) params.userdata;
+        }
+    }
+    return NULL;
+}
+
 // bitset
 
 typedef uint32_t ggml_bitset_t;

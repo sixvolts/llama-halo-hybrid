@@ -1400,6 +1400,10 @@ const char * ggml_op_desc(const struct ggml_tensor * t) {
         enum ggml_glu_op gop = ggml_get_glu_op(t);
         return ggml_glu_op_name(gop);
     }
+    const char * internal_id = ggml_internal_op_id(t);
+    if (internal_id != NULL) {
+        return internal_id;
+    }
     return ggml_op_name(t->op);
 }
 
@@ -6237,6 +6241,8 @@ struct ggml_tensor * ggml_map_custom3_inplace(
         void                     * userdata) {
     return ggml_map_custom3_impl(ctx, a, b, c, fun, n_tasks, userdata, true);
 }
+
+static_assert(sizeof(struct ggml_custom_op_params) <= GGML_INTERNAL_OP_PARAMS*sizeof(int32_t), "GGML_INTERNAL_OP_PARAMS is too small");
 
 struct ggml_tensor * ggml_custom_4d(
         struct ggml_context * ctx,

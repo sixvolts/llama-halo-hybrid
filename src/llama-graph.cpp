@@ -1483,10 +1483,12 @@ int64_t llm_graph_result::get_max_nodes() const {
 }
 
 void llm_graph_result::reset() {
-    t_inp_tokens  = nullptr;
-    t_inp_embd    = nullptr;
-    t_logits      = nullptr;
-    t_embd        = nullptr;
+    t_inp_tokens       = nullptr;
+    t_inp_embd         = nullptr;
+    t_logits           = nullptr;
+    t_shortlist_logits = nullptr;
+    t_shortlist_ids    = nullptr;
+    t_embd             = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
 
@@ -1542,6 +1544,12 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    if (t_shortlist_logits != nullptr) {
+        ggml_set_output(t_shortlist_logits);
+    }
+    if (t_shortlist_ids != nullptr) {
+        ggml_set_output(t_shortlist_ids);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -4685,8 +4693,227 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+static int32_t dspark_shortlist_k_per_wave() {
+    static const int32_t k_per_wave = []() -> int32_t {
+        if (const char * env_k = std::getenv("LLAMA_MTP_SHORTLIST_K")) {
+            const int v = std::atoi(env_k);
+            if (v == 1 || v == 2) {
+                return v;
+            }
+        }
+        return 2;
+    }();
+    return k_per_wave;
+}
+
+int32_t llm_graph_context::dspark_shortlist_top_k() const {
+    if (cparams.embeddings || samplers.empty() || ubatch.output == nullptr) {
+        return 0;
+    }
+    int32_t k_max = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+        if (ubatch.n_seq_id[i] != 1) {
+            return 0;
+        }
+        const auto it = samplers.find(ubatch.seq_id[i][0]);
+        if (it == samplers.end()) {
+            return 0;
+        }
+        const int32_t k = llama_sampler_get_pure_top_k(it->second);
+        if (k <= 0 || k > 64) {
+            return 0;
+        }
+        if (k > k_max) {
+            k_max = k;
+        }
+    }
+    return k_max;
+}
+
+bool llm_graph_context::dspark_shortlist_supported(
+        ggml_tensor * lm_w,
+        ggml_tensor * w2,
+        ggml_tensor * b2,
+        int64_t       n_vocab_limit,
+        int64_t       n_blocks,
+        int64_t       n_draft,
+        int32_t       k_top,
+        float         softcap) const {
+    if (lm_w == nullptr || w2 == nullptr || lm_w->buffer == nullptr || w2->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t dev_lm = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(lm_w->buffer));
+    ggml_backend_dev_t dev_w2 = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w2->buffer));
+    if (dev_lm == nullptr || dev_lm != dev_w2) {
+        return false;
+    }
+    if (b2 != nullptr) {
+        if (b2->buffer == nullptr) {
+            return false;
+        }
+        ggml_backend_dev_t dev_b2 = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b2->buffer));
+        if (dev_b2 != dev_lm) {
+            return false;
+        }
+    }
+    if (n_blocks < 1 || n_draft < 1 || k_top < 1 || k_top > 64) {
+        return false;
+    }
+
+    const int64_t K       = lm_w->ne[0];
+    const int64_t R       = w2->ne[0];
+    const int64_t n_waves = (lm_w->ne[1] + 255) / 256;
+    const int64_t V_pad   = n_waves * 256;
+    const int64_t V_max   = std::min<int64_t>(w2->ne[1], lm_w->ne[1]);
+    const int64_t V_limit = (n_vocab_limit > 0 && n_vocab_limit < V_max) ? n_vocab_limit : V_max;
+    const int32_t k_pw    = dspark_shortlist_k_per_wave();
+
+    alignas(16) uint8_t probe_buf[8192];
+    ggml_init_params ip = { sizeof(probe_buf), probe_buf, true };
+    ggml_context * pctx = ggml_init(ip);
+    if (!pctx) {
+        return false;
+    }
+
+    ggml_tensor * x_p      = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, K, n_blocks * n_draft);
+    ggml_tensor * h_p      = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, K, n_blocks);
+    ggml_tensor * m_p      = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, R, n_blocks);
+    ggml_tensor * approx_p = ggml_new_tensor_2d(pctx, GGML_TYPE_F16, V_pad, n_blocks);
+
+    ggml_tensor * b_args[2] = { lm_w, x_p };
+    ggml_tensor * base_p = ggml_custom_4d(
+        pctx, GGML_TYPE_F16, V_pad, n_blocks * n_draft, 1, 1,
+        b_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_dspark_base_scores"));
+
+    ggml_tensor * j_args[6] = { lm_w, h_p, w2, m_p, approx_p, b2 };
+    const int n_j_args = b2 != nullptr ? 6 : 5;
+    ggml_tensor * joint_p = ggml_custom_4d(
+        pctx, GGML_TYPE_F32, 2 * k_top, n_blocks, 1, 1,
+        j_args, n_j_args, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_topk"));
+    joint_p->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
+    joint_p->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_pw;
+    joint_p->op_params[GGML_INTERNAL_OP_PARAMS + 2] = k_top;
+    std::memcpy(&joint_p->op_params[GGML_INTERNAL_OP_PARAMS + 3], &softcap, sizeof(float));
+
+    ggml_tensor * u_args[1] = { joint_p };
+    ggml_tensor * unpack_p = ggml_custom_4d(
+        pctx, GGML_TYPE_I32, k_top, n_blocks, 1, 1,
+        u_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_dspark_unpack_ids"));
+
+    const bool ok = ggml_backend_dev_supports_op(dev_lm, base_p) &&
+                    ggml_backend_dev_supports_op(dev_lm, joint_p) &&
+                    ggml_backend_dev_supports_op(dev_lm, unpack_p);
+    ggml_free(pctx);
+    return ok;
+}
+
+ggml_tensor * llm_graph_context::build_dspark_base_scores(
+        ggml_tensor * lm_w,
+        ggml_tensor * x) const {
+    if (!ggml_is_contiguous(x) || (x->view_src != nullptr && (x->view_offs % 16) != 0)) {
+        x = ggml_cont_2d(ctx0, x, x->ne[0], x->ne[1]);
+    }
+    const int64_t V_pad  = ((lm_w->ne[1] + 255) / 256) * 256;
+    const int64_t n_rows = x->ne[1];
+    ggml_tensor * args[2] = { lm_w, x };
+    ggml_tensor * scores = ggml_custom_4d(
+        ctx0, GGML_TYPE_F16, V_pad, n_rows, 1, 1,
+        args, 2, nullptr, 1, const_cast<char *>("ggml_internal_dspark_base_scores"));
+    ggml_set_name(scores, "dspark_approx_base");
+    return scores;
+}
+
+std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_dspark_joint_topk(
+        ggml_tensor * lm_w,
+        ggml_tensor * h_i,
+        ggml_tensor * w2,
+        ggml_tensor * b2,
+        ggml_tensor * markov,
+        ggml_tensor * approx_base_i,
+        float         softcap,
+        int32_t       k_top,
+        int64_t       n_vocab_limit) const {
+    if (!ggml_is_contiguous(h_i) || (h_i->view_src != nullptr && (h_i->view_offs % 16) != 0)) {
+        h_i = ggml_cont_2d(ctx0, h_i, h_i->ne[0], h_i->ne[1]);
+    }
+    if (!ggml_is_contiguous(markov) || (markov->view_src != nullptr && (markov->view_offs % 16) != 0)) {
+        markov = ggml_cont_2d(ctx0, markov, markov->ne[0], markov->ne[1]);
+    }
+    if (!ggml_is_contiguous(approx_base_i) || (approx_base_i->view_src != nullptr && (approx_base_i->view_offs % 8) != 0)) {
+        approx_base_i = ggml_cont_2d(ctx0, approx_base_i, approx_base_i->ne[0], approx_base_i->ne[1]);
+    }
+
+    const int64_t V_max   = std::min<int64_t>(w2->ne[1], lm_w->ne[1]);
+    const int64_t V_limit = (n_vocab_limit > 0 && n_vocab_limit < V_max) ? n_vocab_limit : V_max;
+    const int32_t k_pw    = dspark_shortlist_k_per_wave();
+    const int64_t n_rows  = markov->ne[1];
+
+    ggml_tensor * j_args[6] = { lm_w, h_i, w2, markov, approx_base_i, b2 };
+    const int n_j_args = b2 != nullptr ? 6 : 5;
+    ggml_tensor * packed_topk = ggml_custom_4d(
+        ctx0, GGML_TYPE_F32, 2 * k_top, n_rows, 1, 1,
+        j_args, n_j_args, nullptr, 1, const_cast<char *>("ggml_internal_dspark_joint_topk"));
+    packed_topk->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
+    packed_topk->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_pw;
+    packed_topk->op_params[GGML_INTERNAL_OP_PARAMS + 2] = k_top;
+    std::memcpy(&packed_topk->op_params[GGML_INTERNAL_OP_PARAMS + 3], &softcap, sizeof(float));
+    ggml_set_name(packed_topk, "dspark_packed_topk");
+
+    ggml_tensor * u_args[1] = { packed_topk };
+    ggml_tensor * ids_topk = ggml_custom_4d(
+        ctx0, GGML_TYPE_I32, k_top, n_rows, 1, 1,
+        u_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_dspark_unpack_ids"));
+    ggml_set_name(ids_topk, "dspark_ids_topk");
+
+    return { packed_topk, ids_topk };
+}
+
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    if (samplers.empty() || (!res->t_logits && !res->t_shortlist_logits)) {
+        return;
+    }
+
+    if (res->t_shortlist_logits != nullptr && res->t_shortlist_ids != nullptr && res->t_logits == nullptr) {
+        auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+        res->add_input(std::move(inp_sampling));
+
+        std::vector<uint32_t> out_tok_idxs;
+        if (ubatch.output != nullptr) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.output[i]) {
+                    out_tok_idxs.push_back(i);
+                }
+            }
+        }
+
+        const uint32_t n_rows = (uint32_t) out_tok_idxs.size();
+        const int64_t  k_top  = res->t_shortlist_logits->ne[0];
+
+        res->t_sampled.resize(n_rows, nullptr);
+        res->t_sampled_probs.resize(n_rows, nullptr);
+        res->t_sampled_logits.resize(n_rows, nullptr);
+        res->t_candidates.resize(n_rows, nullptr);
+
+        for (uint32_t row = 0; row < n_rows; ++row) {
+            const uint32_t tok_i = out_tok_idxs[row];
+            const auto it = samplers.find(ubatch.seq_id[tok_i][0]);
+            GGML_ASSERT(it != samplers.end());
+            const int32_t kr = llama_sampler_get_pure_top_k(it->second);
+            GGML_ASSERT(kr > 0 && kr <= k_top);
+            ggml_tensor * lrow = ggml_view_1d(ctx0, res->t_shortlist_logits, kr, (size_t) tok_i * res->t_shortlist_logits->nb[1]);
+            ggml_tensor * crow = ggml_view_1d(ctx0, res->t_shortlist_ids,    kr, (size_t) tok_i * res->t_shortlist_ids->nb[1]);
+            ggml_format_name(lrow, "dspark_top_k_logits_%u", row);
+            ggml_format_name(crow, "dspark_top_k_ids_%u", row);
+
+            res->t_sampled_logits[row] = lrow;
+            res->t_candidates[row]     = crow;
+
+            ggml_build_forward_expand(gf, lrow);
+            ggml_build_forward_expand(gf, crow);
+        }
         return;
     }
 

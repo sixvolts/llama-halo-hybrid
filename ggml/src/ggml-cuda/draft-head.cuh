@@ -27,3 +27,11 @@ bool ggml_cuda_draft_head_topk_fused(
         const ggml_tensor         * mm_node,
         ggml_tensor               * dst_ids,
         ggml_tensor               * dst_vals);
+
+// Internal custom ops for Joint DSpark shortlist (1b-Had output.weight + 2b markov_w2):
+//   - "ggml_internal_dspark_base_scores"
+//   - "ggml_internal_dspark_joint_topk"
+//   - "ggml_internal_dspark_unpack_ids"
+bool ggml_cuda_draft_head_custom_op_supported(int device, const ggml_tensor * op);
+bool ggml_cuda_draft_head_custom_op_graph_ready(const ggml_backend_cuda_context & ctx, const ggml_tensor * op);
+bool ggml_cuda_draft_head_custom_op(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

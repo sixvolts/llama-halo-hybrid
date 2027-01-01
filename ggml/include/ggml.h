@@ -2878,6 +2878,10 @@ extern "C" {
 
     typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst , int ith, int nth, void * userdata);
 
+    // Internal ops (fun == NULL): userdata points to a static null-terminated op ID string.
+    // Extra op parameters start at op_params[GGML_INTERNAL_OP_PARAMS].
+#define GGML_INTERNAL_OP_PARAMS 8
+
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,
             enum ggml_type        type,

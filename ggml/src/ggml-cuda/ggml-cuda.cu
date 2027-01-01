@@ -2767,6 +2767,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K:
             ggml_cuda_op_top_k(ctx, dst);
             break;
+        case GGML_OP_CUSTOM:
+            if (!ggml_cuda_draft_head_custom_op(ctx, dst)) {
+                GGML_ABORT("%s: unsupported custom op %s", __func__, ggml_op_desc(dst));
+            }
+            break;
         case GGML_OP_ARGSORT:
             ggml_cuda_op_argsort(ctx, dst);
             break;
@@ -3197,7 +3202,7 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_check_compability(const ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
@@ -3207,6 +3212,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        if (node->op == GGML_OP_CUSTOM && ggml_internal_op_id(node) != nullptr) {
+            if (!ggml_cuda_draft_head_custom_op_graph_ready(*cuda_ctx, node)) {
+                use_cuda_graph = false;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs until draft-head/markov cache is built\n", __func__);
+                }
+            }
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -5889,8 +5903,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
-        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
-        if (graph_compatible) {
+        const bool graph_compatible = ggml_cuda_graph_check_compability(cuda_ctx, cgraph);
+        if (!graph_compatible) {
+            graph->warmup_complete = false;
+            graph->uid = 0;
+        } else {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
             if (!graph->warmup_complete) {
@@ -7518,6 +7535,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 4*op->src[0]->ne[0] == 16*1024 && op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0;
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+        case GGML_OP_CUSTOM:
+            return ggml_cuda_draft_head_custom_op_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:

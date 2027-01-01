@@ -1022,6 +1022,8 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_shortlist_logits = nullptr; // [k_top, n_tokens] pre-selected shortlist top-k logits
+    ggml_tensor * t_shortlist_ids    = nullptr; // [k_top, n_tokens] pre-selected shortlist top-k vocab ids
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -1538,6 +1540,33 @@ struct llm_graph_context {
     //
     // sampling (backend sampling)
     //
+
+    int32_t dspark_shortlist_top_k() const;
+
+    bool dspark_shortlist_supported(
+            ggml_tensor * lm_w,
+            ggml_tensor * w2,
+            ggml_tensor * b2,
+            int64_t       n_vocab_limit,
+            int64_t       n_blocks,
+            int64_t       n_draft,
+            int32_t       k_top,
+            float         softcap) const;
+
+    ggml_tensor * build_dspark_base_scores(
+            ggml_tensor * lm_w,
+            ggml_tensor * x) const;
+
+    std::pair<ggml_tensor *, ggml_tensor *> build_dspark_joint_topk(
+            ggml_tensor * lm_w,
+            ggml_tensor * h_i,
+            ggml_tensor * w2,
+            ggml_tensor * b2,
+            ggml_tensor * markov,
+            ggml_tensor * approx_base_i,
+            float         softcap,
+            int32_t       k_top,
+            int64_t       n_vocab_limit) const;
 
     void build_sampling() const;
 
