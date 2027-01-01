@@ -840,6 +840,7 @@ struct llama_model {
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
+    virtual void post_arch_tensors(llama_model_loader &) {}
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
     // halo-hybrid: start host-side input work for a ubatch (e.g. a table gather from the mmapped model) while the GPUs

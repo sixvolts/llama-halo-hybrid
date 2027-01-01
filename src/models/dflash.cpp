@@ -39,6 +39,12 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
+    {
+        std::string softcap_mode;
+        if (!hparams.dflash_softcap_post && ml.get_key("dflash.selector_softcap_mode", softcap_mode, false) && softcap_mode == "after_correction") {
+            hparams.dflash_softcap_post = true;
+        }
+    }
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
@@ -163,8 +169,10 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
         }
 
-        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
-        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+        const struct ggml_tensor * prev_meta = ml->get_tensor_meta(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV, "weight").str().c_str());
+        const int64_t n_vocab_sel = (prev_meta && prev_meta->ne[1] >= n_vocab) ? prev_meta->ne[1] : n_vocab;
+        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab_sel }, 0);
+        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab_sel }, 0);
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
 
         LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
@@ -868,20 +876,27 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         }
     }
 
+    const int64_t n_vocab_tok = (int64_t) model.vocab.n_tokens();
+    if (!model.d2t && output->ne[1] > n_vocab_tok) {
+        output = ggml_view_2d(ctx0, output, output->ne[0], n_vocab_tok, output->nb[1], 0);
+    }
+
     ggml_tensor * logits = build_lora_mm(output, cur_head, output_s);
     {
         static const bool dflash_shortlist = ggml_env_flag("LLAMA_DFLASH_SIGN_SHORTLIST", true);
         // Do not shortlist output.weight alone on DSpark (markov_w2 shifts winning rows);
-        // also require no softcap (tanh(-inf) != -inf), non-negative logit scale, no d2t/scale tensor,
-        // and no raw-logit request on DFlash2 (n_outputs > 0).
+        // also require no pre-selector softcap (tanh(-inf) != -inf), non-negative logit scale,
+        // no d2t/scale tensor, and no raw-logit request on DFlash2 (n_outputs > 0).
         const bool dflash2_raw_logits = (model.dflash_selector_hidden != nullptr) && (n_outputs > 0);
+        const bool pre_softcap = (hparams.f_final_logit_softcapping != 0.0f) &&
+                                 !(model.dflash_selector_hidden != nullptr && hparams.dflash_softcap_post);
         if (dflash_shortlist &&
                 !dflash2_raw_logits &&
                 logits->op == GGML_OP_MUL_MAT &&
                 output_s == nullptr &&
                 model.dspark_markov_w1 == nullptr &&
                 model.d2t == nullptr &&
-                hparams.f_final_logit_softcapping == 0.0f &&
+                !pre_softcap &&
                 hparams.f_logit_scale >= 0.0f) {
             logits->op_params[1] = GGML_HINT_DRAFT_HEAD;
             if (model.dflash_selector_hidden != nullptr) {
