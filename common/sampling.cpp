@@ -788,7 +788,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sam
         if (common_rs_uniform(rng_state) * qx < px) {
             common_sampler_accept(gsmpl, x, true);
             result.push_back(x);
-            if (llama_vocab_is_eog(vocab, x) && i + 1 < draft.size()) {
+            if (llama_vocab_is_eog(vocab, x)) {
                 return result;
             }
             continue;

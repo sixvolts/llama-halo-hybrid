@@ -332,7 +332,8 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
-    bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+    bool   backend_sampling = true; // offload draft sampling to the backend (default: on)
+    int8_t probabilistic    = -1;   // -1: auto (follows LLAMA_SPEC_RS), 0: greedy, 1: probabilistic
 
     // halo-hybrid
     int32_t n_max_sampled = 2; // sampled (T > 0) requests with an MTP draft draft at most this many tokens (0 = no cap)
@@ -1083,7 +1084,8 @@ struct common_batch {
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         llama_seq_id seq_id; // the first sequence id, see add_seq()
         bool         output;
-        llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
+        llama_embd   embd;  // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
+        llama_embd   state; // non-owning view of the data passed to set_embd_state(), data == NULL if none
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
     };
 
@@ -1119,6 +1121,9 @@ struct common_batch {
 
     // attach a token embedding to the entry at idx, can only be set once per entry
     bool set_embd(int32_t idx, llama_embd embd);
+
+    // attach a per-token state embedding to the entry at idx, can only be set once per entry
+    bool set_embd_state(int32_t idx, llama_embd state);
 
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions

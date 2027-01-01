@@ -3423,12 +3423,14 @@ private:
                         };
                         common_speculative_get_draft_params(spec.get(), slot.id).n_max_neural = n_draft_max_neural;
 
-                        // halo-hybrid: lossless speculative sampling when the task samples (on by default; LLAMA_SPEC_RS=0 turns it off)
+                        // halo-hybrid: lossless speculative sampling when the task samples (on by default; LLAMA_SPEC_RS=0 or --spec-draft-sampling greedy turns it off)
                         slot.spec_draft_q.clear();
                         {
                             static const bool spec_rs = ggml_env_flag("LLAMA_SPEC_RS", true);
+                            const int8_t prob_mode = slot.task->params.speculative.draft.probabilistic;
+                            const bool use_rs = (prob_mode > 0) || (prob_mode < 0 && spec_rs);
                             const float temp = slot.task->params.sampling.temp;
-                            if (spec_rs && temp > 0.0f) {
+                            if (use_rs && temp > 0.0f) {
                                 auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
                                 dp.temp     = temp;
                                 dp.result_q = &slot.spec_draft_q;

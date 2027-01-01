@@ -268,6 +268,7 @@ struct llama_hparams {
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
+    bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
 
     // inkling2
     uint32_t n_relative        = 0;

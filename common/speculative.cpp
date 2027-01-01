@@ -19,6 +19,7 @@
 #include <cstring>
 #include <iomanip>
 #include <map>
+#include <random>
 #include <unordered_map>
 #include <functional>
 #include <cinttypes>
@@ -966,6 +967,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // dspark speculators
     bool sample_from_anchor = true;
 
+    // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
+    // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
+    bool has_markov_context = false;
+    size_t ctx_rows = 0;
+    std::vector<float>     ctx_embd;
+    std::vector<llama_pos> ctx_pos;
+
+    // per-token state of the block tokens, n_embd_dec wide: the context state on the anchor row, [uniform | 1/temp] on the draft rows
+    std::vector<float>        block_state;
+    std::vector<std::mt19937> draw_rng;
+    std::vector<uint32_t>     draw_seeded; // 0: needs reseed on next legacy draw
+
     // block-internal attention
     bool causal_attn = false;
 
@@ -1011,6 +1024,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (llama_model_meta_val_str(model_dft, "dflash.sample_from_anchor", buf, sizeof(buf)) >= 0) {
                 sample_from_anchor = std::strcmp(buf, "true") == 0;
             }
+            if (is_dspark && llama_model_meta_val_str(model_dft, "dflash.has_markov_context", buf, sizeof(buf)) >= 0) {
+                has_markov_context = std::strcmp(buf, "true") == 0;
+            }
             if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
                 causal_attn = std::strcmp(buf, "true") == 0;
             }
@@ -1019,6 +1035,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         selector_top_k = llama_model_dflash_selector_top_k(model_dft);
         is_dflash2     = selector_top_k > 0;
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+        if (mask_token_id == LLAMA_TOKEN_NULL && is_dspark) {
+            mask_token_id = 0;
+        }
+
+        if (has_markov_context) {
+            ctx_rows = (size_t) block_size + 1;
+            ctx_embd.resize((size_t) n_seq * ctx_rows * (size_t) n_embd_dec);
+            ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
+            block_state.reserve((size_t) n_seq * (size_t) block_size * (size_t) n_embd_dec);
+            draw_rng.resize(n_seq);
+            draw_seeded.assign(n_seq, 0);
+        }
 
         if (is_dspark && this->params.p_min > 0.0f) {
             char buf[16] = {};
@@ -1032,8 +1060,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
-        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s\n", __func__,
-                block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false");
+        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s, has_markov_context=%s\n", __func__,
+                block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
 
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
         // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
@@ -1083,7 +1111,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
+        // DSpark f_rnn reads per-position f_rnn from h_nextn on injection (n_outputs == 0) and probabilistic draws on decode.
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2 && !has_markov_context);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
 
         const uint32_t n_ctx_dft = llama_n_ctx(ctx_dft);
@@ -1112,9 +1141,40 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) {
+        if (!has_markov_context) {
+            return;
+        }
+        const float * state = llama_get_embeddings_nextn(params.ctx_dft);
+        if (!state) {
+            return;
+        }
+        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            const llama_pos pos = batch_inject.tokens[i].pos[0];
+            if (pos < pos_min) {
+                continue;
+            }
+            const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
+            std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+            ctx_pos[slot] = pos;
+        }
+    }
+
+    const float * get_context_state(llama_seq_id seq_id, llama_pos pos) const {
+        if (pos < 0) {
+            return nullptr;
+        }
+        const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
+        return ctx_pos[slot] == pos ? ctx_embd.data() + slot * (size_t) n_embd_dec : nullptr;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        if (has_markov_context) {
+            draw_seeded[seq_id] = 0;
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -1231,6 +1291,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
+                store_context_features(seq_id, n_chunk);
             }
         }
 
@@ -1240,152 +1301,248 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
-        batch.clear();
-
-        // build one batch holding every drafting sequence's noise block into a single decode)
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
-
+        // one uniform block width for every drafting sequence (block drafters decode equal-size blocks)
+        int32_t n_draft_block = 0;
+        std::vector<llama_seq_id> active_seqs;
+        active_seqs.reserve(n_seq);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            auto & dp = dparams[seq_id];
+            const auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
+            active_seqs.push_back(seq_id);
+            const int32_t cap = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+            n_draft_block = std::max(n_draft_block, cap);
+        }
+        if (active_seqs.empty() || n_draft_block <= 0) {
+            return;
+        }
 
-            common_sampler_reset(smpls[seq_id].get());
+        const int32_t n_block_tokens = n_draft_block + (is_dspark && sample_from_anchor ? 0 : 1);
+        const int32_t n_ubatch       = std::max(n_block_tokens, (int32_t) llama_n_ubatch(ctx_dft));
+        const size_t  seqs_per_chunk = std::max<size_t>(1, (size_t) (n_ubatch / n_block_tokens));
 
-            const int32_t n = (int32_t) dp.pos0;
+        for (size_t c_beg = 0; c_beg < active_seqs.size(); c_beg += seqs_per_chunk) {
+            const size_t c_end = std::min(active_seqs.size(), c_beg + seqs_per_chunk);
 
-            const int32_t n_draft = params.n_max;
+            batch.clear();
+            block_state.clear();
 
-            const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
-            i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
-            for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !is_dflash2);
+            std::vector<int32_t> i_block_beg(n_seq, -1);
+            std::vector<int32_t> n_block    (n_seq,  0);
+            std::vector<bool>    sampled    (n_seq,  false);
+
+            for (size_t ci = c_beg; ci < c_end; ++ci) {
+                const llama_seq_id seq_id = active_seqs[ci];
+                auto & dp = dparams[seq_id];
+
+                // the Markov head reads the context state of the token before the block, no draft without it
+                const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
+                if (has_markov_context && !state) {
+                    continue;
+                }
+
+                // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
+                if ((uint64_t) dp.pos0 + (uint64_t) n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                    continue;
+                }
+
+                sampled[seq_id] = has_markov_context && params.probabilistic != 0 && dp.result_q != nullptr &&
+                                  std::isfinite(dp.temp) && dp.temp > 0.0f && std::isfinite(1.0f / dp.temp);
+                if (sampled[seq_id]) {
+                    if (dp.rs_seed != 0) {
+                        const uint32_t s = (dp.rs_seed ^ ((uint32_t) dp.pos0 * 2654435761u)) ^ 0x85ebca6bu;
+                        draw_rng[seq_id].seed(s);
+                    } else if (!draw_seeded[seq_id]) {
+                        draw_rng[seq_id].seed(std::random_device{}());
+                        draw_seeded[seq_id] = 1;
+                    }
+                }
+
+                common_sampler_reset(smpls[seq_id].get());
+
+                const int32_t n = (int32_t) dp.pos0;
+
+                i_block_beg[seq_id] = batch.size();
+                n_block    [seq_id] = n_block_tokens;
+                for (int32_t i = 0; i < n_block_tokens; ++i) {
+                    const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !is_dflash2);
+                    if (state) {
+                        // reserved up front, so the views of the earlier tokens stay valid
+                        GGML_ASSERT(block_state.size() + (size_t) n_embd_dec <= block_state.capacity());
+                        float * row = block_state.data() + block_state.size();
+                        if (i == 0) {
+                            block_state.insert(block_state.end(), state, state + n_embd_dec);
+                        } else {
+                            block_state.resize(block_state.size() + (size_t) n_embd_dec, 0.0f);
+                            if (sampled[seq_id]) {
+                                // u in [0, 1): a draw in double can round up to 1 in float
+                                const float u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id]);
+                                row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
+                                row[1] = 1.0f / dp.temp;
+                            }
+                        }
+                        batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
+                    }
+                }
             }
-        }
 
-        if (batch.size() == 0) {
-            return;
-        }
-
-        // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        if (ret != 0) {
-            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-            return;
-        }
-
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_block_beg[seq_id] < 0) {
+            if (batch.size() == 0) {
                 continue;
             }
-            auto & dp = dparams[seq_id];
 
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            // decode all sequence's noise block in a single batch
+            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (ret != 0) {
+                LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+                continue;
+            }
 
-            auto * smpl = smpls[seq_id].get();
+            for (size_t ci = c_beg; ci < c_end; ++ci) {
+                const llama_seq_id seq_id = active_seqs[ci];
+                if (i_block_beg[seq_id] < 0) {
+                    continue;
+                }
+                auto & dp = dparams[seq_id];
 
-            auto & result = *dp.result;
+                const int32_t beg      = i_block_beg[seq_id];
+                const int32_t n_blk    = n_block[seq_id];
 
-            if (is_dflash2) {
-                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+                auto * smpl = smpls[seq_id].get();
 
-                // halo-hybrid: LLAMA_DFLASH_PMIN_FROM=k (default 4) applies the p_min cut only from block position k on,
-                //     so the first k-1 draft tokens (accepted 0.6-0.95 of the time on GLM-5.3-Flash regardless of the
-                //     selector's confidence) are always kept; cutting them left steps with no draft at all, which cost
-                //     a full target step for one token (p_min 0.85 measured 19 t/s against 22 with no cut)
-                static const int32_t pmin_from = (int) ggml_env_int("LLAMA_DFLASH_PMIN_FROM", 4);
+                auto & result = *dp.result;
 
-                int32_t predecessor = 0;
-                for (int32_t i = 1; i < n_block_tokens; ++i) {
-                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+                if (is_dflash2) {
+                    const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+                    GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-                    predecessor = (int32_t) std::distance(scores,
-                            std::max_element(scores, scores + selector_top_k));
-                    if (params.p_min > 0.0f && i >= pmin_from) {
-                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
-                        float sum = 0.0f;
-                        for (int32_t k = 0; k < selector_top_k; ++k) {
-                            sum += std::exp(scores[k] - scores[predecessor]);
+                    // halo-hybrid: LLAMA_DFLASH_PMIN_FROM=k (default 4) applies the p_min cut only from block position k on,
+                    //     so the first k-1 draft tokens (accepted 0.6-0.95 of the time on GLM-5.3-Flash regardless of the
+                    //     selector's confidence) are always kept; cutting them left steps with no draft at all, which cost
+                    //     a full target step for one token (p_min 0.85 measured 19 t/s against 22 with no cut)
+                    static const int32_t pmin_from = (int) ggml_env_int("LLAMA_DFLASH_PMIN_FROM", 4);
+
+                    int32_t predecessor = 0;
+                    for (int32_t i = 1; i < n_blk; ++i) {
+                        const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                        const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+
+                        predecessor = (int32_t) std::distance(scores,
+                                std::max_element(scores, scores + selector_top_k));
+                        if (params.p_min > 0.0f && i >= pmin_from) {
+                            // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
+                            float sum = 0.0f;
+                            for (int32_t k = 0; k < selector_top_k; ++k) {
+                                sum += std::exp(scores[k] - scores[predecessor]);
+                            }
+                            if (1.0f / sum < params.p_min) {
+                                break;
+                            }
                         }
-                        if (1.0f / sum < params.p_min) {
+                        result.push_back((llama_token) row[predecessor]);
+                    }
+
+                    // halo-hybrid: per-step draft length from the caller (e.g. the sampled-request cap); the block is always decoded whole
+                    if (dp.n_max > 0 && result.size() > (size_t) dp.n_max) {
+                        result.resize(dp.n_max);
+                    }
+                    if (result.size() < (size_t) params.n_min) {
+                        result.clear();
+                    }
+                    continue;
+                }
+
+                if (is_dspark) {
+                    // bonus-anchor drafts read the mask positions only, like DFlash
+                    const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+
+                    if (sampled[seq_id]) {
+                        // the tokens the graph drew, and the distribution q each one was drawn from
+                        const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                        GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                        for (int32_t i = i_draft_beg; i < n_blk; ++i) {
+                            const float * row = draws + (size_t) (beg + i) * n_embd_dec;
+                            const int32_t n_cand = (int32_t) row[1];
+                            GGML_ASSERT(n_cand >= 0 && 2 + 2 * n_cand <= n_embd_dec);
+
+                            auto & q = dp.result_q->emplace_back();
+                            q.reserve(n_cand);
+                            for (int32_t k = 0; k < n_cand; ++k) {
+                                const float p = row[2 + n_cand + k];
+                                q.push_back({ (llama_token) row[2 + k], std::log(p), p });
+                            }
+                            result.push_back((llama_token) row[0]);
+                        }
+                        if (dp.n_max > 0 && result.size() > (size_t) dp.n_max) {
+                            result.resize(dp.n_max);
+                            dp.result_q->resize(dp.n_max);
+                        }
+                        if (result.size() < (size_t) params.n_min) {
+                            result.clear();
+                            dp.result_q->clear();
+                        }
+                        continue;
+                    }
+
+                    // DSpark: read from the first draft slot, truncate below the confidence threshold
+                    const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+                    for (int32_t i = i_draft_beg; i < n_blk; ++i) {
+                        const int32_t idx = beg + i;
+
+                        if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
                             break;
                         }
+
+                        common_sampler_sample(smpl, ctx_dft, idx, true);
+
+                        const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                        for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                            LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                    seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                    common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                        }
+
+                        const llama_token id = cur_p->data[0].id;
+
+                        common_sampler_accept(smpl, id, true);
+
+                        result.push_back(id);
                     }
-                    result.push_back((llama_token) row[predecessor]);
+                    if (dp.n_max > 0 && result.size() > (size_t) dp.n_max) {
+                        result.resize(dp.n_max);
+                    }
+                } else {
+                    // greedily read the predicted block at this sequence's noise positions 1..n_blk-1
+                    for (int32_t i = 1; i < n_blk; ++i) {
+                        common_sampler_sample(smpl, ctx_dft, beg + i, true);
+
+                        const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                        for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                            LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                    seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
+                                    common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                        }
+
+                        const llama_token id = cur_p->data[0].id;
+
+                        if (cur_p->data[0].p < params.p_min) {
+                            break;
+                        }
+
+                        common_sampler_accept(smpl, id, true);
+
+                        result.push_back(id);
+                    }
+                    if (dp.n_max > 0 && result.size() > (size_t) dp.n_max) {
+                        result.resize(dp.n_max);
+                    }
                 }
 
-                // halo-hybrid: per-step draft length from the caller (e.g. the sampled-request cap); the block is always decoded whole
-                if (dp.n_max > 0 && result.size() > (size_t) dp.n_max) {
-                    result.resize(dp.n_max);
-                }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                 }
-                continue;
-            }
-
-            if (is_dspark) {
-                // DSpark: read from the first draft slot, truncate below the confidence threshold
-                const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
-                // bonus-anchor drafts read the mask positions only, like DFlash
-                const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
-                    const int32_t idx = beg + i;
-
-                    if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
-                        break;
-                    }
-
-                    common_sampler_sample(smpl, ctx_dft, idx, true);
-
-                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                    }
-
-                    const llama_token id = cur_p->data[0].id;
-
-                    common_sampler_accept(smpl, id, true);
-
-                    result.push_back(id);
-                }
-            } else {
-                // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
-                for (int32_t i = 1; i < n_block_tokens; ++i) {
-                    common_sampler_sample(smpl, ctx_dft, beg + i, true);
-
-                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                                seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
-                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                    }
-
-                    const llama_token id = cur_p->data[0].id;
-
-                    if (cur_p->data[0].p < params.p_min) {
-                        break;
-                    }
-
-                    common_sampler_accept(smpl, id, true);
-
-                    result.push_back(id);
-                }
-            }
-
-            if (result.size() < (size_t) params.n_min) {
-                result.clear();
             }
         }
     }

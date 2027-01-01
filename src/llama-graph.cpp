@@ -131,14 +131,17 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(ubatch->embd);
         GGML_ASSERT(n_embd == embd->ne[0]);
 
-        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
 
-    // TODO: extend llama_ubatch to differentiate between token embeddings and hidden states
-    //       for now, we assume that the hidden state is always provided as an embedding
-    //       ref: https://github.com/ggml-org/llama.cpp/pull/23643
-    if (ubatch->embd) {
-        GGML_ASSERT(n_embd == h->ne[0]);
+    if (use_embd_state) {
+        if (ubatch->embd_state) {
+            GGML_ASSERT(h && n_embd_state == h->ne[0]);
+
+            ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd_state*ggml_element_size(h));
+        }
+    } else if (ubatch->embd) {
+        GGML_ASSERT(h && n_embd == h->ne[0]);
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
     }
@@ -149,9 +152,37 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);
+    if (use_embd_state) {
+        res &= (!params.ubatch.embd_state) || (h && h->ne[1] == params.ubatch.n_tokens);
+    } else {
+        res &= (!params.ubatch.embd) || (h && h->ne[1] == params.ubatch.n_tokens);
+    }
+    if (draws >= 0) {
+        res &= draws == (int8_t) dspark_draws(params.ubatch, n_embd_state);
+    }
 
     return res;
+}
+
+bool llm_graph_input_embd_h::dspark_draws(const llama_ubatch & ubatch, int64_t n_embd_state) {
+    static const bool always = [] {
+        const char * e = getenv("LLAMA_DSPARK_DRAW_ALWAYS");
+        return e && atoi(e) != 0;
+    }();
+    if (always || !ubatch.embd_state || n_embd_state < 2 || ubatch.n_seqs_unq == 0) {
+        return true;
+    }
+    const int64_t n_tok = ubatch.n_tokens;
+    const int64_t block = n_tok / ubatch.n_seqs_unq;
+    if (block <= 0 || n_tok % ubatch.n_seqs_unq != 0) {
+        return true;
+    }
+    for (int64_t t = 0; t < n_tok; ++t) {
+        if (t % block != 0 && ubatch.embd_state[t*n_embd_state + 1] != 0.0f) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
@@ -676,7 +707,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
-        mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn || hparams.swa_causal_override);
+        mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn || hparams.swa_causal_override, self_kq_mask_swa_block_uniform);
     }
 
     if (self_k_rot && self_k_rot->buffer) {
@@ -743,7 +774,7 @@ void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
-        mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn || hparams.swa_causal_override);
+        mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn || hparams.swa_causal_override, self_kq_mask_swa_block_uniform);
     }
 
     if (self_k_rot && self_k_rot->buffer) {

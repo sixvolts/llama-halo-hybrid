@@ -382,6 +382,11 @@ struct llama_layer {
     struct ggml_tensor * dflash_attn_conv_proj = nullptr;
     struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
     struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
+    struct ggml_tensor * dflash_ctx_mix        = nullptr;
+    struct ggml_tensor * dflash_ctx_norm       = nullptr;
+    struct ggml_tensor * dflash_wk_ctx         = nullptr;
+    struct ggml_tensor * dflash_wv_ctx         = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
 
     // mamba proj
     struct ggml_tensor * ssm_in  = nullptr;
@@ -741,8 +746,14 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_markov_w2_s = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    struct ggml_tensor * dspark_joint_proj   = nullptr; // rnn markov head
+    struct ggml_tensor * dspark_joint_proj_b = nullptr;
+    struct ggml_tensor * dspark_mask_embd    = nullptr; // per-slot mask embeddings
+    struct ggml_tensor * dspark_markov_ctx_mix  = nullptr; // rnn markov head: f_rnn from target features
+    struct ggml_tensor * dspark_markov_ctx_norm = nullptr;
 
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
