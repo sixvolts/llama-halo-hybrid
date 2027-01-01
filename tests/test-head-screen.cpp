@@ -630,7 +630,8 @@ int main() {
             ggml_backend_free(gpu_dh);
         }
         // Test 3-bit bitwise draft-head across Q4_K/Q6_K/Q8_0, narrow + wide batching (kR=1,4,8,16),
-        // non-256-aligned vocab (65537), non-2048-aligned vocab (65792), and wide K=5120.
+        // non-256-aligned vocab (65537), non-2048-aligned vocab (65792), 1-round Hadamard (K=2048),
+        // and 2-round Hadamard (K=2304, 3072, 5120).
         for (ggml_type wt : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
             for (int rows : { 1, 4, 8, 12, 28 }) {
                 ggml_backend_t gpu_dh = ggml_backend_dev_init(dev, nullptr);
@@ -640,6 +641,18 @@ int main() {
                 run_draft_head_case(gpu_dh, wt, n_test, k_test, rows, 2000 + rows * 13 + (int) wt);
                 ggml_backend_free(gpu_dh);
             }
+        }
+        // Dedicated 1-round Hadamard (power-of-2 K=2048) and Inkling-2 shape (2-round K=2304, Q8_0)
+        {
+            ggml_backend_t gpu_h1 = ggml_backend_dev_init(dev, nullptr);
+            CHECK(gpu_h1 != nullptr, "gpu backend init failed");
+            run_draft_head_case(gpu_h1, GGML_TYPE_Q8_0, 65537, 2048, 7, 2501);
+            ggml_backend_free(gpu_h1);
+
+            ggml_backend_t gpu_h2 = ggml_backend_dev_init(dev, nullptr);
+            CHECK(gpu_h2 != nullptr, "gpu backend init failed");
+            run_draft_head_case(gpu_h2, GGML_TYPE_Q8_0, 65537, 2304, 7, 2502);
+            ggml_backend_free(gpu_h2);
         }
         // Fused compact DFlash2 top-K + sibling MUL_MAT (gemv-group/hoist exclusion)
         for (int rows : { 7, 16, 28 }) {
