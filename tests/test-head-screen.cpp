@@ -7,9 +7,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 static void fail(const char * msg) {
@@ -792,6 +794,131 @@ static void run_dspark_joint_shortlist_case(
             softcap, with_bias ? 1 : 0, max_err);
 }
 
+// Targeted PopSieve v2 coverage: forced two-stage (including edge-x & kR=3), K % 128 != 0 padding,
+// unrotated fallback, and DSpark full vs split bit-equivalence + empirical score_gain slope check.
+static void run_popsieve_v2_coverage_cases(ggml_backend_dev_t dev) {
+    struct ScopedEnv {
+        std::string key;
+        std::string old_val;
+        bool had_old = false;
+        ScopedEnv(const char * k, const char * v) : key(k) {
+            if (const char * cur = std::getenv(k)) {
+                had_old = true;
+                old_val = cur;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~ScopedEnv() {
+            if (had_old) {
+                setenv(key.c_str(), old_val.c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    // 1. Forced two-stage MALL mode (kR=3, non-256-aligned V=32769) + two-stage edge-x
+    {
+        ScopedEnv e_ts("LLAMA_MTP_SHORTLIST_TWO_STAGE", "1");
+        ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+        CHECK(gpu != nullptr, "gpu init failed (two-stage)");
+        run_draft_head_case(gpu, GGML_TYPE_Q6_K, 32769, 2048, 3, 5101);
+        ggml_backend_free(gpu);
+
+        ggml_backend_t gpu_ex = ggml_backend_dev_init(dev, nullptr);
+        CHECK(gpu_ex != nullptr, "gpu init failed (two-stage edge-x)");
+        run_draft_head_edge_x_case(gpu_ex);
+        ggml_backend_free(gpu_ex);
+    }
+
+    // 2. Non-128-multiple K trailing zero-padding (Q8_0, K=1184 = 37 words, n_steps=10, had_blk=32)
+    {
+        ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+        CHECK(gpu != nullptr, "gpu init failed (K=1184)");
+        run_draft_head_case(gpu, GGML_TYPE_Q8_0, 32768, 1184, 3, 5102);
+        ggml_backend_free(gpu);
+    }
+
+    // 3. Unrotated fallback (LLAMA_MTP_SHORTLIST_HADAMARD=0)
+    {
+        ScopedEnv e_h("LLAMA_MTP_SHORTLIST_HADAMARD", "0");
+        ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+        CHECK(gpu != nullptr, "gpu init failed (unrotated)");
+        run_draft_head_case(gpu, GGML_TYPE_Q8_0, 32768, 2048, 2, 5103);
+        ggml_backend_free(gpu);
+    }
+
+    // 4. DSpark base_scores: full (TWO_STAGE=0) vs split (TWO_STAGE=1) bit-exactness + score_gain calibration
+    {
+        const int v_lm = 32768, k = 2304, rows = 2;
+        const int n_waves = (v_lm + 255) / 256;
+        const int v_pad   = n_waves * 256;
+        std::mt19937 rng(5104);
+        std::normal_distribution<float> nd(0.0f, 0.04f);
+        std::vector<float> h_wf((size_t) v_lm * k);
+        for (float & v : h_wf) v = nd(rng);
+        std::vector<float> h_x((size_t) rows * k);
+        for (float & v : h_x) v = nd(rng) * 3.0f;
+        std::vector<uint8_t> h_wq(ggml_row_size(GGML_TYPE_Q8_0, k) * (size_t) v_lm);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, h_wf.data(), h_wq.data(), 0, v_lm, k, nullptr);
+
+        auto run_base = [&](const char * ts_val) {
+            ScopedEnv e_ts("LLAMA_MTP_SHORTLIST_TWO_STAGE", ts_val);
+            ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+            CHECK(gpu != nullptr, "gpu init failed (dspark base_scores)");
+            ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * t_lm = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, v_lm);
+            ggml_tensor * t_h  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+            ggml_tensor * b_args[2] = { t_lm, t_h };
+            ggml_tensor * t_approx = ggml_custom_4d(
+                ctx, GGML_TYPE_F16, v_pad, rows, 1, 1,
+                b_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_dspark_base_scores"));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, t_approx);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+            ggml_backend_tensor_set(t_lm, h_wq.data(), 0, h_wq.size());
+            ggml_backend_tensor_set(t_h,  h_x.data(),  0, h_x.size() * sizeof(float));
+            ggml_backend_graph_compute(gpu, gf);
+            std::vector<ggml_fp16_t> out((size_t) rows * v_pad);
+            ggml_backend_tensor_get(t_approx, out.data(), 0, out.size() * sizeof(ggml_fp16_t));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            ggml_backend_free(gpu);
+            return out;
+        };
+
+        auto out_full  = run_base("0");
+        auto out_split = run_base("1");
+        CHECK(out_full == out_split, "dspark base_scores full vs split FP16 mismatch");
+
+        // Verify empirical score_gain + inv_had calibration: slope E[approx * exact] / E[exact^2] ~= 1.0
+        const auto * traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        const size_t row_b  = ggml_row_size(GGML_TYPE_Q8_0, k);
+        std::vector<float> w_row(k);
+        double sum_ae = 0.0, sum_ee = 0.0;
+        for (int slot = 0; slot < 2048; ++slot) {
+            const int orig = (slot & 255) * n_waves + (slot >> 8);
+            traits->to_float(h_wq.data() + (size_t) orig * row_b, w_row.data(), k);
+            for (int r = 0; r < rows; ++r) {
+                const float * xp = h_x.data() + (size_t) r * k;
+                double exact = 0.0;
+                for (int c = 0; c < k; ++c) exact += (double) w_row[c] * (double) xp[c];
+                const double approx = (double) ggml_fp16_to_fp32(out_full[(size_t) r * v_pad + slot]);
+                sum_ae += approx * exact;
+                sum_ee += exact * exact;
+            }
+        }
+        const double slope = sum_ae / sum_ee;
+        CHECK(slope > 0.85 && slope < 1.15, "dspark base_scores score_gain calibration slope out of range");
+        std::printf("  [popsieve-v2 dspark full==split bit-exact & gain slope=%.3f] OK\n", slope);
+    }
+}
+
 int main() {
     test_sampler_screen_margin();
     test_cpu_hint_safety();
@@ -875,6 +1002,10 @@ int main() {
         run_dspark_joint_shortlist_case(gpu, dev, GGML_TYPE_Q4_K, GGML_TYPE_BF16, 65792, 65537, 2048, 256, 36, 10, 2, 30.0f, true,  4105);
 
         ggml_backend_free(gpu);
+
+        // PopSieve v2 dedicated coverage: two-stage + edge-x, K%128!=0, unrotated, full==split & gain slope
+        run_popsieve_v2_coverage_cases(dev);
+
         tested_gpus++;
     }
 

@@ -2,7 +2,7 @@
 
 #include "common.cuh"
 
-// halo-hybrid: 3-bit bit-sliced X x 1-bit W draft-head shortlist + exact Stage-2 rerank.
+// halo-hybrid: PopSieve v2 4-bit udot8 X x 1-bit W draft-head shortlist + exact Stage-2 rerank.
 // Supports Q4_K, Q6_K, and Q8_0 output heads (N <= 32, K <= 8192, V >= 32768) on wave32 GPUs.
 // Only invoked on draft output MUL_MAT nodes explicitly tagged with op_params[1] == GGML_HINT_DRAFT_HEAD.
 

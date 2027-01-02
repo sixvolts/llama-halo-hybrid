@@ -2156,7 +2156,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    // halo-hybrid: 3-bit bitwise draft-head shortlist (draft-head.cu)
+    // halo-hybrid: PopSieve v2 4-bit udot8 draft-head shortlist (draft-head.cu)
     if (ggml_cuda_draft_head_mul_mat(ctx, src0, src1, dst)) {
         return;
     }

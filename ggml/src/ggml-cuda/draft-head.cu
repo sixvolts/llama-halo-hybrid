@@ -11,28 +11,55 @@
 #include <vector>
 
 // ============================================================================
-// Draft LM-Head 3-bit Bit-Sliced X x 1-bit W Shortlist + Exact Stage-2 Rerank
-// (Q4_K / Q6_K / Q8_0, wave32 RDNA3.5/RDNA4)
+// PopSieve v2 Draft LM-Head: Stateless Hadamard + 4-bit Native udot8 x 1-bit W
+// Shortlist (Full-K Linear + Two-Stage MALL-Resident Split) + Exact Rerank
+// (Q4_K / Q6_K / Q8_0, wave32 RDNA3.5 / RDNA4 + portable SWAR fallback)
 //
 // Features:
-//   - Table layout: [n_words + 1][V_pad], where n_waves = (V + 255) / 256,
-//     V_pad = n_waves * 256, n_words = K / 32.
+//   - Stateless fmix32 involution FWHT (0 bytes rotation metadata, 1*K*4 LDS in-place
+//     for both 1-round and 2-round Hadamard; fused with ldexpf(+-80) overflow-safe RMS
+//     and 4-bit query quantization in a single Prep kernel launch).
 //   - Wave-interleaved coalesced bijection:
-//       slot = wave * 256 + u * 32 + lane  <->  orig = (u * 32 + lane) * n_waves + wave
-//     Every u in 0..7 is a contiguous 128-byte cache line per wave, spreading frequent
-//     low-ID BPE tokens evenly across all waves and enabling zero-reread row-tile passes.
-//   - Stage 1 quantizes each query x into 3-bit symmetric odd q in {-7,-5,-3,-1,+1,+3,+5,+7}
-//     (RMS-clipped at 3*rms) stored pre-inverted (~p0,~p1,~p2) in LDS, scoring via pure
-//     XOR + POPCNT (v_bcnt_u32_b32) with zero LDS LUT bank conflicts:
-//       * kR in {1,2,4,8}: single-pass 8 rows/thread, zero-barrier wave-local top-K.
-//       * kR == 16:        row-tiled (2x4 rows/tile, 64-VGPR accumulator) reading each
-//         sign-table cache line once per 16 rows (2x less Stage-1 traffic at np=4 DFlash2).
-//   - Dynamic batch X-energy word cap: defaults to 1536 dims (48 words = 49 MiB, fitting
-//     R9700 64 MiB L3) for large-vocab K<=3072 heads (e.g. NemoChonk), 2560 dims (80w) for
-//     wide-K MTP/DFlash1, and op_params[2] (e.g. 128w = 4096 dims) for DFlash2 selector.
+//       slot = wave * 256 + local  <->  orig = local * n_waves + wave
+//     Spreads frequent low-ID BPE tokens evenly across all 256-row chunks.
+//   - 4-bit symmetric-odd activation quantization (q = 2*k - 15 in {-15..+15}, 16 levels,
+//     clip = 2.9*rms under Hadamard / 3.2*rms unrotated) x 1-bit sign weights via native
+//     RDNA3/4 v_dot8_u32_u4 (__builtin_amdgcn_udot8) and 128-bit uint4 loads:
+//       * Full-K Linear mode (when 1-bit table fits GPU MALL, e.g. <= 62 MiB on R9700
+//         gfx1201): [n_steps][V_pad] uint4, 8 rows/thread, zero-barrier wave-local top-K.
+//       * Two-Stage MALL-Resident mode (when full table exceeds MALL, e.g. NemoChonk 96 MiB
+//         on R9700 or Qwen4/Inkling/NemoChonk on Strix Halo 32 MiB MALL): contiguous
+//         MALL-resident lead [n_waves][lead_steps][256] + row-major rest [V_pad][rest_steps]
+//         gated by per-block mean + z*std, scoring 100% of K dims on every candidate.
+//   - Joint DSpark shortlist (1-bit Hadamard output.weight + 2-bit {-3,-1,+1,+3} markov_w2)
+//     with build-time empirical gain calibration (score_gain = sum||w||^2 / sum(w_hat.w))
+//     folded into query scales at zero runtime cost.
 //   - Stage 2 evaluates exact Q4_K / Q6_K / coalesced Q8_0 dot products on the shortlisted
 //     rows, either scattered into full dst or compacted into [M, N] for fused register top-K.
 // ============================================================================
+
+namespace {
+
+constexpr int kWave           = 32;
+constexpr int kRowsPerWave    = 256;
+constexpr int kMaxWords       = 256; // K <= 8192
+constexpr int kMaxSteps       = 64;  // ceil(kMaxWords / 4) = 128-dim uint4 steps
+constexpr int kMaxK           = kMaxWords * 32;
+constexpr int kMaxBatch       = 32;
+constexpr int kMaxTopK        = 64;
+constexpr int kMaxMarkovWords = 32;  // R <= 1024
+constexpr int kMaxMarkovR     = kMaxMarkovWords * 32;
+
+// Compact L2/sL1-resident buffer written once per batch by k_draft_head_prep_4b (~128 KiB).
+struct dh_prep4b_buf {
+    uint32_t q[kMaxSteps][kMaxBatch][4][4]; // [step][r][nibble_group 0..3][word 0..3]
+    int32_t  sum_all[kMaxBatch];            // sum_{i=0}^{K-1} k_i
+    int32_t  sum_lead[kMaxBatch];           // sum_{i=0}^{lead_dims-1} k_i
+    float    q_unit[kMaxBatch];             // calibrated float unit per odd-integer step
+    uint8_t  zero_row[kMaxBatch];           // 1 if query row is all-zero / empty
+};
+
+} // namespace
 
 struct ggml_cuda_draft_head_cache {
     const void * weight_data = nullptr;
@@ -43,32 +70,40 @@ struct ggml_cuda_draft_head_cache {
     int          n_waves       = 0;
     int          v_pad         = 0;
     int          n_words       = 0;
+    int          n_steps       = 0;
+    int          lead_steps    = 0;
+    int          rest_steps    = 0;
     bool         failed        = false;
     bool         use_hadamard  = false;
+    bool         use_two_stage = false;
     int          had_blk       = 0;
     bool         had_two_round = false;
-    uint32_t   * table         = nullptr; // [(n_words + 1) * v_pad]
-    int32_t    * ids           = nullptr; // [kMaxBatch * n_waves * 2]
-    float      * scores        = nullptr; // [kMaxBatch * n_waves * 2] (compact Stage-2 logits)
-    float      * had_d1        = nullptr; // [K] Rademacher +-1
-    float      * had_d2        = nullptr; // [K] Rademacher +-1 (2-round)
-    int32_t    * had_perm      = nullptr; // [K] permutation (2-round)
-    float      * x_rot         = nullptr; // [kMaxBatch * K] rotated activations for Stage 1
-    float      * x_rot_tmp     = nullptr; // [kMaxBatch * K] round-1 scratch (2-round)
+    float        score_gain    = 1.0f; // empirical sum(||w'||^2) / sum(w_hat . w')
+
+    uint4         * table_full    = nullptr; // [n_steps][v_pad] when !use_two_stage
+    uint4         * table_lead    = nullptr; // [n_waves][lead_steps][256] when use_two_stage
+    uint4         * table_rest    = nullptr; // [v_pad][rest_steps] when use_two_stage
+    float         * row_scale     = nullptr; // [v_pad] mean(|w'|)
+    int16_t       * pop_diff_all  = nullptr; // [v_pad] (2*popcnt(w) - K)
+    int16_t       * pop_diff_lead = nullptr; // [v_pad] (2*popcnt(w_lead) - lead_dims)
+    dh_prep4b_buf * prep4b        = nullptr; // single-instance L2/sL1 query prep buffer
+    int32_t       * ids           = nullptr; // [kMaxBatch * n_waves * 2]
+    float         * scores        = nullptr; // [kMaxBatch * n_waves * 2]
 
     // Nested 2-bit symmetric-odd {-3,-1,+1,+3} cache for DSpark markov_w2 + pre-permuted bias,
-    // aligned to the exact same V_pad wave-interleaved permutation as `table`.
+    // aligned to the exact same V_pad wave-interleaved permutation as the 1-bit sign table.
     struct markov_cache {
-        const void * w2_data = nullptr;
-        const void * w2_buf  = nullptr;
-        int64_t      w2_ne0  = 0;
-        int64_t      w2_ne1  = 0;
-        ggml_type    w2_type = GGML_TYPE_COUNT;
-        const void * b2_data = nullptr;
-        const void * b2_buf  = nullptr;
-        int          v_pad   = 0;
-        int          n_words = 0;
-        uint32_t   * table   = nullptr; // [(2 * n_words + 3) * v_pad]
+        const void * w2_data    = nullptr;
+        const void * w2_buf     = nullptr;
+        int64_t      w2_ne0     = 0;
+        int64_t      w2_ne1     = 0;
+        ggml_type    w2_type    = GGML_TYPE_COUNT;
+        const void * b2_data    = nullptr;
+        const void * b2_buf     = nullptr;
+        int          v_pad      = 0;
+        int          n_words    = 0;
+        float        score_gain = 1.0f;
+        uint32_t   * table      = nullptr; // [(2 * n_words + 3) * v_pad]
 
         void release(int device) {
             if (table) {
@@ -76,30 +111,33 @@ struct ggml_cuda_draft_head_cache {
                 CUDA_CHECK(cudaFree(table));
                 table = nullptr;
             }
-            w2_data = nullptr;
-            w2_buf  = nullptr;
-            w2_ne0  = 0;
-            w2_ne1  = 0;
-            w2_type = GGML_TYPE_COUNT;
-            b2_data = nullptr;
-            b2_buf  = nullptr;
-            v_pad   = 0;
-            n_words = 0;
+            w2_data    = nullptr;
+            w2_buf     = nullptr;
+            w2_ne0     = 0;
+            w2_ne1     = 0;
+            w2_type    = GGML_TYPE_COUNT;
+            b2_data    = nullptr;
+            b2_buf     = nullptr;
+            v_pad      = 0;
+            n_words    = 0;
+            score_gain = 1.0f;
         }
     } markov;
 
     void release(int device) {
         markov.release(device);
-        if (table || ids || scores || had_d1 || had_d2 || had_perm || x_rot || x_rot_tmp) {
+        if (table_full || table_lead || table_rest || row_scale ||
+                pop_diff_all || pop_diff_lead || prep4b || ids || scores) {
             ggml_cuda_set_device(device);
-            if (table)     { CUDA_CHECK(cudaFree(table));     table     = nullptr; }
-            if (ids)       { CUDA_CHECK(cudaFree(ids));       ids       = nullptr; }
-            if (scores)    { CUDA_CHECK(cudaFree(scores));    scores    = nullptr; }
-            if (had_d1)    { CUDA_CHECK(cudaFree(had_d1));    had_d1    = nullptr; }
-            if (had_d2)    { CUDA_CHECK(cudaFree(had_d2));    had_d2    = nullptr; }
-            if (had_perm)  { CUDA_CHECK(cudaFree(had_perm));  had_perm  = nullptr; }
-            if (x_rot)     { CUDA_CHECK(cudaFree(x_rot));     x_rot     = nullptr; }
-            if (x_rot_tmp) { CUDA_CHECK(cudaFree(x_rot_tmp)); x_rot_tmp = nullptr; }
+            if (table_full)    { CUDA_CHECK(cudaFree(table_full));    table_full    = nullptr; }
+            if (table_lead)    { CUDA_CHECK(cudaFree(table_lead));    table_lead    = nullptr; }
+            if (table_rest)    { CUDA_CHECK(cudaFree(table_rest));    table_rest    = nullptr; }
+            if (row_scale)     { CUDA_CHECK(cudaFree(row_scale));     row_scale     = nullptr; }
+            if (pop_diff_all)  { CUDA_CHECK(cudaFree(pop_diff_all));  pop_diff_all  = nullptr; }
+            if (pop_diff_lead) { CUDA_CHECK(cudaFree(pop_diff_lead)); pop_diff_lead = nullptr; }
+            if (prep4b)        { CUDA_CHECK(cudaFree(prep4b));        prep4b        = nullptr; }
+            if (ids)           { CUDA_CHECK(cudaFree(ids));           ids           = nullptr; }
+            if (scores)        { CUDA_CHECK(cudaFree(scores));        scores        = nullptr; }
         }
         weight_data   = nullptr;
         weight_buf    = nullptr;
@@ -109,23 +147,19 @@ struct ggml_cuda_draft_head_cache {
         n_waves       = 0;
         v_pad         = 0;
         n_words       = 0;
+        n_steps       = 0;
+        lead_steps    = 0;
+        rest_steps    = 0;
         failed        = false;
         use_hadamard  = false;
+        use_two_stage = false;
         had_blk       = 0;
         had_two_round = false;
+        score_gain    = 1.0f;
     }
 };
 
 namespace {
-
-constexpr int kWave        = 32;
-constexpr int kRowsPerWave = 256;
-constexpr int kMaxWords    = 256; // K <= 8192
-constexpr int kMaxK        = kMaxWords * 32;
-constexpr int kMaxBatch        = 32;
-constexpr int kMaxTopK         = 64;
-constexpr int kMaxMarkovWords  = 32; // R <= 1024
-constexpr int kMaxMarkovR      = kMaxMarkovWords * 32;
 
 template <typename T>
 static __device__ __forceinline__ T dh_shfl_xor(T val, int off) {
@@ -144,11 +178,81 @@ static __device__ __forceinline__ uint32_t dh_ballot(bool pred) {
 #endif
 }
 
-static inline uint64_t dh_splitmix64(uint64_t & state) {
-    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
+static __device__ __forceinline__ float dh_wave_sum_f32(float v) {
+    v += dh_shfl_xor(v, 16);
+    v += dh_shfl_xor(v, 8);
+    v += dh_shfl_xor(v, 4);
+    v += dh_shfl_xor(v, 2);
+    v += dh_shfl_xor(v, 1);
+    return v;
+}
+
+static __device__ __forceinline__ float dh_wave_max_f32(float v) {
+    v = fmaxf(v, dh_shfl_xor(v, 16));
+    v = fmaxf(v, dh_shfl_xor(v, 8));
+    v = fmaxf(v, dh_shfl_xor(v, 4));
+    v = fmaxf(v, dh_shfl_xor(v, 2));
+    v = fmaxf(v, dh_shfl_xor(v, 1));
+    return v;
+}
+
+static __device__ __forceinline__ int dh_wave_sum_i32(int v) {
+    v += dh_shfl_xor(v, 16);
+    v += dh_shfl_xor(v, 8);
+    v += dh_shfl_xor(v, 4);
+    v += dh_shfl_xor(v, 2);
+    v += dh_shfl_xor(v, 1);
+    return v;
+}
+
+static __device__ __forceinline__ void dh_atomic_add_f64(double * addr, double val) {
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
+    atomicAdd(addr, val);
+#else
+    unsigned long long * addr_ull = reinterpret_cast<unsigned long long *>(addr);
+    unsigned long long old = *addr_ull;
+    unsigned long long assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+#endif
+}
+
+// Native RDNA3/RDNA4 8x 4-bit unsigned dot product (v_dot8_u32_u4) with exact SWAR fallback.
+// u4_w has each 4-bit nibble in {0, 1}; u4_q has each 4-bit nibble in [0, 15].
+static __device__ __forceinline__ int dh_udot8_u4(uint32_t u4_w, uint32_t u4_q, int acc) {
+#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
+    return (int) __builtin_amdgcn_udot8(u4_w, u4_q, (uint32_t) acc, false);
+#else
+    const uint32_t mask = u4_w * 15u; // 0x0 or 0xF per nibble (zero carry across nibbles)
+    const uint32_t v    = u4_q & mask;
+    const uint32_t s1   = (v  & 0x0F0F0F0Fu) + ((v  >> 4) & 0x0F0F0F0Fu);
+    const uint32_t s2   = (s1 & 0x00FF00FFu) + ((s1 >> 8) & 0x00FF00FFu);
+    return acc + (int) ((s2 & 0xFFFFu) + (s2 >> 16));
+#endif
+}
+
+// Stateless Murmur3 fmix32 Rademacher signs (0 bytes metadata VRAM).
+static __device__ __forceinline__ uint32_t dh_fmix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h;
+}
+
+static __device__ __forceinline__ float dh_had_sign(uint32_t seed, int idx) {
+    return (dh_fmix32(seed ^ (uint32_t) idx) & 1u) ? 1.0f : -1.0f;
+}
+
+static __device__ __forceinline__ uint32_t dh_had_seed1(int K) {
+    return 0x504f5053u ^ ((uint32_t) K * 0x9e3779b9u);
+}
+
+static __device__ __forceinline__ uint32_t dh_had_seed2(int K) {
+    return 0x53494556u ^ ((uint32_t) K * 0x85ebca6bu);
 }
 
 static inline int dh_hadamard_block_size(int K) {
@@ -157,6 +261,84 @@ static inline int dh_hadamard_block_size(int K) {
         b = 8192;
     }
     return b;
+}
+
+// Exact in-place 1-round or 2-round unnormalized block-FWHT in LDS (256 threads/block).
+// Uses exact in-place involution P(b, i) = ((i - b) mod n_blks, i) for 2-round mixing
+// in 1 * K * sizeof(float) LDS (zero auxiliary permutation/sign tables in VRAM).
+// Note: output is scaled by sqrt(had_blk) (1-round) or had_blk (2-round) relative to Q*v.
+static __device__ __forceinline__ void dh_fwht_inplace_lds(
+        float * __restrict__ s_x,
+        int K,
+        int had_blk,
+        bool had_two_round,
+        int tid) {
+    const int half_blk   = had_blk >> 1;
+    const int half_mask  = half_blk - 1;
+    const int half_shift = __ffs(half_blk) - 1;
+    const int blk_shift  = half_shift + 1;
+    const int tot_pairs  = K >> 1;
+
+    // Round 1 block-FWHT
+    for (int h = 1; h < had_blk; h <<= 1) {
+        const int mask = h - 1;
+        for (int gp = tid; gp < tot_pairs; gp += 256) {
+            const int blk = gp >> half_shift;
+            const int p   = gp & half_mask;
+            const int i0  = (blk << blk_shift) + (((p & ~mask) << 1) | (p & mask));
+            const int i1  = i0 | h;
+            const float u = s_x[i0];
+            const float v = s_x[i1];
+            s_x[i0] = u + v;
+            s_x[i1] = u - v;
+        }
+        __syncthreads();
+    }
+
+    if (had_two_round) {
+        const int n_blks = K >> blk_shift;
+        // Exact in-place involution P(b, i) = ((i - b) mod n_blks, i):
+        // Distinct threads handle distinct i -> zero cross-thread data races.
+        for (int i = tid; i < had_blk; i += 256) {
+            const int i_mod = i % n_blks;
+            for (int b = 0; b < n_blks; ++b) {
+                int b2 = i_mod - b;
+                if (b2 < 0) {
+                    b2 += n_blks;
+                }
+                if (b < b2) {
+                    const int idx0 = (b  << blk_shift) + i;
+                    const int idx1 = (b2 << blk_shift) + i;
+                    const float tmp = s_x[idx0];
+                    s_x[idx0] = s_x[idx1];
+                    s_x[idx1] = tmp;
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t seed2 = dh_had_seed2(K);
+        for (int j = tid; j < K; j += 256) {
+            s_x[j] *= dh_had_sign(seed2, j);
+        }
+        __syncthreads();
+
+        // Round 2 block-FWHT
+        for (int h = 1; h < had_blk; h <<= 1) {
+            const int mask = h - 1;
+            for (int gp = tid; gp < tot_pairs; gp += 256) {
+                const int blk = gp >> half_shift;
+                const int p   = gp & half_mask;
+                const int i0  = (blk << blk_shift) + (((p & ~mask) << 1) | (p & mask));
+                const int i1  = i0 | h;
+                const float u = s_x[i0];
+                const float v = s_x[i1];
+                s_x[i0] = u + v;
+                s_x[i1] = u - v;
+            }
+            __syncthreads();
+        }
+    }
 }
 
 static __device__ __forceinline__ void dh_get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
@@ -195,8 +377,13 @@ static __device__ __forceinline__ float dh_dequant_q6_K_elem(const block_q6_K & 
     return __half2float(blk.d) * (float) sc[s_idx] * (float) q;
 }
 
-// One-time build: packs sign(w) >= 0 into wave-interleaved [n_words + 1][V_pad] table
-// plus mean(|w|) in row n_words.
+// ============================================================================
+// One-time 1-bit Sign Table Builders (Unrotated & Stateless Hadamard)
+// ============================================================================
+
+// Unrotated builder (LLAMA_MTP_SHORTLIST_HADAMARD=0 or LDS-constrained fallback):
+// Packs sign(w) >= 0 into linear [n_steps][V_pad] uint4, row_scale[V_pad], pop_diff_all[V_pad],
+// and accumulates global empirical gain moments into d_gain[2].
 // qtype: 0 = Q6_K, 1 = Q8_0, 2 = Q4_K
 template <int qtype>
 static __global__ __launch_bounds__(256) void k_draft_head_build_sign(
@@ -205,155 +392,155 @@ static __global__ __launch_bounds__(256) void k_draft_head_build_sign(
         int K,
         int n_waves,
         int V_pad,
-        uint32_t   * __restrict__ table) {
-    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= V_pad) {
-        return;
-    }
-    const int wave    = slot >> 8;
-    const int local   = slot & 255;
-    const int orig    = local * n_waves + wave;
+        int n_steps,
+        uint4      * __restrict__ table_full,
+        float      * __restrict__ row_scale,
+        int16_t    * __restrict__ pop_diff_all,
+        double     * __restrict__ d_gain) {
+    __shared__ double s_w2[256];
+    __shared__ double s_ad[256];
+
+    const int tid     = (int) threadIdx.x;
+    const int slot    = (int) blockIdx.x * 256 + tid;
     const int n_words = K >> 5;
 
-    if (orig >= V) {
-        for (int w = 0; w < n_words; ++w) {
-            table[(size_t) w * V_pad + slot] = 0u;
+    double loc_w2 = 0.0;
+    double loc_ad = 0.0;
+
+    if (slot < V_pad) {
+        const int wave  = slot >> 8;
+        const int local = slot & 255;
+        const int orig  = local * n_waves + wave;
+
+        if (orig >= V) {
+            const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+            for (int s = 0; s < n_steps; ++s) {
+                table_full[(size_t) s * V_pad + slot] = zero4;
+            }
+            row_scale[slot]    = 0.0f;
+            pop_diff_all[slot] = 0;
+        } else {
+            double abs_sum = 0.0;
+            double w2_sum  = 0.0;
+            int    pop_all = 0;
+
+            for (int s = 0; s < n_steps; ++s) {
+                uint32_t words[4] = { 0u, 0u, 0u, 0u };
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const int w = s * 4 + wi;
+                    if (w >= n_words) {
+                        continue;
+                    }
+                    uint32_t word = 0u;
+                    if constexpr (qtype == 0) {
+                        const int nb = K / QK_K;
+                        const block_q6_K & blk = (((const block_q6_K *) src) + (size_t) orig * nb)[w >> 3];
+                        const int off = (w & 7) << 5;
+                        #pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            const float vf = dh_dequant_q6_K_elem(blk, off + i);
+                            const float v  = isfinite(vf) ? vf : 0.0f;
+                            abs_sum += (double) fabsf(v);
+                            w2_sum  += (double) v * (double) v;
+                            if (v >= 0.0f) {
+                                word |= (1u << i);
+                            }
+                        }
+                    } else if constexpr (qtype == 1) {
+                        const block_q8_0 & blk = (((const block_q8_0 *) src) + (size_t) orig * n_words)[w];
+                        const float d = __half2float(blk.d);
+                        #pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            const float vf = d * (float) blk.qs[i];
+                            const float v  = isfinite(vf) ? vf : 0.0f;
+                            abs_sum += (double) fabsf(v);
+                            w2_sum  += (double) v * (double) v;
+                            if (v >= 0.0f) {
+                                word |= (1u << i);
+                            }
+                        }
+                    } else {
+                        const int nb = K / QK_K;
+                        const block_q4_K & blk = (((const block_q4_K *) src) + (size_t) orig * nb)[w >> 3];
+                        const int sub = w & 7;
+                        const float2 dm = __half22float2(blk.dm);
+                        uint8_t sc, mn;
+                        dh_get_scale_min_k4(sub, blk.scales, sc, mn);
+                        const float d = dm.x * (float) sc;
+                        const float m = dm.y * (float) mn;
+                        const uint8_t * qs = blk.qs + (sub >> 1) * 32;
+                        const int shift = (sub & 1) ? 4 : 0;
+                        #pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            const int q = (qs[i] >> shift) & 0x0F;
+                            const float vf = d * (float) q - m;
+                            const float v  = isfinite(vf) ? vf : 0.0f;
+                            abs_sum += (double) fabsf(v);
+                            w2_sum  += (double) v * (double) v;
+                            if (v >= 0.0f) {
+                                word |= (1u << i);
+                            }
+                        }
+                    }
+                    words[wi] = word;
+                    pop_all  += __popc(word);
+                }
+                table_full[(size_t) s * V_pad + slot] = make_uint4(words[0], words[1], words[2], words[3]);
+            }
+
+            const float m_abs  = (float) (abs_sum / (double) K);
+            row_scale[slot]    = isfinite(m_abs) ? m_abs : 0.0f;
+            pop_diff_all[slot] = (int16_t) (2 * pop_all - K);
+            loc_w2 = w2_sum;
+            loc_ad = (double) m_abs * abs_sum;
         }
-        reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = 0.0f;
-        return;
     }
 
-    float abs_sum = 0.0f;
-    if constexpr (qtype == 0) {
-        const int nb = K / QK_K;
-        const block_q6_K * row = ((const block_q6_K *) src) + (size_t) orig * nb;
-        for (int w = 0; w < n_words; ++w) {
-            const int b = w >> 3;
-            const int off = (w & 7) << 5;
-            const block_q6_K & blk = row[b];
-            uint32_t word = 0u;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                const float v = dh_dequant_q6_K_elem(blk, off + i);
-                abs_sum += fabsf(v);
-                if (v >= 0.0f) {
-                    word |= (1u << i);
-                }
-            }
-            table[(size_t) w * V_pad + slot] = word;
-        }
-    } else if constexpr (qtype == 1) {
-        const block_q8_0 * row = ((const block_q8_0 *) src) + (size_t) orig * n_words;
-        for (int w = 0; w < n_words; ++w) {
-            const block_q8_0 & blk = row[w];
-            const float d = __half2float(blk.d);
-            uint32_t word = 0u;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                const float v = d * (float) blk.qs[i];
-                abs_sum += fabsf(v);
-                if (v >= 0.0f) {
-                    word |= (1u << i);
-                }
-            }
-            table[(size_t) w * V_pad + slot] = word;
-        }
-    } else {
-        const int nb = K / QK_K;
-        const block_q4_K * row = ((const block_q4_K *) src) + (size_t) orig * nb;
-        for (int w = 0; w < n_words; ++w) {
-            const int b   = w >> 3;
-            const int sub = w & 7;
-            const block_q4_K & blk = row[b];
-            const float2 dm = __half22float2(blk.dm);
-            uint8_t sc, mn;
-            dh_get_scale_min_k4(sub, blk.scales, sc, mn);
-            const float d = dm.x * (float) sc;
-            const float m = dm.y * (float) mn;
-            const uint8_t * qs = blk.qs + (sub >> 1) * 32;
-            const int shift = (sub & 1) ? 4 : 0;
-            uint32_t word = 0u;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                const int q = (qs[i] >> shift) & 0x0F;
-                const float v = d * (float) q - m;
-                abs_sum += fabsf(v);
-                if (v >= 0.0f) {
-                    word |= (1u << i);
-                }
-            }
-            table[(size_t) w * V_pad + slot] = word;
-        }
-    }
-    reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = abs_sum / (float) K;
-}
-
-// PopSieve orthogonal block-FWHT pass in LDS (grid = (nb, K / had_blk), block = 256).
-// Dynamic LDS = had_blk * sizeof(float) (<= 32 KiB for had_blk <= 8192).
-// Round 1 (perm == nullptr): loads src[r*K + base + i] * d_signs[base + i].
-// Round 2 (perm != nullptr): loads src[r*K + perm[base + i]] * d_signs[base + i].
-static __global__ __launch_bounds__(256) void k_draft_head_fwht_pass(
-        const float   * __restrict__ in_x,
-        float         * __restrict__ out_x,
-        const float   * __restrict__ d_signs,
-        const int32_t * __restrict__ perm,
-        int K,
-        int had_blk) {
-    extern __shared__ float s_x[];
-    const int r    = (int) blockIdx.x;
-    const int blk  = (int) blockIdx.y;
-    const int tid  = (int) threadIdx.x;
-    const int base = blk * had_blk;
-    const float * src_row = in_x  + (size_t) r * (size_t) K;
-    float       * dst_row = out_x + (size_t) r * (size_t) K;
-
-    for (int i = tid; i < had_blk; i += 256) {
-        const int g       = base + i;
-        const int src_idx = perm ? perm[g] : g;
-        const float v     = src_row[src_idx];
-        s_x[i]            = (isfinite(v) ? v : 0.0f) * d_signs[g];
-    }
+    s_w2[tid] = loc_w2;
+    s_ad[tid] = loc_ad;
     __syncthreads();
-
-    const int n_pairs = had_blk >> 1;
-    for (int h = 1; h < had_blk; h <<= 1) {
-        const int mask = h - 1;
-        for (int p = tid; p < n_pairs; p += 256) {
-            const int i0 = ((p & ~mask) << 1) | (p & mask);
-            const int i1 = i0 | h;
-            const float u = s_x[i0];
-            const float v = s_x[i1];
-            s_x[i0] = u + v;
-            s_x[i1] = u - v;
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_w2[tid] += s_w2[tid + stride];
+            s_ad[tid] += s_ad[tid + stride];
         }
         __syncthreads();
     }
-
-    const float inv_sqrt = rsqrtf((float) had_blk);
-    for (int i = tid; i < had_blk; i += 256) {
-        dst_row[base + i] = s_x[i] * inv_sqrt;
+    if (tid == 0 && (s_w2[0] > 0.0 || s_ad[0] > 0.0)) {
+        dh_atomic_add_f64(&d_gain[0], s_w2[0]);
+        dh_atomic_add_f64(&d_gain[1], s_ad[0]);
     }
 }
 
-// One-time PopSieve Hadamard-rotated build: 1 block (256 threads) per vocab slot.
-// Applies Q = H_K D1 (1-round) or Q = H_blk D2 P H_blk D1 (2-round) in LDS before
-// packing sign(w') >= 0 and mean(|w'|) into wave-interleaved [n_words + 1][V_pad].
-// Dynamic LDS: K * sizeof(float) (1-round) or 2 * K * sizeof(float) (2-round).
-template <int qtype>
+// One-time Stateless PopSieve Hadamard-rotated builder: 1 block (256 threads) per vocab slot.
+// Applies Q = H_K D1 (1-round) or Q = H_blk D2 P H_blk D1 (2-round) in-place in K*4 LDS,
+// then packs into either full-K linear [n_steps][V_pad] or two-stage lead + rest uint4 tables.
+template <int qtype, bool kTwoStage>
 static __global__ __launch_bounds__(256) void k_draft_head_build_sign_hadamard(
-        const void    * __restrict__ src,
+        const void * __restrict__ src,
         int V,
         int K,
         int n_waves,
         int V_pad,
+        int n_steps,
+        int lead_steps,
+        int rest_steps,
         int had_blk,
         bool had_two_round,
-        const float   * __restrict__ d1,
-        const float   * __restrict__ d2,
-        const int32_t * __restrict__ perm,
-        uint32_t      * __restrict__ table) {
-    extern __shared__ float s_mem[];
-    __shared__ float s_abs[8];
+        uint4      * __restrict__ table_full,
+        uint4      * __restrict__ table_lead,
+        uint4      * __restrict__ table_rest,
+        float      * __restrict__ row_scale,
+        int16_t    * __restrict__ pop_diff_all,
+        int16_t    * __restrict__ pop_diff_lead,
+        double     * __restrict__ d_gain) {
+    extern __shared__ float s_w[]; // K floats (<= 32 KiB)
+    __shared__ uint32_t s_words[kMaxSteps * 4];
+    __shared__ float    s_abs[8];
+    __shared__ double   s_w2[8];
+    __shared__ int      s_pop[8];
+    __shared__ int      s_popl[8];
 
     const int slot = (int) blockIdx.x;
     if (slot >= V_pad) {
@@ -368,133 +555,398 @@ static __global__ __launch_bounds__(256) void k_draft_head_build_sign_hadamard(
     const int n_words = K >> 5;
 
     if (orig >= V) {
-        for (int w = tid; w < n_words; w += 256) {
-            table[(size_t) w * V_pad + slot] = 0u;
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (!kTwoStage) {
+            for (int s = tid; s < n_steps; s += 256) {
+                table_full[(size_t) s * V_pad + slot] = zero4;
+            }
+        } else {
+            for (int s = tid; s < lead_steps; s += 256) {
+                table_lead[(size_t) w_idx * lead_steps * 256 + (size_t) s * 256 + local] = zero4;
+            }
+            for (int s = tid; s < rest_steps; s += 256) {
+                table_rest[(size_t) slot * rest_steps + s] = zero4;
+            }
         }
         if (tid == 0) {
-            reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = 0.0f;
+            row_scale[slot]    = 0.0f;
+            pop_diff_all[slot] = 0;
+            if constexpr (kTwoStage) {
+                pop_diff_lead[slot] = 0;
+            }
         }
         return;
     }
 
-    float * s_w = s_mem;
-
-    // 1. Cooperative dequantization of row `orig` * d1 into LDS s_w[0..K-1].
+    // 1. Cooperative dequantization of row `orig` * d1 (stateless fmix32) into LDS s_w[0..K-1].
+    const uint32_t seed1 = dh_had_seed1(K);
     if constexpr (qtype == 0) {
         const int nb = K / QK_K;
         const block_q6_K * row = ((const block_q6_K *) src) + (size_t) orig * nb;
         for (int j = tid; j < K; j += 256) {
             const float v = dh_dequant_q6_K_elem(row[j >> 8], j & 255);
-            s_w[j] = (isfinite(v) ? v : 0.0f) * d1[j];
+            s_w[j] = (isfinite(v) ? v : 0.0f) * dh_had_sign(seed1, j);
         }
     } else if constexpr (qtype == 1) {
         const block_q8_0 * row = ((const block_q8_0 *) src) + (size_t) orig * n_words;
         for (int j = tid; j < K; j += 256) {
             const block_q8_0 & blk = row[j >> 5];
             const float v = __half2float(blk.d) * (float) blk.qs[j & 31];
-            s_w[j] = (isfinite(v) ? v : 0.0f) * d1[j];
+            s_w[j] = (isfinite(v) ? v : 0.0f) * dh_had_sign(seed1, j);
         }
     } else {
         const int nb = K / QK_K;
         const block_q4_K * row = ((const block_q4_K *) src) + (size_t) orig * nb;
         for (int j = tid; j < K; j += 256) {
-            const int b     = j >> 8;
-            const int sub   = (j >> 5) & 7;
-            const int l     = j & 31;
+            const int b   = j >> 8;
+            const int sub = (j >> 5) & 7;
+            const int l   = j & 31;
             const block_q4_K & blk = row[b];
             const float2 dm = __half22float2(blk.dm);
             uint8_t sc, mn;
             dh_get_scale_min_k4(sub, blk.scales, sc, mn);
-            const float d   = dm.x * (float) sc;
-            const float m   = dm.y * (float) mn;
+            const float d = dm.x * (float) sc;
+            const float m = dm.y * (float) mn;
             const uint8_t * qs = blk.qs + (sub >> 1) * 32;
             const int shift = (sub & 1) ? 4 : 0;
             const int q     = (qs[l] >> shift) & 0x0F;
             const float v   = d * (float) q - m;
-            s_w[j] = (isfinite(v) ? v : 0.0f) * d1[j];
+            s_w[j] = (isfinite(v) ? v : 0.0f) * dh_had_sign(seed1, j);
         }
     }
     __syncthreads();
 
-    // 2. Round 1 block-FWHT across all (K / had_blk) blocks in parallel.
-    const int half_blk    = had_blk >> 1;
-    const int half_mask   = half_blk - 1;
-    const int half_shift  = __ffs(half_blk) - 1;
-    const int blk_shift   = half_shift + 1;
-    const int total_pairs = K >> 1;
-    for (int h = 1; h < had_blk; h <<= 1) {
-        const int mask = h - 1;
-        for (int gp = tid; gp < total_pairs; gp += 256) {
-            const int blk = gp >> half_shift;
-            const int p   = gp & half_mask;
-            const int i0  = (blk << blk_shift) + (((p & ~mask) << 1) | (p & mask));
-            const int i1  = i0 | h;
-            const float u = s_w[i0];
-            const float v = s_w[i1];
-            s_w[i0] = u + v;
-            s_w[i1] = u - v;
-        }
-        __syncthreads();
+    // 2. Stateless in-place 1-round or 2-round FWHT in LDS.
+    dh_fwht_inplace_lds(s_w, K, had_blk, had_two_round, tid);
+
+    // 3. Pack sign bits into s_words[0..n_steps*4-1] (zero-padding trailing words if K % 128 != 0).
+    for (int w = tid; w < n_steps * 4; w += 256) {
+        s_words[w] = 0u;
     }
+    __syncthreads();
 
-    const float inv_sqrt = rsqrtf((float) had_blk);
-    float * s_out = s_w;
-
-    // 3. Optional Round 2: permute + d2 + block-FWHT into s_tmp = s_mem + K.
-    if (had_two_round) {
-        float * s_tmp = s_mem + K;
-        for (int j = tid; j < K; j += 256) {
-            s_tmp[j] = (s_w[perm[j]] * inv_sqrt) * d2[j];
-        }
-        __syncthreads();
-
-        for (int h = 1; h < had_blk; h <<= 1) {
-            const int mask = h - 1;
-            for (int gp = tid; gp < total_pairs; gp += 256) {
-                const int blk = gp >> half_shift;
-                const int p   = gp & half_mask;
-                const int i0  = (blk << blk_shift) + (((p & ~mask) << 1) | (p & mask));
-                const int i1  = i0 | h;
-                const float u = s_tmp[i0];
-                const float v = s_tmp[i1];
-                s_tmp[i0] = u + v;
-                s_tmp[i1] = u - v;
-            }
-            __syncthreads();
-        }
-        s_out = s_tmp;
-    }
-
-    // 4. Pack sign bits (8 waves in parallel via __ballot) and compute mean(|w'|).
-    // Note: inv_sqrt > 0 does not change sign(v >= 0.0f).
     for (int w = wave; w < n_words; w += 8) {
-        const float v = s_out[(w << 5) + lane];
+        const float v = s_w[(w << 5) + lane];
         const uint32_t bits = dh_ballot(v >= 0.0f);
         if (lane == 0) {
-            table[(size_t) w * V_pad + slot] = bits;
+            s_words[w] = bits;
+        }
+    }
+    __syncthreads();
+
+    // 4. Write uint4 packed sign tables.
+    if constexpr (!kTwoStage) {
+        for (int s = tid; s < n_steps; s += 256) {
+            table_full[(size_t) s * V_pad + slot] = make_uint4(
+                    s_words[s * 4 + 0], s_words[s * 4 + 1], s_words[s * 4 + 2], s_words[s * 4 + 3]);
+        }
+    } else {
+        for (int s = tid; s < lead_steps; s += 256) {
+            table_lead[(size_t) w_idx * lead_steps * 256 + (size_t) s * 256 + local] = make_uint4(
+                    s_words[s * 4 + 0], s_words[s * 4 + 1], s_words[s * 4 + 2], s_words[s * 4 + 3]);
+        }
+        for (int s = tid; s < rest_steps; s += 256) {
+            const int gs = lead_steps + s;
+            table_rest[(size_t) slot * rest_steps + s] = make_uint4(
+                    s_words[gs * 4 + 0], s_words[gs * 4 + 1], s_words[gs * 4 + 2], s_words[gs * 4 + 3]);
         }
     }
 
-    float loc_abs = 0.0f;
+    // 5. Compute exact pop_all, pop_lead, mean(|w'|), and ||w'||^2 for empirical score_gain.
+    const float inv_had = had_two_round ? (1.0f / (float) had_blk) : rsqrtf((float) had_blk);
+    float  loc_abs = 0.0f;
+    double loc_w2  = 0.0;
     for (int j = tid; j < K; j += 256) {
-        loc_abs += fabsf(s_out[j] * inv_sqrt);
+        const float v = s_w[j] * inv_had;
+        loc_abs += fabsf(v);
+        loc_w2  += (double) v * (double) v;
     }
-    #pragma unroll
-    for (int off = kWave / 2; off > 0; off >>= 1) {
-        loc_abs += dh_shfl_xor(loc_abs, off);
+    loc_abs = dh_wave_sum_f32(loc_abs);
+    // Double wave sum via two float-lane shuffles (or simple LDS wave sum)
+    // Use per-wave LDS reduction for double precision (8 waves -> exact).
+    __shared__ double s_w2_t[256];
+    s_w2_t[tid] = loc_w2;
+
+    int loc_pop  = 0;
+    int loc_popl = 0;
+    const int lead_words = lead_steps * 4;
+    for (int w = tid; w < n_words; w += 256) {
+        const int pc = __popc(s_words[w]);
+        loc_pop += pc;
+        if constexpr (kTwoStage) {
+            if (w < lead_words) {
+                loc_popl += pc;
+            }
+        }
     }
+    loc_pop = dh_wave_sum_i32(loc_pop);
+    if constexpr (kTwoStage) {
+        loc_popl = dh_wave_sum_i32(loc_popl);
+    }
+
     if (lane == 0) {
         s_abs[wave] = loc_abs;
+        s_pop[wave] = loc_pop;
+        if constexpr (kTwoStage) {
+            s_popl[wave] = loc_popl;
+        }
+    }
+    __syncthreads();
+
+    if (lane == 0) {
+        double w2w = 0.0;
+        const int base = wave * kWave;
+        for (int i = 0; i < kWave; ++i) {
+            w2w += s_w2_t[base + i];
+        }
+        s_w2[wave] = w2w;
     }
     __syncthreads();
 
     if (tid == 0) {
-        float tot_abs = 0.0f;
+        float  tot_abs = 0.0f;
+        double tot_w2  = 0.0;
+        int    tot_pop = 0;
+        int    tot_pl  = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
             tot_abs += s_abs[w];
+            tot_w2  += s_w2[w];
+            tot_pop += s_pop[w];
+            if constexpr (kTwoStage) {
+                tot_pl += s_popl[w];
+            }
         }
-        reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = tot_abs / (float) K;
+        const float m_abs  = tot_abs / (float) K;
+        row_scale[slot]    = isfinite(m_abs) ? m_abs : 0.0f;
+        pop_diff_all[slot] = (int16_t) (2 * tot_pop - K);
+        if constexpr (kTwoStage) {
+            pop_diff_lead[slot] = (int16_t) (2 * tot_pl - lead_steps * 128);
+        }
+        const double ad = (double) m_abs * (double) tot_abs;
+        if (tot_w2 > 0.0 || ad > 0.0) {
+            dh_atomic_add_f64(&d_gain[0], tot_w2);
+            dh_atomic_add_f64(&d_gain[1], ad);
+        }
+    }
+}
+
+// ============================================================================
+// Fused Prep Kernel: Stateless FWHT (optional) + Overflow-Safe RMS + 4-bit Quant
+// Grid: (nb, 1, 1), Block: 256, Dynamic LDS: use_hadamard ? K*sizeof(float) : 0
+// ============================================================================
+static __global__ __launch_bounds__(256) void k_draft_head_prep_4b(
+        const float   * __restrict__ x,
+        dh_prep4b_buf * __restrict__ out,
+        int K,
+        int n_steps,
+        int lead_steps,
+        bool use_hadamard,
+        int had_blk,
+        bool had_two_round,
+        float clip_sigma) {
+    extern __shared__ float s_x[]; // K floats when use_hadamard == true
+    __shared__ float sw[8];
+    __shared__ int   si[8];
+    __shared__ float s_scale_dn;
+    __shared__ float s_scale_up;
+    __shared__ float s_rms;
+
+    const int r    = (int) blockIdx.x;
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wave = tid / kWave;
+    const float * xp = x + (size_t) r * K;
+
+    // 1. Overflow/underflow-safe max_abs scan (sanitizing non-finite elements to 0.0f).
+    float ma = 0.0f;
+    for (int i = tid; i < K; i += 256) {
+        const float v = xp[i];
+        if (isfinite(v)) {
+            ma = fmaxf(ma, fabsf(v));
+        }
+    }
+    ma = dh_wave_max_f32(ma);
+    if (lane == 0) {
+        sw[wave] = ma;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float gma = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            gma = fmaxf(gma, sw[w]);
+        }
+        // Threshold 1e12 leaves >1e7 headroom for unnormalized FWHT amplification (up to K=8192).
+        if (gma <= 1e-35f) {
+            s_scale_dn = 0.0f;
+            s_scale_up = 0.0f;
+        } else if (gma > 1e12f) {
+            s_scale_dn = ldexpf(1.0f, -80);
+            s_scale_up = ldexpf(1.0f,  80);
+        } else if (gma < 1e-12f) {
+            s_scale_dn = ldexpf(1.0f,  80);
+            s_scale_up = ldexpf(1.0f, -80);
+        } else {
+            s_scale_dn = 1.0f;
+            s_scale_up = 1.0f;
+        }
+    }
+    __syncthreads();
+
+    const float scale_dn = s_scale_dn;
+    const float scale_up = s_scale_up;
+    const int   n_words  = K >> 5;
+
+    if (scale_dn == 0.0f) {
+        for (int w = tid; w < n_steps * 4; w += 256) {
+            const int st = w >> 2;
+            const int wi = w & 3;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                out->q[st][r][g][wi] = 0u;
+            }
+        }
+        if (tid == 0) {
+            out->sum_all[r]  = 0;
+            out->sum_lead[r] = 0;
+            out->q_unit[r]   = 0.0f;
+            out->zero_row[r] = 1u;
+        }
+        return;
+    }
+
+    // 2. Optional stateless 1-round or 2-round FWHT in LDS (with exact power-of-2 scale_dn).
+    if (use_hadamard) {
+        const uint32_t seed1 = dh_had_seed1(K);
+        for (int i = tid; i < K; i += 256) {
+            const float vf = xp[i];
+            s_x[i] = (isfinite(vf) ? vf * scale_dn : 0.0f) * dh_had_sign(seed1, i);
+        }
+        __syncthreads();
+        dh_fwht_inplace_lds(s_x, K, had_blk, had_two_round, tid);
+    }
+
+    // 3. Compute RMS of scaled (and optionally FWHT-rotated) vector.
+    float ss = 0.0f;
+    if (use_hadamard) {
+        for (int i = tid; i < K; i += 256) {
+            const float v = s_x[i];
+            ss = fmaf(v, v, ss);
+        }
+    } else {
+        for (int i = tid; i < K; i += 256) {
+            const float vf = xp[i];
+            if (isfinite(vf)) {
+                const float v = vf * scale_dn;
+                ss = fmaf(v, v, ss);
+            }
+        }
+    }
+    ss = dh_wave_sum_f32(ss);
+    if (lane == 0) {
+        sw[wave] = ss;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot_ss = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot_ss += sw[w];
+        }
+        s_rms = (isfinite(tot_ss) && tot_ss > 0.0f) ? sqrtf(fmaxf(tot_ss / (float) K, 1e-30f)) : 0.0f;
+    }
+    __syncthreads();
+
+    const float rms_s = s_rms;
+    if (rms_s <= 0.0f) {
+        for (int w = tid; w < n_steps * 4; w += 256) {
+            const int st = w >> 2;
+            const int wi = w & 3;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                out->q[st][r][g][wi] = 0u;
+            }
+        }
+        if (tid == 0) {
+            out->sum_all[r]  = 0;
+            out->sum_lead[r] = 0;
+            out->q_unit[r]   = 0.0f;
+            out->zero_row[r] = 1u;
+        }
+        return;
+    }
+
+    // 4. Quantize into 4-bit unsigned k in [0, 15] (q = 2*k - 15 in {-15,-13,...,+15}),
+    //    packed into 4 nibble groups [g=0..3] matching ((word >> g) & 0x11111111u) for udot8.
+    const float inv = 8.0f / (clip_sigma * rms_s);
+    int s_all  = 0;
+    int s_lead = 0;
+
+    for (int w = tid; w < n_steps * 4; w += 256) {
+        uint32_t nib[4] = { 0u, 0u, 0u, 0u };
+        if (w < n_words) {
+            int ws = 0;
+            const int base = w << 5;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                float val;
+                if (use_hadamard) {
+                    val = s_x[base + i];
+                } else {
+                    const float vf = xp[base + i];
+                    val = isfinite(vf) ? vf * scale_dn : 0.0f;
+                }
+                int k = (int) floorf(val * inv + 8.0f);
+                k = k < 0 ? 0 : (k > 15 ? 15 : k);
+                ws += k;
+                nib[i & 3] |= ((uint32_t) k) << ((i >> 2) * 4);
+            }
+            s_all += ws;
+            if ((w >> 2) < lead_steps) {
+                s_lead += ws;
+            }
+        }
+        const int st = w >> 2;
+        const int wi = w & 3;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            out->q[st][r][g][wi] = nib[g];
+        }
+    }
+
+    s_all  = dh_wave_sum_i32(s_all);
+    s_lead = dh_wave_sum_i32(s_lead);
+    if (lane == 0) {
+        si[wave] = s_all;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sa = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            sa += si[w];
+        }
+        out->sum_all[r] = sa;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        si[wave] = s_lead;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sl = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            sl += si[w];
+        }
+        out->sum_lead[r] = sl;
+        const float inv_had = use_hadamard
+                ? (had_two_round ? (1.0f / (float) had_blk) : rsqrtf((float) had_blk))
+                : 1.0f;
+        out->q_unit[r]   = (clip_sigma * rms_s * scale_up * inv_had) * (1.0f / 16.0f);
+        out->zero_row[r] = 0u;
     }
 }
 
@@ -514,851 +966,437 @@ static __global__ __launch_bounds__(256) void k_draft_head_fill_neginf(
     }
 }
 
-// Stage 1 (narrow batch kR in {1, 2, 4, 8}): single-pass 8 rows/thread, zero-barrier wave top-K.
-// Uses coalesced wave-lane layout: slot = wave_global * 256 + u * 32 + lane.
-template <int kR, int kPerWave, int kFixedWords>
-static __global__ __launch_bounds__(256, 2) void k_draft_head_bitslice3_wavetop(
-        const uint32_t * __restrict__ table,
-        int V_limit,
-        int K,
-        int n_waves,
-        int V_pad,
-        const float    * __restrict__ x,
-        int rows,
-        int32_t        * __restrict__ ids,
-        int ld_ids,
-        int max_active_words) {
-    constexpr int kThreads     = 256;
-    constexpr int kBits        = 3;
-    constexpr int kWavesPerBlk = kThreads / kWave;       // 8
-    constexpr int kRowsPerThr  = kRowsPerWave / kWave;   // 8
-    constexpr int kRowsPerBlk  = kWavesPerBlk * kRowsPerWave;
-    constexpr int kLdsWords    = (kFixedWords > 0 && kFixedWords <= kMaxWords) ? kFixedWords : kMaxWords;
-    static_assert(kMaxWords <= kThreads, "dynamic word ranking assumes n_words <= kThreads");
-
-    __shared__ union {
-        uint32_t nxb[kLdsWords * kR * kBits];
-        float    we[kLdsWords];
-    } s_buf;
-    __shared__ int   s_widx[kLdsWords];
-    __shared__ float s_reduce[kWavesPerBlk * kR];
-
-    const int tid     = threadIdx.x;
-    const int lane    = tid & (kWave - 1);
-    const int wave    = tid / kWave;
-    const int n_words = (kFixedWords > 0) ? kFixedWords : (K >> 5);
-    const int nw_use  = (max_active_words > 0 && max_active_words < n_words) ? max_active_words : n_words;
-
-    // 1. Per-query overflow-safe magnitude scale, RMS, and inverse clip scale (clip at 3 * rms)
-    float scale_dn[kR];
-    float inv_clip[kR];
-    float row_ss[kR];
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K;
-        float ma = 0.0f;
-        for (int c = tid; c < K; c += kThreads) {
-            const float v = xp[c];
-            if (isfinite(v)) {
-                ma = fmaxf(ma, fabsf(v));
-            }
-        }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ma = fmaxf(ma, dh_shfl_xor(ma, off));
-        }
-        if (lane == 0) {
-            s_reduce[r * kWavesPerBlk + wave] = ma;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        float ma = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < kWavesPerBlk; ++w) {
-            ma = fmaxf(ma, s_reduce[r * kWavesPerBlk + w]);
-        }
-        if (ma <= 1e-35f) {
-            scale_dn[r] = 0.0f;
-        } else if (ma > 1e16f) {
-            scale_dn[r] = 1e-23f;
-        } else if (ma < 1e-16f) {
-            scale_dn[r] = 1e23f;
-        } else {
-            scale_dn[r] = 1.0f;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K;
-        const float sd = scale_dn[r];
-        float ss = 0.0f;
-        if (sd > 0.0f) {
-            for (int c = tid; c < K; c += kThreads) {
-                const float v = xp[c];
-                if (isfinite(v)) {
-                    const float vs = v * sd;
-                    ss = fmaf(vs, vs, ss);
-                }
-            }
-        }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ss += dh_shfl_xor(ss, off);
-        }
-        if (lane == 0) {
-            s_reduce[r * kWavesPerBlk + wave] = ss;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        float ss = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < kWavesPerBlk; ++w) {
-            ss += s_reduce[r * kWavesPerBlk + w];
-        }
-        if (scale_dn[r] == 0.0f || !isfinite(ss) || ss <= 0.0f) {
-            scale_dn[r] = 0.0f;
-            row_ss[r]   = 1.0f;
-            inv_clip[r] = 0.0f;
-        } else {
-            row_ss[r] = fmaxf(ss, 1e-30f);
-            const float rms = sqrtf(fmaxf(ss / (float) K, 1e-30f));
-            inv_clip[r] = 4.0f / (3.0f * rms);
-        }
-    }
-    __syncthreads();
-
-    // 2. Dynamic batch X-energy word ranking when nw_use < n_words
-    const bool use_dyn = (nw_use < n_words);
-    if (use_dyn) {
-        for (int w = tid; w < n_words; w += kThreads) {
-            if (w < nw_use) {
-                s_widx[w] = w;
-            }
-            float e = 0.0f;
-            for (int r = 0; r < rows; ++r) {
-                const float sd = scale_dn[r];
-                if (sd == 0.0f) {
-                    continue;
-                }
-                const float * xp = x + (size_t) r * K + (w << 5);
-                float we = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    const float v = xp[i];
-                    if (isfinite(v)) {
-                        const float vs = v * sd;
-                        we = fmaf(vs, vs, we);
-                    }
-                }
-                e += we / row_ss[r];
-            }
-            s_buf.we[w] = isfinite(e) ? e : 0.0f;
-        }
-        __syncthreads();
-        if (tid < n_words) {
-            const float my_e = s_buf.we[tid];
-            int rank = 0;
-            for (int j = 0; j < n_words; ++j) {
-                if (s_buf.we[j] > my_e || (s_buf.we[j] == my_e && j < tid)) {
-                    rank++;
-                }
-            }
-            if (rank < nw_use) {
-                s_widx[rank] = tid;
-            }
-        }
-        __syncthreads();
-    }
-
-    // 3. Quantize selected words into 3 symmetric odd bitplanes, stored pre-inverted (~xb)
-    const int total_wq = nw_use * kR;
-    for (int t = tid; t < total_wq; t += kThreads) {
-        const int wi = t / kR;
-        const int r  = t % kR;
-        const int w  = use_dyn ? s_widx[wi] : wi;
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K + (w << 5);
-        const float sd  = scale_dn[r];
-        const float inv = inv_clip[r];
-        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
-        #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            const float vf = xp[i];
-            const float vn = isfinite(vf) ? (vf * sd) * inv : 0.0f;
-            int k = (int) floorf(vn + 4.0f);
-            k = (k < 0) ? 0 : ((k > 7) ? 7 : k);
-            const uint32_t bit = 1u << i;
-            if (k & 1) p0 |= bit;
-            if (k & 2) p1 |= bit;
-            if (k & 4) p2 |= bit;
-        }
-        const int base = (wi * kR + r) * kBits;
-        s_buf.nxb[base + 0] = ~p0;
-        s_buf.nxb[base + 1] = ~p1;
-        s_buf.nxb[base + 2] = ~p2;
-    }
-    __syncthreads();
-
-    // 4. Score rows via XOR + POPCNT and pick wave-local top-kPerWave (zero barriers)
-    const float * scale  = reinterpret_cast<const float *>(table + (size_t) n_words * V_pad);
-    const int num_chunks = (V_pad + kRowsPerBlk - 1) / kRowsPerBlk;
-    const int K_eff      = nw_use * 32;
-    const int K_bias     = K_eff * 7;
-
-    for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
-        const int wave_global = chunk * kWavesPerBlk + wave;
-        if (wave_global >= n_waves) {
-            continue;
-        }
-        const int wbase = wave_global * kRowsPerWave + lane;
-
-        float sc[kRowsPerThr];
-        int orig[kRowsPerThr];
-        #pragma unroll
-        for (int u = 0; u < kRowsPerThr; ++u) {
-            const int local = u * kWave + lane;
-            orig[u] = local * n_waves + wave_global;
-            sc[u]   = (orig[u] < V_limit) ? scale[wbase + u * kWave] : 0.0f;
-        }
-
-        if constexpr (kR <= 2) {
-            int acc[kRowsPerThr][kR][kBits];
-            #pragma unroll
-            for (int u = 0; u < kRowsPerThr; ++u) {
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    acc[u][r][0] = 0;
-                    acc[u][r][1] = 0;
-                    acc[u][r][2] = 0;
-                }
-            }
-
-            #pragma unroll 1
-            for (int wi = 0; wi < nw_use; ++wi) {
-                const int w = use_dyn ? s_widx[wi] : wi;
-                const uint32_t * tp = table + (size_t) w * V_pad + wbase;
-                uint32_t nxb[kR][kBits];
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    const int base = (wi * kR + r) * kBits;
-                    nxb[r][0] = s_buf.nxb[base + 0];
-                    nxb[r][1] = s_buf.nxb[base + 1];
-                    nxb[r][2] = s_buf.nxb[base + 2];
-                }
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    const uint32_t wd = tp[u * kWave];
-                    #pragma unroll
-                    for (int r = 0; r < kR; ++r) {
-                        acc[u][r][0] += __popc(wd ^ nxb[r][0]);
-                        acc[u][r][1] += __popc(wd ^ nxb[r][1]);
-                        acc[u][r][2] += __popc(wd ^ nxb[r][2]);
-                    }
-                }
-            }
-
-            #pragma unroll
-            for (int r = 0; r < kR; ++r) {
-                if (r >= rows) {
-                    break;
-                }
-                float vals[kRowsPerThr];
-                int   cur_id[kRowsPerThr];
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    const int tot = (2 * acc[u][r][0] - K_eff)
-                                  + ((2 * acc[u][r][1] - K_eff) << 1)
-                                  + ((2 * acc[u][r][2] - K_eff) << 2);
-                    const float v = (orig[u] < V_limit) ? sc[u] * (float) tot : -INFINITY;
-                    vals[u]   = isnan(v) ? -INFINITY : v;
-                    cur_id[u] = (orig[u] < V_limit) ? orig[u] : 0x7fffffff;
-                }
-
-                #pragma unroll
-                for (int round = 0; round < kPerWave; ++round) {
-                    float bv = vals[0];
-                    int   bi = cur_id[0];
-                    #pragma unroll
-                    for (int u = 1; u < kRowsPerThr; ++u) {
-                        if (vals[u] > bv || (vals[u] == bv && cur_id[u] < bi)) {
-                            bv = vals[u];
-                            bi = cur_id[u];
-                        }
-                    }
-                    #pragma unroll
-                    for (int off = kWave / 2; off > 0; off >>= 1) {
-                        const float ov = dh_shfl_xor(bv, off);
-                        const int   oi = dh_shfl_xor(bi, off);
-                        if (ov > bv || (ov == bv && oi < bi)) {
-                            bv = ov;
-                            bi = oi;
-                        }
-                    }
-                    if (lane == 0) {
-                        ids[(size_t) r * ld_ids + wave_global * kPerWave + round] = (bi < V_limit) ? bi : -1;
-                    }
-                    if constexpr (kPerWave > 1) {
-                        #pragma unroll
-                        for (int u = 0; u < kRowsPerThr; ++u) {
-                            if (cur_id[u] == bi) {
-                                vals[u]   = -INFINITY;
-                                cur_id[u] = 0x7fffffff;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            int acc[kRowsPerThr][kR];
-            #pragma unroll
-            for (int u = 0; u < kRowsPerThr; ++u) {
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    acc[u][r] = 0;
-                }
-            }
-
-            #pragma unroll 1
-            for (int wi = 0; wi < nw_use; ++wi) {
-                const int w = use_dyn ? s_widx[wi] : wi;
-                const uint32_t * tp = table + (size_t) w * V_pad + wbase;
-                uint32_t wreg[kRowsPerThr];
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    wreg[u] = tp[u * kWave];
-                }
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    const int base = (wi * kR + r) * kBits;
-                    const uint32_t nxb0 = s_buf.nxb[base + 0];
-                    const uint32_t nxb1 = s_buf.nxb[base + 1];
-                    const uint32_t nxb2 = s_buf.nxb[base + 2];
-                    #pragma unroll
-                    for (int u = 0; u < kRowsPerThr; ++u) {
-                        const uint32_t wd = wreg[u];
-                        acc[u][r] += __popc(wd ^ nxb0)
-                                   + (__popc(wd ^ nxb1) << 1)
-                                   + (__popc(wd ^ nxb2) << 2);
-                    }
-                }
-            }
-
-            #pragma unroll
-            for (int r = 0; r < kR; ++r) {
-                if (r >= rows) {
-                    break;
-                }
-                float vals[kRowsPerThr];
-                int   cur_id[kRowsPerThr];
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    const float v = (orig[u] < V_limit) ? sc[u] * (float) (2 * acc[u][r] - K_bias) : -INFINITY;
-                    vals[u]   = isnan(v) ? -INFINITY : v;
-                    cur_id[u] = (orig[u] < V_limit) ? orig[u] : 0x7fffffff;
-                }
-
-                #pragma unroll
-                for (int round = 0; round < kPerWave; ++round) {
-                    float bv = vals[0];
-                    int   bi = cur_id[0];
-                    #pragma unroll
-                    for (int u = 1; u < kRowsPerThr; ++u) {
-                        if (vals[u] > bv || (vals[u] == bv && cur_id[u] < bi)) {
-                            bv = vals[u];
-                            bi = cur_id[u];
-                        }
-                    }
-                    #pragma unroll
-                    for (int off = kWave / 2; off > 0; off >>= 1) {
-                        const float ov = dh_shfl_xor(bv, off);
-                        const int   oi = dh_shfl_xor(bi, off);
-                        if (ov > bv || (ov == bv && oi < bi)) {
-                            bv = ov;
-                            bi = oi;
-                        }
-                    }
-                    if (lane == 0) {
-                        ids[(size_t) r * ld_ids + wave_global * kPerWave + round] = (bi < V_limit) ? bi : -1;
-                    }
-                    if constexpr (kPerWave > 1) {
-                        #pragma unroll
-                        for (int u = 0; u < kRowsPerThr; ++u) {
-                            if (cur_id[u] == bi) {
-                                vals[u]   = -INFINITY;
-                                cur_id[u] = 0x7fffffff;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Stage 1 (wide batch kR == 16): sub-tiles the 8 rows/thread into 2x4 contiguous 128B
-// cache-line tiles, keeping a 64-VGPR accumulator and reading every sign-table cache line
-// once across all 16 query tokens.
-template <int kR, int kPerWave, int kLdsWords>
-static __global__ __launch_bounds__(256, 1) void k_draft_head_bitslice3_wavetop_wide(
-        const uint32_t * __restrict__ table,
-        int V_limit,
-        int K,
-        int n_waves,
-        int V_pad,
-        const float    * __restrict__ x,
-        int rows,
-        int32_t        * __restrict__ ids,
-        int ld_ids,
-        int max_active_words) {
-    constexpr int kThreads     = 256;
-    constexpr int kBits        = 3;
-    constexpr int kWavesPerBlk = kThreads / kWave;        // 8
-    constexpr int kRowsPerThr  = kRowsPerWave / kWave;    // 8
-    constexpr int kRowsPerBlk  = kWavesPerBlk * kRowsPerWave;
-    constexpr int kTileRows    = 4;                       // acc[4][16] = 64 ints
-    constexpr int kNumTiles    = kRowsPerThr / kTileRows; // 2
-    static_assert(kR == 16, "wide kernel expects kR == 16");
-    static_assert(kMaxWords <= kThreads, "dynamic word ranking assumes n_words <= kThreads");
-
-    __shared__ union {
-        uint32_t nxb[kLdsWords * kR * kBits];
-        float    we[kMaxWords];
-    } s_buf;
-    __shared__ int   s_widx[kMaxWords];
-    __shared__ float s_reduce[kWavesPerBlk * kR];
-    __shared__ float s_top_v[kWavesPerBlk][kR][kPerWave];
-    __shared__ int   s_top_i[kWavesPerBlk][kR][kPerWave];
-
-    const int tid     = threadIdx.x;
-    const int lane    = tid & (kWave - 1);
-    const int wave    = tid / kWave;
-    const int n_words = K >> 5;
-    const int nw_use  = (max_active_words > 0 && max_active_words < n_words) ? max_active_words : n_words;
-
-    // 1. Per-query overflow-safe scale_dn, row_ss, and inv_clip stored in LDS (avoids 3*kR VGPRs)
-    __shared__ float s_scale_dn[kR];
-    __shared__ float s_inv_clip[kR];
-    __shared__ float s_row_ss[kR];
-
-    for (int r = 0; r < rows; ++r) {
-        const float * xp = x + (size_t) r * K;
-        float ma = 0.0f;
-        for (int c = tid; c < K; c += kThreads) {
-            const float v = xp[c];
-            if (isfinite(v)) {
-                ma = fmaxf(ma, fabsf(v));
-            }
-        }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ma = fmaxf(ma, dh_shfl_xor(ma, off));
-        }
-        if (lane == 0) {
-            s_reduce[r * kWavesPerBlk + wave] = ma;
-        }
-    }
-    __syncthreads();
-    if (tid < kR) {
-        if (tid < rows) {
-            float ma = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < kWavesPerBlk; ++w) {
-                ma = fmaxf(ma, s_reduce[tid * kWavesPerBlk + w]);
-            }
-            if (ma <= 1e-35f) {
-                s_scale_dn[tid] = 0.0f;
-            } else if (ma > 1e16f) {
-                s_scale_dn[tid] = 1e-23f;
-            } else if (ma < 1e-16f) {
-                s_scale_dn[tid] = 1e23f;
-            } else {
-                s_scale_dn[tid] = 1.0f;
-            }
-        } else {
-            s_scale_dn[tid] = 0.0f;
-        }
-    }
-    __syncthreads();
-    for (int r = 0; r < rows; ++r) {
-        const float * xp = x + (size_t) r * K;
-        const float sd = s_scale_dn[r];
-        float ss = 0.0f;
-        if (sd > 0.0f) {
-            for (int c = tid; c < K; c += kThreads) {
-                const float v = xp[c];
-                if (isfinite(v)) {
-                    const float vs = v * sd;
-                    ss = fmaf(vs, vs, ss);
-                }
-            }
-        }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ss += dh_shfl_xor(ss, off);
-        }
-        if (lane == 0) {
-            s_reduce[r * kWavesPerBlk + wave] = ss;
-        }
-    }
-    __syncthreads();
-    if (tid < kR) {
-        if (tid < rows) {
-            float ss = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < kWavesPerBlk; ++w) {
-                ss += s_reduce[tid * kWavesPerBlk + w];
-            }
-            if (s_scale_dn[tid] == 0.0f || !isfinite(ss) || ss <= 0.0f) {
-                s_scale_dn[tid] = 0.0f;
-                s_row_ss[tid]   = 1.0f;
-                s_inv_clip[tid] = 0.0f;
-            } else {
-                s_row_ss[tid]   = fmaxf(ss, 1e-30f);
-                const float rms = sqrtf(fmaxf(ss / (float) K, 1e-30f));
-                s_inv_clip[tid] = 4.0f / (3.0f * rms);
-            }
-        } else {
-            s_scale_dn[tid] = 0.0f;
-            s_row_ss[tid]   = 1.0f;
-            s_inv_clip[tid] = 0.0f;
-        }
-    }
-    __syncthreads();
-
-    // 2. Dynamic batch X-energy word ranking when nw_use < n_words
-    const bool use_dyn = (nw_use < n_words);
-    if (use_dyn) {
-        for (int w = tid; w < n_words; w += kThreads) {
-            if (w < nw_use) {
-                s_widx[w] = w;
-            }
-            float e = 0.0f;
-            for (int r = 0; r < rows; ++r) {
-                const float sd = s_scale_dn[r];
-                if (sd == 0.0f) {
-                    continue;
-                }
-                const float * xp = x + (size_t) r * K + (w << 5);
-                float we = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    const float v = xp[i];
-                    if (isfinite(v)) {
-                        const float vs = v * sd;
-                        we = fmaf(vs, vs, we);
-                    }
-                }
-                e += we / s_row_ss[r];
-            }
-            s_buf.we[w] = isfinite(e) ? e : 0.0f;
-        }
-        __syncthreads();
-        if (tid < n_words) {
-            const float my_e = s_buf.we[tid];
-            int rank = 0;
-            for (int j = 0; j < n_words; ++j) {
-                if (s_buf.we[j] > my_e || (s_buf.we[j] == my_e && j < tid)) {
-                    rank++;
-                }
-            }
-            if (rank < nw_use) {
-                s_widx[rank] = tid;
-            }
-        }
-        __syncthreads();
-    }
-
-    // 3. Quantize selected words into 3 symmetric odd bitplanes, stored pre-inverted (~xb)
-    const int total_wq = nw_use * kR;
-    for (int t = tid; t < total_wq; t += kThreads) {
-        const int wi = t / kR;
-        const int r  = t % kR;
-        const int w  = use_dyn ? s_widx[wi] : wi;
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K + (w << 5);
-        const float sd  = s_scale_dn[r];
-        const float inv = s_inv_clip[r];
-        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
-        #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            const float vf = xp[i];
-            const float vn = isfinite(vf) ? (vf * sd) * inv : 0.0f;
-            int k = (int) floorf(vn + 4.0f);
-            k = (k < 0) ? 0 : ((k > 7) ? 7 : k);
-            const uint32_t bit = 1u << i;
-            if (k & 1) p0 |= bit;
-            if (k & 2) p1 |= bit;
-            if (k & 4) p2 |= bit;
-        }
-        const int base = (wi * kR + r) * kBits;
-        s_buf.nxb[base + 0] = ~p0;
-        s_buf.nxb[base + 1] = ~p1;
-        s_buf.nxb[base + 2] = ~p2;
-    }
-    __syncthreads();
-
-    // 4. Score row tiles via XOR + POPCNT, merging running wave-local top-kPerWave per token in LDS
-    const float * scale  = reinterpret_cast<const float *>(table + (size_t) n_words * V_pad);
-    const int num_chunks = (V_pad + kRowsPerBlk - 1) / kRowsPerBlk;
-    const int K_bias     = nw_use * 32 * 7;
-
-    for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
-        const int wave_global = chunk * kWavesPerBlk + wave;
-        if (wave_global >= n_waves) {
-            continue;
-        }
-        const int wbase = wave_global * kRowsPerWave + lane;
-
-        if (lane == 0) {
-            for (int r = 0; r < rows; ++r) {
-                #pragma unroll
-                for (int rd = 0; rd < kPerWave; ++rd) {
-                    s_top_v[wave][r][rd] = -INFINITY;
-                    s_top_i[wave][r][rd] = 0x7fffffff;
-                }
-            }
-        }
-
-        #pragma unroll 1
-        for (int u_tile = 0; u_tile < kNumTiles; ++u_tile) {
-            const int u_base = u_tile * kTileRows;
-            int acc[kTileRows][kR];
-            #pragma unroll
-            for (int u = 0; u < kTileRows; ++u) {
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    acc[u][r] = 0;
-                }
-            }
-
-            #pragma unroll 1
-            for (int wi = 0; wi < nw_use; ++wi) {
-                const int w = use_dyn ? s_widx[wi] : wi;
-                const uint32_t * tp = table + (size_t) w * V_pad + wbase + u_base * kWave;
-                uint32_t wreg[kTileRows];
-                #pragma unroll
-                for (int u = 0; u < kTileRows; ++u) {
-                    wreg[u] = tp[u * kWave];
-                }
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    const int base = (wi * kR + r) * kBits;
-                    const uint32_t nxb0 = s_buf.nxb[base + 0];
-                    const uint32_t nxb1 = s_buf.nxb[base + 1];
-                    const uint32_t nxb2 = s_buf.nxb[base + 2];
-                    #pragma unroll
-                    for (int u = 0; u < kTileRows; ++u) {
-                        const uint32_t wd = wreg[u];
-                        acc[u][r] += __popc(wd ^ nxb0)
-                                   + (__popc(wd ^ nxb1) << 1)
-                                   + (__popc(wd ^ nxb2) << 2);
-                    }
-                }
-            }
-
-            float sc[kTileRows];
-            int orig[kTileRows];
-            #pragma unroll
-            for (int u = 0; u < kTileRows; ++u) {
-                const int local = (u_base + u) * kWave + lane;
-                orig[u] = local * n_waves + wave_global;
-                sc[u]   = (orig[u] < V_limit) ? scale[wbase + (u_base + u) * kWave] : 0.0f;
-            }
-
-            #pragma unroll
-            for (int r = 0; r < kR; ++r) {
-                if (r >= rows) {
-                    continue;
-                }
-                float vals[kTileRows];
-                int   cur_id[kTileRows];
-                #pragma unroll
-                for (int u = 0; u < kTileRows; ++u) {
-                    const float v = (orig[u] < V_limit) ? sc[u] * (float) (2 * acc[u][r] - K_bias) : -INFINITY;
-                    vals[u]   = isnan(v) ? -INFINITY : v;
-                    cur_id[u] = (orig[u] < V_limit) ? orig[u] : 0x7fffffff;
-                }
-
-                #pragma unroll
-                for (int round = 0; round < kPerWave; ++round) {
-                    float bv = vals[0];
-                    int   bi = cur_id[0];
-                    #pragma unroll
-                    for (int u = 1; u < kTileRows; ++u) {
-                        if (vals[u] > bv || (vals[u] == bv && cur_id[u] < bi)) {
-                            bv = vals[u];
-                            bi = cur_id[u];
-                        }
-                    }
-                    #pragma unroll
-                    for (int off = kWave / 2; off > 0; off >>= 1) {
-                        const float ov = dh_shfl_xor(bv, off);
-                        const int   oi = dh_shfl_xor(bi, off);
-                        if (ov > bv || (ov == bv && oi < bi)) {
-                            bv = ov;
-                            bi = oi;
-                        }
-                    }
-                    if (lane == 0 && bi < V_limit) {
-                        if constexpr (kPerWave == 1) {
-                            const float tv0 = s_top_v[wave][r][0];
-                            const int   ti0 = s_top_i[wave][r][0];
-                            if (bv > tv0 || (bv == tv0 && bi < ti0)) {
-                                s_top_v[wave][r][0] = bv;
-                                s_top_i[wave][r][0] = bi;
-                            }
-                        } else {
-                            const float tv0 = s_top_v[wave][r][0];
-                            const int   ti0 = s_top_i[wave][r][0];
-                            const float tv1 = s_top_v[wave][r][1];
-                            const int   ti1 = s_top_i[wave][r][1];
-                            if (bv > tv0 || (bv == tv0 && bi < ti0)) {
-                                s_top_v[wave][r][1] = tv0;
-                                s_top_i[wave][r][1] = ti0;
-                                s_top_v[wave][r][0] = bv;
-                                s_top_i[wave][r][0] = bi;
-                            } else if (bv > tv1 || (bv == tv1 && bi < ti1)) {
-                                s_top_v[wave][r][1] = bv;
-                                s_top_i[wave][r][1] = bi;
-                            }
-                        }
-                    }
-                    if constexpr (kPerWave > 1) {
-                        #pragma unroll
-                        for (int u = 0; u < kTileRows; ++u) {
-                            if (cur_id[u] == bi) {
-                                vals[u]   = -INFINITY;
-                                cur_id[u] = 0x7fffffff;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (lane == 0) {
-            for (int r = 0; r < rows; ++r) {
-                #pragma unroll
-                for (int rd = 0; rd < kPerWave; ++rd) {
-                    const int bi = s_top_i[wave][r][rd];
-                    ids[(size_t) r * ld_ids + wave_global * kPerWave + rd] = (bi < V_limit) ? bi : -1;
-                }
-            }
-        }
-    }
-}
-
+// ============================================================================
+// Stage 1A: Full-K Linear 4-bit udot8 x 1-bit W (8 rows/thread, zero barriers)
+// Layout: table_full[n_steps][V_pad] uint4, grid = dim3((N+kR-1)/kR, ceil(V_pad/2048))
+// ============================================================================
 template <int kR, int kPerWave>
-static void dh_dispatch_words(
-        cudaStream_t stream,
-        int grid,
-        const uint32_t * table,
+static __global__ __launch_bounds__(256, 2) void k_draft_head_vdot8_4b_full(
+        const uint4         * __restrict__ table_full,
+        const float         * __restrict__ row_scale,
+        const int16_t       * __restrict__ pop_diff_all,
+        const dh_prep4b_buf * __restrict__ prep,
+        int n_steps,
         int V_limit,
-        int K,
         int n_waves,
         int V_pad,
-        const float * x,
-        int rows,
-        int32_t * ids,
-        int ld_ids,
-        int max_active_words) {
-    switch (K / 32) {
-        case 64:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 64><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
+        int N,
+        int32_t             * __restrict__ ids,
+        int ld_ids) {
+#if defined(GGML_USE_HIP)
+    const auto * pc = (const __attribute__((address_space(4))) dh_prep4b_buf *) prep;
+#else
+    const dh_prep4b_buf * pc = prep;
+#endif
+    const int r0          = (int) blockIdx.x * kR;
+    const int blk         = (int) blockIdx.y;
+    const int tid         = (int) threadIdx.x;
+    const int lane        = tid & (kWave - 1);
+    const int wave        = tid / kWave;
+    const int wave_global = blk * 8 + wave;
+    if (wave_global >= n_waves) {
+        return;
+    }
+    const int wbase = wave_global * kRowsPerWave + lane;
+
+    int acc[8][kR] = {};
+    #pragma unroll 1
+    for (int s = 0; s < n_steps; ++s) {
+        const uint4 * wp = table_full + (size_t) s * V_pad + wbase;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const uint4 cj = wp[u * kWave];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t o0 = (cj.x >> g) & 0x11111111u;
+                const uint32_t o1 = (cj.y >> g) & 0x11111111u;
+                const uint32_t o2 = (cj.z >> g) & 0x11111111u;
+                const uint32_t o3 = (cj.w >> g) & 0x11111111u;
+                #pragma unroll
+                for (int t = 0; t < kR; ++t) {
+                    acc[u][t] = dh_udot8_u4(o0, pc->q[s][r0 + t][g][0], acc[u][t]);
+                    acc[u][t] = dh_udot8_u4(o1, pc->q[s][r0 + t][g][1], acc[u][t]);
+                    acc[u][t] = dh_udot8_u4(o2, pc->q[s][r0 + t][g][2], acc[u][t]);
+                    acc[u][t] = dh_udot8_u4(o3, pc->q[s][r0 + t][g][3], acc[u][t]);
+                }
+            }
+        }
+    }
+
+    float sc[8];
+    int   rb[8];
+    int   orig[8];
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int local = u * kWave + lane;
+        const int slot  = wbase + u * kWave;
+        orig[u] = local * n_waves + wave_global;
+        const bool valid = orig[u] < V_limit;
+        sc[u] = valid ? row_scale[slot] : 0.0f;
+        rb[u] = valid ? 15 * (int) pop_diff_all[slot] : 0;
+    }
+
+    #pragma unroll
+    for (int t = 0; t < kR; ++t) {
+        const int r = r0 + t;
+        if (r >= N) {
             break;
-        case 72:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 72><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
+        }
+        const bool zero_r = (pc->zero_row[r] != 0u);
+        const int  sq2    = 2 * pc->sum_all[r];
+        float vals[8];
+        int   cur_id[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            if (orig[u] < V_limit) {
+                const float v = zero_r ? 0.0f : sc[u] * (float) (4 * acc[u][t] - sq2 - rb[u]);
+                vals[u]   = isnan(v) ? -INFINITY : v;
+                cur_id[u] = orig[u];
+            } else {
+                vals[u]   = -INFINITY;
+                cur_id[u] = 0x7fffffff;
+            }
+        }
+
+        #pragma unroll
+        for (int rd = 0; rd < kPerWave; ++rd) {
+            float bv = vals[0];
+            int   bi = cur_id[0];
+            #pragma unroll
+            for (int u = 1; u < 8; ++u) {
+                if (vals[u] > bv || (vals[u] == bv && cur_id[u] < bi)) {
+                    bv = vals[u];
+                    bi = cur_id[u];
+                }
+            }
+            #pragma unroll
+            for (int off = kWave / 2; off > 0; off >>= 1) {
+                const float ov = dh_shfl_xor(bv, off);
+                const int   oi = dh_shfl_xor(bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                ids[(size_t) r * ld_ids + wave_global * kPerWave + rd] = (bi < V_limit) ? bi : -1;
+            }
+            if constexpr (kPerWave > 1) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    if (cur_id[u] == bi) {
+                        vals[u]   = -INFINITY;
+                        cur_id[u] = 0x7fffffff;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Block-level Top-kPerChunk over 256 rows (8 waves x 32 lanes, zero WAR LDS races).
+template <int kPerChunk>
+static __device__ __forceinline__ void dh_block_topk_256(
+        float     val,
+        int       id,
+        int       V_limit,
+        int       lane,
+        int       wave,
+        int       tid,
+        int32_t * __restrict__ out_slot,
+        float   * __restrict__ s_wv,
+        int     * __restrict__ s_wi,
+        int     * __restrict__ s_win) {
+    #pragma unroll
+    for (int rd = 0; rd < kPerChunk; ++rd) {
+        float bv = val;
+        int   bi = id;
+        #pragma unroll
+        for (int off = kWave / 2; off > 0; off >>= 1) {
+            const float ov = dh_shfl_xor(bv, off);
+            const int   oi = dh_shfl_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wv[wave] = bv;
+            s_wi[wave] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = s_wv[0];
+            int   gi = s_wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float wv = s_wv[w];
+                const int   wi = s_wi[w];
+                if (wv > gv || (wv == gv && wi < gi)) {
+                    gv = wv;
+                    gi = wi;
+                }
+            }
+            out_slot[rd] = (gi < V_limit) ? gi : -1;
+            *s_win = gi;
+        }
+        __syncthreads();
+        if constexpr (kPerChunk > 1) {
+            if (id == *s_win) {
+                val = -INFINITY;
+                id  = 0x7fffffff;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Stage 1B: Two-Stage MALL-Resident 4-bit udot8 x 1-bit W (1 row/thread, 0 spills)
+// Layout: table_lead[n_waves][lead_steps][256] + table_rest[V_pad][rest_steps]
+// Grid:   dim3((N+kR-1)/kR, n_waves), Block: 256 (1 block = 256 rows = 1 wave chunk)
+// ============================================================================
+template <int kR, int kPerChunk>
+static __global__ __launch_bounds__(256, 2) void k_draft_head_twostage_vdot8_4b(
+        const uint4         * __restrict__ table_lead,
+        const uint4         * __restrict__ table_rest,
+        const float         * __restrict__ row_scale,
+        const int16_t       * __restrict__ pop_diff_lead,
+        const int16_t       * __restrict__ pop_diff_all,
+        const dh_prep4b_buf * __restrict__ prep,
+        int lead_steps,
+        int rest_steps,
+        float keep_z,
+        int V_limit,
+        int n_waves,
+        int N,
+        int32_t             * __restrict__ ids,
+        int ld_ids) {
+#if defined(GGML_USE_HIP)
+    const auto * pc = (const __attribute__((address_space(4))) dh_prep4b_buf *) prep;
+#else
+    const dh_prep4b_buf * pc = prep;
+#endif
+    const int r0   = (int) blockIdx.x * kR;
+    const int blk  = (int) blockIdx.y; // wave chunk in [0, n_waves)
+    const int tid  = (int) threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wave = tid / kWave;
+    const int slot = blk * kRowsPerWave + tid;
+    const int orig = tid * n_waves + blk;
+    const bool valid = (orig < V_limit);
+
+    int acc[kR] = {};
+    const uint4 * lp = table_lead + (size_t) blk * lead_steps * kRowsPerWave + tid;
+
+    auto accum_u4 = [&](const uint4 & cj, int step_idx) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t o0 = (cj.x >> g) & 0x11111111u;
+            const uint32_t o1 = (cj.y >> g) & 0x11111111u;
+            const uint32_t o2 = (cj.z >> g) & 0x11111111u;
+            const uint32_t o3 = (cj.w >> g) & 0x11111111u;
+            #pragma unroll
+            for (int t = 0; t < kR; ++t) {
+                acc[t] = dh_udot8_u4(o0, pc->q[step_idx][r0 + t][g][0], acc[t]);
+                acc[t] = dh_udot8_u4(o1, pc->q[step_idx][r0 + t][g][1], acc[t]);
+                acc[t] = dh_udot8_u4(o2, pc->q[step_idx][r0 + t][g][2], acc[t]);
+                acc[t] = dh_udot8_u4(o3, pc->q[step_idx][r0 + t][g][3], acc[t]);
+            }
+        }
+    };
+
+    // Pass 1: MALL-resident contiguous lead scan (single-step loop avoids SGPR spills on gfx1201).
+    #pragma unroll 1
+    for (int s = 0; s < lead_steps; ++s) {
+        accum_u4(lp[(size_t) s * kRowsPerWave], s);
+    }
+
+    const float sc = valid ? row_scale[slot] : 0.0f;
+    const int   bl = valid ? 15 * (int) pop_diff_lead[slot] : 0;
+    const float lead_scale = (float) (lead_steps + rest_steps) / (float) lead_steps;
+
+    __shared__ float sw_s[8];
+    __shared__ float sw_s2[8];
+    __shared__ int   sw_nv[8];
+    __shared__ float s_inv_nv;
+    __shared__ float s_thr;
+    __shared__ float s_wv[8];
+    __shared__ int   s_wi[8];
+    __shared__ int   s_win;
+
+    const int wave_nv = __popc(dh_ballot(valid));
+    if (lane == 0) {
+        sw_nv[wave] = wave_nv;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int tot_nv = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot_nv += sw_nv[w];
+        }
+        s_inv_nv = 1.0f / fmaxf((float) tot_nv, 1.0f);
+    }
+    __syncthreads();
+    const float inv_nv = s_inv_nv;
+
+    // Gate: mark rows exceeding block mean + keep_z * std for exact full-K Stage-1 refinement.
+    uint32_t keep_mask = 0u;
+    #pragma unroll
+    for (int t = 0; t < kR; ++t) {
+        const int  r      = r0 + t;
+        const bool active = (r < N);
+        const bool zero_r = active ? (pc->zero_row[r] != 0u) : true;
+        const int  sq2    = active ? 2 * pc->sum_lead[r] : 0;
+        const float vt    = (valid && active && !zero_r)
+                ? sc * lead_scale * (float) (4 * acc[t] - sq2 - bl) : 0.0f;
+        const float fv    = isfinite(vt) ? vt : 0.0f;
+        const float ws    = dh_wave_sum_f32(fv);
+        const float ws2   = dh_wave_sum_f32(fv * fv);
+        if (lane == 0) {
+            sw_s[wave]  = ws;
+            sw_s2[wave] = ws2;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                s1 += sw_s[w];
+                s2 += sw_s2[w];
+            }
+            const float mean = s1 * inv_nv;
+            const float var  = fmaxf(s2 * inv_nv - mean * mean, 0.0f);
+            s_thr = mean + keep_z * sqrtf(var);
+        }
+        __syncthreads();
+        if (valid && active && !zero_r && fv >= s_thr) {
+            keep_mask |= (1u << t);
+        }
+    }
+
+    // Pass 2: Sparse row-major remainder scan ONLY for surviving rows.
+    if (dh_ballot(keep_mask != 0u) != 0u) {
+        if (keep_mask != 0u) {
+            const uint4 * rp = table_rest + (size_t) slot * rest_steps;
+            auto accum_rest_u4 = [&](const uint4 & cj, int gs) {
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t o0 = (cj.x >> g) & 0x11111111u;
+                    const uint32_t o1 = (cj.y >> g) & 0x11111111u;
+                    const uint32_t o2 = (cj.z >> g) & 0x11111111u;
+                    const uint32_t o3 = (cj.w >> g) & 0x11111111u;
+                    #pragma unroll
+                    for (int t = 0; t < kR; ++t) {
+                        if (((keep_mask >> t) & 1u) == 0u) {
+                            continue;
+                        }
+                        int a = acc[t];
+                        a = dh_udot8_u4(o0, pc->q[gs][r0 + t][g][0], a);
+                        a = dh_udot8_u4(o1, pc->q[gs][r0 + t][g][1], a);
+                        a = dh_udot8_u4(o2, pc->q[gs][r0 + t][g][2], a);
+                        a = dh_udot8_u4(o3, pc->q[gs][r0 + t][g][3], a);
+                        acc[t] = a;
+                    }
+                }
+            };
+            #pragma unroll 1
+            for (int s = 0; s < rest_steps; ++s) {
+                accum_rest_u4(rp[s], lead_steps + s);
+            }
+        }
+    }
+
+    const int ba = (valid && keep_mask != 0u) ? 15 * (int) pop_diff_all[slot] : 0;
+
+    #pragma unroll
+    for (int t = 0; t < kR; ++t) {
+        const int r = r0 + t;
+        if (r >= N) {
             break;
-        case 80:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 80><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
-            break;
-        case 96:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 96><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
-            break;
-        case 128:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 128><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
-            break;
-        case 160:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 160><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
-            break;
-        case 208:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 208><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
-            break;
-        default:
-            k_draft_head_bitslice3_wavetop<kR, kPerWave, 0><<<grid, 256, 0, stream>>>(
-                table, V_limit, K, n_waves, V_pad, x, rows, ids, ld_ids, max_active_words);
-            break;
+        }
+        const bool zero_r = (pc->zero_row[r] != 0u);
+        float val = -INFINITY;
+        if (valid) {
+            if (zero_r) {
+                val = 0.0f;
+            } else if ((keep_mask >> t) & 1u) {
+                val = sc * (float) (4 * acc[t] - 2 * pc->sum_all[r] - ba);
+            } else {
+                val = sc * lead_scale * (float) (4 * acc[t] - 2 * pc->sum_lead[r] - bl);
+            }
+            if (isnan(val)) {
+                val = -INFINITY;
+            }
+        }
+        const int id = valid ? orig : 0x7fffffff;
+        dh_block_topk_256<kPerChunk>(val, id, V_limit, lane, wave, tid,
+                                     ids + (size_t) r * ld_ids + blk * kPerChunk,
+                                     s_wv, s_wi, &s_win);
     }
 }
 
 template <int kPerWave>
-static void dh_dispatch_rows(
-        cudaStream_t stream,
-        int grid,
-        const uint32_t * table,
-        int V_limit,
-        int K,
-        int n_waves,
-        int V_pad,
-        const float * x,
-        int N,
-        int32_t * ids,
-        int ld_ids,
-        int max_active_words) {
-    const int n_words = K >> 5;
-    const int nw_eff  = (max_active_words > 0 && max_active_words < n_words) ? max_active_words : n_words;
-
-    // kR=16 uses ~28 KiB LDS (kLdsWords=128) or ~34 KiB (kLdsWords=160) and reads each sign-table
-    // cache line once per 16 rows.
-    if (N > 8 && nw_eff <= 160) {
-        for (int q0 = 0; q0 < N; q0 += 16) {
-            const int rows   = std::min(16, N - q0);
-            const float * xq = x + (size_t) q0 * K;
-            int32_t * idsq   = ids + (size_t) q0 * ld_ids;
-            if (rows == 1) {
-                dh_dispatch_words<1, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-            } else if (rows == 2) {
-                dh_dispatch_words<2, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-            } else if (rows <= 4) {
-                dh_dispatch_words<4, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-            } else if (rows <= 8) {
-                dh_dispatch_words<8, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-            } else if (nw_eff <= 128) {
-                k_draft_head_bitslice3_wavetop_wide<16, kPerWave, 128><<<grid, 256, 0, stream>>>(
-                    table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-            } else {
-                k_draft_head_bitslice3_wavetop_wide<16, kPerWave, 160><<<grid, 256, 0, stream>>>(
-                    table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-            }
-        }
-        return;
-    }
-
-    for (int q0 = 0; q0 < N; q0 += 8) {
-        const int rows   = std::min(8, N - q0);
-        const float * xq = x + (size_t) q0 * K;
-        int32_t * idsq   = ids + (size_t) q0 * ld_ids;
-        if (rows == 1) {
-            dh_dispatch_words<1, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-        } else if (rows == 2) {
-            dh_dispatch_words<2, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
-        } else if (rows <= 4) {
-            dh_dispatch_words<4, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+static void dh_dispatch_stage1(
+        cudaStream_t                       stream,
+        const ggml_cuda_draft_head_cache & c,
+        int                                V_limit,
+        int                                nb,
+        int32_t                          * ids,
+        int                                ld_ids) {
+    if (c.use_two_stage) {
+        const float lead_frac = (float) c.lead_steps / (float) c.n_steps;
+        const float keep_z    = (lead_frac >= 0.45f) ? 0.85f : 0.55f;
+        const unsigned gy     = (unsigned) c.n_waves;
+        if (nb == 1) {
+            k_draft_head_twostage_vdot8_4b<1, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_lead, c.pop_diff_all,
+                    c.prep4b, c.lead_steps, c.rest_steps, keep_z, V_limit, c.n_waves, nb, ids, ld_ids);
+        } else if (nb == 2) {
+            k_draft_head_twostage_vdot8_4b<2, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_lead, c.pop_diff_all,
+                    c.prep4b, c.lead_steps, c.rest_steps, keep_z, V_limit, c.n_waves, nb, ids, ld_ids);
+        } else if (nb == 3) {
+            k_draft_head_twostage_vdot8_4b<3, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_lead, c.pop_diff_all,
+                    c.prep4b, c.lead_steps, c.rest_steps, keep_z, V_limit, c.n_waves, nb, ids, ld_ids);
         } else {
-            dh_dispatch_words<8, kPerWave>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+            const unsigned gx = (unsigned) ((nb + 3) / 4);
+            k_draft_head_twostage_vdot8_4b<4, kPerWave><<<dim3(gx, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_lead, c.pop_diff_all,
+                    c.prep4b, c.lead_steps, c.rest_steps, keep_z, V_limit, c.n_waves, nb, ids, ld_ids);
+        }
+    } else {
+        const unsigned gy = (unsigned) ((c.v_pad + 2047) / 2048);
+        if (nb == 1) {
+            k_draft_head_vdot8_4b_full<1, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, V_limit, c.n_waves, c.v_pad, nb, ids, ld_ids);
+        } else if (nb == 2) {
+            k_draft_head_vdot8_4b_full<2, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, V_limit, c.n_waves, c.v_pad, nb, ids, ld_ids);
+        } else if (nb == 3) {
+            k_draft_head_vdot8_4b_full<3, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, V_limit, c.n_waves, c.v_pad, nb, ids, ld_ids);
+        } else if (nb == 4) {
+            k_draft_head_vdot8_4b_full<4, kPerWave><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, V_limit, c.n_waves, c.v_pad, nb, ids, ld_ids);
+        } else {
+            const unsigned gx = (unsigned) ((nb + 7) / 8);
+            k_draft_head_vdot8_4b_full<8, kPerWave><<<dim3(gx, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, V_limit, c.n_waves, c.v_pad, nb, ids, ld_ids);
         }
     }
 }
+
+// ============================================================================
+// Stage 2: Exact Gathered GEMV (Q4_K / Q6_K / Q8_0)
+// ============================================================================
 
 template <bool kCompact>
 static __global__ __launch_bounds__(256) void k_draft_head_gather_gemv_q4_K(
@@ -1531,10 +1569,9 @@ static __global__ __launch_bounds__(256) void k_draft_head_gather_gemv_q8_0(
     }
 }
 
-// Stage 3 (fused DFlash2 selector / DSpark joint path): in-register top-K over compact [M, N] shortlist scores,
-// writing sorted candidate vocab IDs into out_ids [k_top, N] and exact logits into out_vals [k_top, N],
-// or when kPacked == true, writing [k_top logits | k_top bitcast I32 ids] into out_vals [2 * k_top, N].
-// Tie-breaks by smallest vocab ID (matching ggml_top_k semantics).
+// ============================================================================
+// Stage 3: Compact In-Register Top-K
+// ============================================================================
 template <bool kPacked = false>
 static __global__ __launch_bounds__(256) void k_draft_head_compact_topk(
         const float   * __restrict__ scores,
@@ -1557,12 +1594,12 @@ static __global__ __launch_bounds__(256) void k_draft_head_compact_topk(
     const int lane = tid & (kWave - 1);
     const int wave = tid / kWave;
 
-    scores   += (size_t) q * M;
-    ids      += (size_t) q * M;
+    scores += (size_t) q * M;
+    ids    += (size_t) q * M;
     if constexpr (kPacked) {
         out_vals += (size_t) q * (2 * k_top);
     } else {
-        out_ids  += (size_t) q * k_top;
+        out_ids += (size_t) q * k_top;
         if (out_vals) {
             out_vals += (size_t) q * k_top;
         }
@@ -1709,11 +1746,12 @@ static __global__ __launch_bounds__(256) void k_draft_head_compact_topk(
 }
 
 // ============================================================================
-// Joint Bitwise Shortlist for DSpark (1b-Had output.weight + 2b markov_w2)
+// Joint Bitwise Shortlist for DSpark (4b-Had output.weight + 2b markov_w2)
 // ============================================================================
 
 // One-time build: packs markov_w2 (BF16/F16/Q8_0, [R, V_m2]) into 2-bit {-3,-1,+1,+3}
-// sign + hi-mag bits + hi_cnt + unbiased scale + pre-permuted bias aligned to V_pad.
+// sign + hi-mag bits + hi_cnt + unbiased scale + pre-permuted bias aligned to V_pad,
+// plus accumulates global empirical gain moments into d_gain[2].
 template <int kMode> // 0=BF16, 1=F16, 2=Q8_0
 static __global__ __launch_bounds__(256) void k_dspark_markov_build(
         const void  * __restrict__ w_raw,
@@ -1722,354 +1760,283 @@ static __global__ __launch_bounds__(256) void k_dspark_markov_build(
         int R,
         int n_waves,
         int V_pad,
-        uint32_t    * __restrict__ table) {
-    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= V_pad) {
-        return;
-    }
-    const int wave    = slot >> 8;
-    const int local   = slot & 255;
-    const int orig    = local * n_waves + wave;
+        uint32_t    * __restrict__ table,
+        double      * __restrict__ d_gain) {
+    __shared__ double s_w2[256];
+    __shared__ double s_ad[256];
+
+    const int tid     = (int) threadIdx.x;
+    const int slot    = (int) blockIdx.x * 256 + tid;
     const int n_words = R >> 5;
 
-    if (orig >= V) {
-        for (int w = 0; w < 2 * n_words + 3; ++w) {
-            table[(size_t) w * V_pad + slot] = 0u;
+    double loc_w2 = 0.0;
+    double loc_ad = 0.0;
+
+    if (slot < V_pad) {
+        const int wave  = slot >> 8;
+        const int local = slot & 255;
+        const int orig  = local * n_waves + wave;
+
+        if (orig >= V) {
+            for (int w = 0; w < 2 * n_words + 3; ++w) {
+                table[(size_t) w * V_pad + slot] = 0u;
+            }
+        } else {
+            auto read_elem = [&](int c) -> float {
+                if constexpr (kMode == 0) {
+                    const uint16_t u = reinterpret_cast<const uint16_t *>(w_raw)[(size_t) orig * R + c];
+                    return __uint_as_float((uint32_t) u << 16);
+                } else if constexpr (kMode == 1) {
+                    const half h = reinterpret_cast<const half *>(w_raw)[(size_t) orig * R + c];
+                    return __half2float(h);
+                } else {
+                    const int nb = R / QK8_0;
+                    const block_q8_0 & blk = reinterpret_cast<const block_q8_0 *>(w_raw)[(size_t) orig * nb + (c >> 5)];
+                    return __half2float(blk.d) * (float) blk.qs[c & 31];
+                }
+            };
+
+            double abs_sum = 0.0;
+            double w2_sum  = 0.0;
+            for (int c = 0; c < R; ++c) {
+                const float v = read_elem(c);
+                if (isfinite(v)) {
+                    abs_sum += (double) fabsf(v);
+                    w2_sum  += (double) v * (double) v;
+                }
+            }
+            const float thresh = 1.23f * (float) (abs_sum / (double) R);
+
+            int    hi_cnt     = 0;
+            double hi_abs_sum = 0.0;
+            for (int w = 0; w < n_words; ++w) {
+                uint32_t sgn_w = 0u;
+                uint32_t hi_w  = 0u;
+                const int c_base = w << 5;
+                #pragma unroll
+                for (int i = 0; i < 32; ++i) {
+                    const float vf = read_elem(c_base + i);
+                    const float v  = isfinite(vf) ? vf : 0.0f;
+                    const float av = fabsf(v);
+                    if (v >= 0.0f) {
+                        sgn_w |= (1u << i);
+                    }
+                    if (av > thresh) {
+                        hi_w |= (1u << i);
+                        hi_abs_sum += (double) av;
+                    }
+                }
+                hi_cnt += __popc(hi_w);
+                table[(size_t) w * V_pad + slot]            = sgn_w;
+                table[(size_t) (n_words + w) * V_pad + slot] = hi_w;
+            }
+
+            const float sc = (float) (abs_sum / (double) (R + 2 * hi_cnt));
+            const float bv = (bias != nullptr) ? bias[orig] : 0.0f;
+            table[(size_t) (2 * n_words + 0) * V_pad + slot] = (uint32_t) hi_cnt;
+            reinterpret_cast<float *>(table + (size_t) (2 * n_words + 1) * V_pad)[slot] = isfinite(sc) ? sc : 0.0f;
+            reinterpret_cast<float *>(table + (size_t) (2 * n_words + 2) * V_pad)[slot] = isfinite(bv) ? bv : 0.0f;
+            loc_w2 = w2_sum;
+            loc_ad = (double) sc * (abs_sum + 2.0 * hi_abs_sum);
         }
-        return;
     }
 
-    auto read_elem = [&](int c) -> float {
-        if constexpr (kMode == 0) {
-            const uint16_t u = reinterpret_cast<const uint16_t *>(w_raw)[(size_t) orig * R + c];
-            return __uint_as_float((uint32_t) u << 16);
-        } else if constexpr (kMode == 1) {
-            const half h = reinterpret_cast<const half *>(w_raw)[(size_t) orig * R + c];
-            return __half2float(h);
-        } else {
-            const int nb = R / QK8_0;
-            const block_q8_0 & blk = reinterpret_cast<const block_q8_0 *>(w_raw)[(size_t) orig * nb + (c >> 5)];
-            return __half2float(blk.d) * (float) blk.qs[c & 31];
+    s_w2[tid] = loc_w2;
+    s_ad[tid] = loc_ad;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_w2[tid] += s_w2[tid + stride];
+            s_ad[tid] += s_ad[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && (s_w2[0] > 0.0 || s_ad[0] > 0.0)) {
+        dh_atomic_add_f64(&d_gain[0], s_w2[0]);
+        dh_atomic_add_f64(&d_gain[1], s_ad[0]);
+    }
+}
+
+// Calibrated FP16 approximate base logits [V_pad, N] in wave-interleaved coalesced slot order.
+// Variant A: full-K linear [n_steps][V_pad] uint4, 1 row/thread (12-28 VGPRs, full occupancy).
+template <int kR>
+static __global__ __launch_bounds__(256, 2) void k_dspark_base_scores_vdot8_full(
+        const uint4         * __restrict__ table_full,
+        const float         * __restrict__ row_scale,
+        const int16_t       * __restrict__ pop_diff_all,
+        const dh_prep4b_buf * __restrict__ prep,
+        int n_steps,
+        int V_pad,
+        int N,
+        float score_gain,
+        half                * __restrict__ out_f16) {
+#if defined(GGML_USE_HIP)
+    const auto * pc = (const __attribute__((address_space(4))) dh_prep4b_buf *) prep;
+#else
+    const dh_prep4b_buf * pc = prep;
+#endif
+    const int r0   = (int) blockIdx.x * kR;
+    const int blk  = (int) blockIdx.y;
+    const int tid  = (int) threadIdx.x;
+    const int slot = blk * kRowsPerWave + tid;
+
+    int acc[kR] = {};
+    #pragma unroll 1
+    for (int s = 0; s < n_steps; ++s) {
+        const uint4 cj = table_full[(size_t) s * V_pad + slot];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t o0 = (cj.x >> g) & 0x11111111u;
+            const uint32_t o1 = (cj.y >> g) & 0x11111111u;
+            const uint32_t o2 = (cj.z >> g) & 0x11111111u;
+            const uint32_t o3 = (cj.w >> g) & 0x11111111u;
+            #pragma unroll
+            for (int t = 0; t < kR; ++t) {
+                acc[t] = dh_udot8_u4(o0, pc->q[s][r0 + t][g][0], acc[t]);
+                acc[t] = dh_udot8_u4(o1, pc->q[s][r0 + t][g][1], acc[t]);
+                acc[t] = dh_udot8_u4(o2, pc->q[s][r0 + t][g][2], acc[t]);
+                acc[t] = dh_udot8_u4(o3, pc->q[s][r0 + t][g][3], acc[t]);
+            }
+        }
+    }
+
+    const float sc = row_scale[slot];
+    const int   rb = 15 * (int) pop_diff_all[slot];
+
+    #pragma unroll
+    for (int t = 0; t < kR; ++t) {
+        const int r = r0 + t;
+        if (r >= N) {
+            break;
+        }
+        const bool  zero_r = (pc->zero_row[r] != 0u);
+        const float qu     = pc->q_unit[r] * score_gain;
+        float v = zero_r ? 0.0f : sc * qu * (float) (4 * acc[t] - 2 * pc->sum_all[r] - rb);
+        v = isnan(v) ? 0.0f : fminf(fmaxf(v, -65504.0f), 65504.0f);
+        out_f16[(size_t) r * V_pad + slot] = __float2half_rn(v);
+    }
+}
+
+// Variant B: split two-stage table (table_lead + table_rest), 1 row/thread -> bit-identical FP16.
+template <int kR>
+static __global__ __launch_bounds__(256, 2) void k_dspark_base_scores_vdot8_split(
+        const uint4         * __restrict__ table_lead,
+        const uint4         * __restrict__ table_rest,
+        const float         * __restrict__ row_scale,
+        const int16_t       * __restrict__ pop_diff_all,
+        const dh_prep4b_buf * __restrict__ prep,
+        int lead_steps,
+        int rest_steps,
+        int V_pad,
+        int N,
+        float score_gain,
+        half                * __restrict__ out_f16) {
+#if defined(GGML_USE_HIP)
+    const auto * pc = (const __attribute__((address_space(4))) dh_prep4b_buf *) prep;
+#else
+    const dh_prep4b_buf * pc = prep;
+#endif
+    const int r0   = (int) blockIdx.x * kR;
+    const int blk  = (int) blockIdx.y;
+    const int tid  = (int) threadIdx.x;
+    const int slot = blk * kRowsPerWave + tid;
+
+    int acc[kR] = {};
+    auto accum_u4 = [&](const uint4 & cj, int step_idx) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t o0 = (cj.x >> g) & 0x11111111u;
+            const uint32_t o1 = (cj.y >> g) & 0x11111111u;
+            const uint32_t o2 = (cj.z >> g) & 0x11111111u;
+            const uint32_t o3 = (cj.w >> g) & 0x11111111u;
+            #pragma unroll
+            for (int t = 0; t < kR; ++t) {
+                acc[t] = dh_udot8_u4(o0, pc->q[step_idx][r0 + t][g][0], acc[t]);
+                acc[t] = dh_udot8_u4(o1, pc->q[step_idx][r0 + t][g][1], acc[t]);
+                acc[t] = dh_udot8_u4(o2, pc->q[step_idx][r0 + t][g][2], acc[t]);
+                acc[t] = dh_udot8_u4(o3, pc->q[step_idx][r0 + t][g][3], acc[t]);
+            }
         }
     };
 
-    float abs_sum = 0.0f;
-    for (int c = 0; c < R; ++c) {
-        const float v = read_elem(c);
-        if (isfinite(v)) {
-            abs_sum += fabsf(v);
-        }
+    const uint4 * lp = table_lead + (size_t) blk * lead_steps * kRowsPerWave + tid;
+    #pragma unroll 1
+    for (int s = 0; s < lead_steps; ++s) {
+        accum_u4(lp[(size_t) s * kRowsPerWave], s);
     }
-    const float thresh = 1.23f * (abs_sum / (float) R);
-
-    int hi_cnt = 0;
-    for (int w = 0; w < n_words; ++w) {
-        uint32_t sgn_w = 0u;
-        uint32_t hi_w  = 0u;
-        const int c_base = w << 5;
-        #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            const float vf = read_elem(c_base + i);
-            const float v  = isfinite(vf) ? vf : 0.0f;
-            if (v >= 0.0f) {
-                sgn_w |= (1u << i);
-            }
-            if (fabsf(v) > thresh) {
-                hi_w |= (1u << i);
-            }
-        }
-        hi_cnt += __popc(hi_w);
-        table[(size_t) w * V_pad + slot]            = sgn_w;
-        table[(size_t) (n_words + w) * V_pad + slot] = hi_w;
+    const uint4 * rp = table_rest + (size_t) slot * rest_steps;
+    #pragma unroll 1
+    for (int s = 0; s < rest_steps; ++s) {
+        accum_u4(rp[s], lead_steps + s);
     }
 
-    const float sc = abs_sum / (float) (R + 2 * hi_cnt);
-    const float bv = (bias != nullptr) ? bias[orig] : 0.0f;
-    table[(size_t) (2 * n_words + 0) * V_pad + slot] = (uint32_t) hi_cnt;
-    reinterpret_cast<float *>(table + (size_t) (2 * n_words + 1) * V_pad)[slot] = isfinite(sc) ? sc : 0.0f;
-    reinterpret_cast<float *>(table + (size_t) (2 * n_words + 2) * V_pad)[slot] = isfinite(bv) ? bv : 0.0f;
+    const float sc = row_scale[slot];
+    const int   rb = 15 * (int) pop_diff_all[slot];
+
+    #pragma unroll
+    for (int t = 0; t < kR; ++t) {
+        const int r = r0 + t;
+        if (r >= N) {
+            break;
+        }
+        const bool  zero_r = (pc->zero_row[r] != 0u);
+        const float qu     = pc->q_unit[r] * score_gain;
+        float v = zero_r ? 0.0f : sc * qu * (float) (4 * acc[t] - 2 * pc->sum_all[r] - rb);
+        v = isnan(v) ? 0.0f : fminf(fmaxf(v, -65504.0f), 65504.0f);
+        out_f16[(size_t) r * V_pad + slot] = __float2half_rn(v);
+    }
 }
 
-// Calibrated FP16 approximate base logits [V_pad, rows] in wave-interleaved coalesced slot order.
-template <int kR, int kFixedWords>
-static __global__ __launch_bounds__(256, 2) void k_draft_head_sign_scores(
-        const uint32_t * __restrict__ table,
-        int K,
-        int n_waves,
-        int V_pad,
-        const float    * __restrict__ x,
-        int rows,
-        half           * __restrict__ out_f16) {
-    constexpr int kThreads     = 256;
-    constexpr int kBits        = 3;
-    constexpr int kWavesPerBlk = kThreads / kWave;       // 8
-    constexpr int kRowsPerThr  = kRowsPerWave / kWave;   // 8
-    constexpr int kRowsPerBlk  = kWavesPerBlk * kRowsPerWave;
-    constexpr int kLdsWords    = (kFixedWords > 0 && kFixedWords <= kMaxWords) ? kFixedWords : kMaxWords;
-
-    __shared__ uint32_t s_nxb[kLdsWords * kR * kBits];
-    __shared__ float    s_reduce[kWavesPerBlk * kR];
-
-    const int tid     = threadIdx.x;
-    const int lane    = tid & (kWave - 1);
-    const int wave    = tid / kWave;
-    const int n_words = (kFixedWords > 0) ? kFixedWords : (K >> 5);
-
-    float scale_dn[kR];
-    float inv_clip[kR];
-    float q_unit[kR];
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K;
-        float ma = 0.0f;
-        for (int c = tid; c < K; c += kThreads) {
-            const float v = xp[c];
-            if (isfinite(v)) {
-                ma = fmaxf(ma, fabsf(v));
-            }
-        }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ma = fmaxf(ma, dh_shfl_xor(ma, off));
-        }
-        if (lane == 0) {
-            s_reduce[r * kWavesPerBlk + wave] = ma;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        float ma = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < kWavesPerBlk; ++w) {
-            ma = fmaxf(ma, s_reduce[r * kWavesPerBlk + w]);
-        }
-        if (ma <= 1e-35f) {
-            scale_dn[r] = 0.0f;
-        } else if (ma > 1e16f) {
-            scale_dn[r] = 1e-23f;
-        } else if (ma < 1e-16f) {
-            scale_dn[r] = 1e23f;
+static void dh_dispatch_dspark_base_scores(
+        cudaStream_t                       stream,
+        const ggml_cuda_draft_head_cache & c,
+        int                                N,
+        half                             * out_f16) {
+    if (c.use_two_stage) {
+        const unsigned gy = (unsigned) c.n_waves;
+        if (N == 1) {
+            k_dspark_base_scores_vdot8_split<1><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.lead_steps, c.rest_steps, c.v_pad, N, c.score_gain, out_f16);
+        } else if (N == 2) {
+            k_dspark_base_scores_vdot8_split<2><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.lead_steps, c.rest_steps, c.v_pad, N, c.score_gain, out_f16);
+        } else if (N <= 4) {
+            k_dspark_base_scores_vdot8_split<4><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.lead_steps, c.rest_steps, c.v_pad, N, c.score_gain, out_f16);
         } else {
-            scale_dn[r] = 1.0f;
+            const unsigned gx = (unsigned) ((N + 7) / 8);
+            k_dspark_base_scores_vdot8_split<8><<<dim3(gx, gy), 256, 0, stream>>>(
+                    c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.lead_steps, c.rest_steps, c.v_pad, N, c.score_gain, out_f16);
         }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K;
-        const float sd = scale_dn[r];
-        float ss = 0.0f;
-        if (sd > 0.0f) {
-            for (int c = tid; c < K; c += kThreads) {
-                const float v = xp[c];
-                if (isfinite(v)) {
-                    const float vs = v * sd;
-                    ss = fmaf(vs, vs, ss);
-                }
-            }
-        }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ss += dh_shfl_xor(ss, off);
-        }
-        if (lane == 0) {
-            s_reduce[r * kWavesPerBlk + wave] = ss;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-        float ss = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < kWavesPerBlk; ++w) {
-            ss += s_reduce[r * kWavesPerBlk + w];
-        }
-        if (scale_dn[r] == 0.0f || !isfinite(ss) || ss <= 0.0f) {
-            scale_dn[r] = 0.0f;
-            inv_clip[r] = 0.0f;
-            q_unit[r]   = 0.0f;
+    } else {
+        const unsigned gy = (unsigned) c.n_waves;
+        if (N == 1) {
+            k_dspark_base_scores_vdot8_full<1><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, c.v_pad, N, c.score_gain, out_f16);
+        } else if (N == 2) {
+            k_dspark_base_scores_vdot8_full<2><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, c.v_pad, N, c.score_gain, out_f16);
+        } else if (N <= 4) {
+            k_dspark_base_scores_vdot8_full<4><<<dim3(1u, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, c.v_pad, N, c.score_gain, out_f16);
         } else {
-            const float rms_s = sqrtf(fmaxf(ss / (float) K, 1e-30f));
-            inv_clip[r] = 4.0f / (3.0f * rms_s);
-            q_unit[r]   = (3.0f * rms_s) / (8.0f * scale_dn[r]);
-        }
-    }
-    __syncthreads();
-
-    const int total_wq = n_words * kR;
-    for (int t = tid; t < total_wq; t += kThreads) {
-        const int wi = t / kR;
-        const int r  = t % kR;
-        const float * xp = x + (size_t) (r < rows ? r : 0) * K + (wi << 5);
-        const float sd  = scale_dn[r];
-        const float inv = inv_clip[r];
-        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
-        #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            const float vf = xp[i];
-            const float vn = isfinite(vf) ? (vf * sd) * inv : 0.0f;
-            int k = (int) floorf(vn + 4.0f);
-            k = (k < 0) ? 0 : ((k > 7) ? 7 : k);
-            const uint32_t bit = 1u << i;
-            if (k & 1) p0 |= bit;
-            if (k & 2) p1 |= bit;
-            if (k & 4) p2 |= bit;
-        }
-        const int base = (wi * kR + r) * kBits;
-        s_nxb[base + 0] = ~p0;
-        s_nxb[base + 1] = ~p1;
-        s_nxb[base + 2] = ~p2;
-    }
-    __syncthreads();
-
-    const float * scale  = reinterpret_cast<const float *>(table + (size_t) n_words * V_pad);
-    const int num_chunks = (V_pad + kRowsPerBlk - 1) / kRowsPerBlk;
-    const int K_eff      = n_words * 32;
-    const int K_bias     = K_eff * 7;
-
-    for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
-        const int wave_global = chunk * kWavesPerBlk + wave;
-        if (wave_global >= n_waves) {
-            continue;
-        }
-        const int wbase = wave_global * kRowsPerWave + lane;
-
-        float sc[kRowsPerThr];
-        #pragma unroll
-        for (int u = 0; u < kRowsPerThr; ++u) {
-            sc[u] = scale[wbase + u * kWave];
-        }
-
-        if constexpr (kR <= 2) {
-            int acc[kRowsPerThr][kR][kBits];
-            #pragma unroll
-            for (int u = 0; u < kRowsPerThr; ++u) {
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    acc[u][r][0] = 0;
-                    acc[u][r][1] = 0;
-                    acc[u][r][2] = 0;
-                }
-            }
-            #pragma unroll 1
-            for (int wi = 0; wi < n_words; ++wi) {
-                const uint32_t * tp = table + (size_t) wi * V_pad + wbase;
-                uint32_t nxb[kR][kBits];
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    const int base = (wi * kR + r) * kBits;
-                    nxb[r][0] = s_nxb[base + 0];
-                    nxb[r][1] = s_nxb[base + 1];
-                    nxb[r][2] = s_nxb[base + 2];
-                }
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    const uint32_t wd = tp[u * kWave];
-                    #pragma unroll
-                    for (int r = 0; r < kR; ++r) {
-                        acc[u][r][0] += __popc(wd ^ nxb[r][0]);
-                        acc[u][r][1] += __popc(wd ^ nxb[r][1]);
-                        acc[u][r][2] += __popc(wd ^ nxb[r][2]);
-                    }
-                }
-            }
-            #pragma unroll
-            for (int r = 0; r < kR; ++r) {
-                if (r >= rows) {
-                    break;
-                }
-                const float qu = q_unit[r];
-                half * out_r = out_f16 + (size_t) r * V_pad + wbase;
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    const int tot = (2 * acc[u][r][0] - K_eff)
-                                  + ((2 * acc[u][r][1] - K_eff) << 1)
-                                  + ((2 * acc[u][r][2] - K_eff) << 2);
-                    float v = sc[u] * qu * (float) tot;
-                    v = isnan(v) ? 0.0f : fminf(fmaxf(v, -65504.0f), 65504.0f);
-                    out_r[u * kWave] = __float2half_rn(v);
-                }
-            }
-        } else {
-            int acc[kRowsPerThr][kR];
-            #pragma unroll
-            for (int u = 0; u < kRowsPerThr; ++u) {
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    acc[u][r] = 0;
-                }
-            }
-            #pragma unroll 1
-            for (int wi = 0; wi < n_words; ++wi) {
-                const uint32_t * tp = table + (size_t) wi * V_pad + wbase;
-                uint32_t wreg[kRowsPerThr];
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    wreg[u] = tp[u * kWave];
-                }
-                #pragma unroll
-                for (int r = 0; r < kR; ++r) {
-                    const int base = (wi * kR + r) * kBits;
-                    const uint32_t nxb0 = s_nxb[base + 0];
-                    const uint32_t nxb1 = s_nxb[base + 1];
-                    const uint32_t nxb2 = s_nxb[base + 2];
-                    #pragma unroll
-                    for (int u = 0; u < kRowsPerThr; ++u) {
-                        const uint32_t wd = wreg[u];
-                        acc[u][r] += __popc(wd ^ nxb0)
-                                   + (__popc(wd ^ nxb1) << 1)
-                                   + (__popc(wd ^ nxb2) << 2);
-                    }
-                }
-            }
-            #pragma unroll
-            for (int r = 0; r < kR; ++r) {
-                if (r >= rows) {
-                    break;
-                }
-                const float qu = q_unit[r];
-                half * out_r = out_f16 + (size_t) r * V_pad + wbase;
-                #pragma unroll
-                for (int u = 0; u < kRowsPerThr; ++u) {
-                    float v = sc[u] * qu * (float) (2 * acc[u][r] - K_bias);
-                    v = isnan(v) ? 0.0f : fminf(fmaxf(v, -65504.0f), 65504.0f);
-                    out_r[u * kWave] = __float2half_rn(v);
-                }
-            }
+            const unsigned gx = (unsigned) ((N + 7) / 8);
+            k_dspark_base_scores_vdot8_full<8><<<dim3(gx, gy), 256, 0, stream>>>(
+                    c.table_full, c.row_scale, c.pop_diff_all, c.prep4b,
+                    c.n_steps, c.v_pad, N, c.score_gain, out_f16);
         }
     }
 }
 
-template <int kR>
-static void dh_dispatch_sign_scores_words(
-        cudaStream_t stream, int grid,
-        const uint32_t * table, int K, int n_waves, int V_pad,
-        const float * x, int rows, half * out_f16) {
-    const int n_words = K / 32;
-    switch (n_words) {
-        case 64:
-            k_draft_head_sign_scores<kR, 64><<<grid, 256, 0, stream>>>(table, K, n_waves, V_pad, x, rows, out_f16);
-            break;
-        case 72:
-            k_draft_head_sign_scores<kR, 72><<<grid, 256, 0, stream>>>(table, K, n_waves, V_pad, x, rows, out_f16);
-            break;
-        case 96:
-            k_draft_head_sign_scores<kR, 96><<<grid, 256, 0, stream>>>(table, K, n_waves, V_pad, x, rows, out_f16);
-            break;
-        case 128:
-            k_draft_head_sign_scores<kR, 128><<<grid, 256, 0, stream>>>(table, K, n_waves, V_pad, x, rows, out_f16);
-            break;
-        case 160:
-            k_draft_head_sign_scores<kR, 160><<<grid, 256, 0, stream>>>(table, K, n_waves, V_pad, x, rows, out_f16);
-            break;
-        default:
-            k_draft_head_sign_scores<kR, 0><<<grid, 256, 0, stream>>>(table, K, n_waves, V_pad, x, rows, out_f16);
-            break;
-    }
-}
-
-// Joint DSpark Stage 1: 3-bit Markov hidden x 2-bit markov_w2 + approx_base (FP16) + bias -> wave-local top-K.
+// Joint DSpark Stage 1: 3-bit Markov hidden x 2-bit markov_w2 (gain-calibrated) +
+// gain-calibrated FP16 approx_base + bias -> wave-local top-K.
 template <int kR, int kPerWave, int kFixedWords>
 static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
         const uint32_t * __restrict__ table,
@@ -2080,6 +2047,7 @@ static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
         const float    * __restrict__ m,
         const half     * __restrict__ approx_base,
         int rows,
+        float markov_gain,
         int32_t        * __restrict__ ids,
         int ld_ids) {
     constexpr int kThreads     = 256;
@@ -2098,6 +2066,7 @@ static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
     const int n_words = (kFixedWords > 0) ? kFixedWords : (R >> 5);
 
     float scale_dn[kR];
+    float scale_up[kR];
     float inv_clip[kR];
     float q_unit[kR];
     #pragma unroll
@@ -2110,10 +2079,7 @@ static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
                 ma = fmaxf(ma, fabsf(v));
             }
         }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ma = fmaxf(ma, dh_shfl_xor(ma, off));
-        }
+        ma = dh_wave_max_f32(ma);
         if (lane == 0) {
             s_reduce[r * kWavesPerBlk + wave] = ma;
         }
@@ -2128,12 +2094,16 @@ static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
         }
         if (ma <= 1e-35f) {
             scale_dn[r] = 0.0f;
+            scale_up[r] = 0.0f;
         } else if (ma > 1e16f) {
-            scale_dn[r] = 1e-23f;
+            scale_dn[r] = ldexpf(1.0f, -80);
+            scale_up[r] = ldexpf(1.0f,  80);
         } else if (ma < 1e-16f) {
-            scale_dn[r] = 1e23f;
+            scale_dn[r] = ldexpf(1.0f,  80);
+            scale_up[r] = ldexpf(1.0f, -80);
         } else {
             scale_dn[r] = 1.0f;
+            scale_up[r] = 1.0f;
         }
     }
     __syncthreads();
@@ -2151,10 +2121,7 @@ static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
                 }
             }
         }
-        #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            ss += dh_shfl_xor(ss, off);
-        }
+        ss = dh_wave_sum_f32(ss);
         if (lane == 0) {
             s_reduce[r * kWavesPerBlk + wave] = ss;
         }
@@ -2174,7 +2141,7 @@ static __global__ __launch_bounds__(256, 2) void k_dspark_joint_shortlist(
         } else {
             const float rms_s = sqrtf(fmaxf(ss / (float) R, 1e-30f));
             inv_clip[r] = 4.0f / (3.0f * rms_s);
-            q_unit[r]   = (3.0f * rms_s) / (8.0f * scale_dn[r]);
+            q_unit[r]   = ((3.0f * rms_s * scale_up[r]) * (1.0f / 8.0f)) * markov_gain;
         }
     }
     __syncthreads();
@@ -2334,14 +2301,14 @@ template <int kR, int kPerWave>
 static void dh_dispatch_dspark_joint_words(
         cudaStream_t stream, int grid,
         const uint32_t * table, int V_limit, int R, int n_waves, int V_pad,
-        const float * m, const half * approx_base, int rows, int32_t * ids, int ld_ids) {
+        const float * m, const half * approx_base, int rows, float markov_gain, int32_t * ids, int ld_ids) {
     const int n_words = R / 32;
     if (n_words == 8) {
         k_dspark_joint_shortlist<kR, kPerWave, 8><<<grid, 256, 0, stream>>>(
-                table, V_limit, R, n_waves, V_pad, m, approx_base, rows, ids, ld_ids);
+                table, V_limit, R, n_waves, V_pad, m, approx_base, rows, markov_gain, ids, ld_ids);
     } else {
         k_dspark_joint_shortlist<kR, kPerWave, 0><<<grid, 256, 0, stream>>>(
-                table, V_limit, R, n_waves, V_pad, m, approx_base, rows, ids, ld_ids);
+                table, V_limit, R, n_waves, V_pad, m, approx_base, rows, markov_gain, ids, ld_ids);
     }
 }
 
@@ -2349,20 +2316,20 @@ template <int kPerWave>
 static void dh_dispatch_dspark_joint_rows(
         cudaStream_t stream, int grid,
         const uint32_t * table, int V_limit, int R, int n_waves, int V_pad,
-        const float * m, const half * approx_base, int N, int32_t * ids, int ld_ids) {
+        const float * m, const half * approx_base, int N, float markov_gain, int32_t * ids, int ld_ids) {
     for (int q0 = 0; q0 < N; q0 += 8) {
         const int rows = std::min(8, N - q0);
         const float * mq = m           + (size_t) q0 * R;
         const half  * bq = approx_base + (size_t) q0 * V_pad;
         int32_t     * iq = ids         + (size_t) q0 * ld_ids;
         if (rows == 1) {
-            dh_dispatch_dspark_joint_words<1, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+            dh_dispatch_dspark_joint_words<1, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, markov_gain, iq, ld_ids);
         } else if (rows == 2) {
-            dh_dispatch_dspark_joint_words<2, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+            dh_dispatch_dspark_joint_words<2, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, markov_gain, iq, ld_ids);
         } else if (rows <= 4) {
-            dh_dispatch_dspark_joint_words<4, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+            dh_dispatch_dspark_joint_words<4, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, markov_gain, iq, ld_ids);
         } else {
-            dh_dispatch_dspark_joint_words<8, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, iq, ld_ids);
+            dh_dispatch_dspark_joint_words<8, kPerWave>(stream, grid, table, V_limit, R, n_waves, V_pad, mq, bq, rows, markov_gain, iq, ld_ids);
         }
     }
 }
@@ -2459,6 +2426,10 @@ static __global__ void k_dspark_unpack_ids(
     out_ids[idx] = packed_i32[q * (size_t) (2 * k_top) + (size_t) k_top + r];
 }
 
+// ============================================================================
+// Cache Build & Dispatch Helpers
+// ============================================================================
+
 static bool build_draft_head_cache(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor         * src0,
@@ -2487,6 +2458,7 @@ static bool build_draft_head_cache(
     const int n_waves = (n + kRowsPerWave - 1) / kRowsPerWave;
     const int v_pad   = n_waves * kRowsPerWave;
     const int n_words = k / 32;
+    const int n_steps = (n_words + 3) / 4;
 
     c.weight_data = src0->data;
     c.weight_buf  = src0->buffer;
@@ -2494,40 +2466,73 @@ static bool build_draft_head_cache(
     c.ne01        = src0->ne[1];
     c.type        = src0->type;
 
-    const size_t table_bytes  = (size_t) (n_words + 1) * (size_t) v_pad * sizeof(uint32_t);
-    const size_t ids_bytes    = (size_t) kMaxBatch * (size_t) n_waves * 2 * sizeof(int32_t);
-    const size_t scores_bytes = (size_t) kMaxBatch * (size_t) n_waves * 2 * sizeof(float);
-
-    static const bool env_hadamard = ggml_env_flag("LLAMA_MTP_SHORTLIST_HADAMARD", true);
+    const bool env_hadamard = ggml_env_flag("LLAMA_MTP_SHORTLIST_HADAMARD", true);
     int  had_blk       = env_hadamard ? dh_hadamard_block_size(k) : 0;
     bool had_two_round = env_hadamard && (had_blk < k);
     bool use_hadamard  = env_hadamard && (had_blk >= 32);
 
     ggml_cuda_set_device(ctx.device);
 
-    const size_t build_lds_bytes = (size_t) (had_two_round ? 2 * k : k) * sizeof(float);
+    // Stateless involution FWHT needs only 1*K*4 dynamic LDS + ~3.3 KiB static LDS even for 2-round.
+    const size_t build_lds_bytes = (size_t) k * sizeof(float);
     if (use_hadamard) {
         int max_smem = 0;
 #if defined(GGML_USE_HIP)
         if (hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, ctx.device) != hipSuccess ||
-                build_lds_bytes + 64 > (size_t) max_smem) {
+                build_lds_bytes + 4096 > (size_t) max_smem) {
             use_hadamard = false;
         }
 #else
         if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, ctx.device) != cudaSuccess ||
-                build_lds_bytes + 64 > (size_t) max_smem) {
+                build_lds_bytes + 4096 > (size_t) max_smem) {
             use_hadamard = false;
         }
 #endif
     }
 
-    const size_t had_d1_bytes   = use_hadamard ? (size_t) k * sizeof(float) : 0;
-    const size_t had_d2_bytes   = (use_hadamard && had_two_round) ? (size_t) k * sizeof(float) : 0;
-    const size_t had_perm_bytes = (use_hadamard && had_two_round) ? (size_t) k * sizeof(int32_t) : 0;
-    const size_t x_rot_bytes    = use_hadamard ? (size_t) kMaxBatch * (size_t) k * sizeof(float) : 0;
-    const size_t x_tmp_bytes    = (use_hadamard && had_two_round) ? (size_t) kMaxBatch * (size_t) k * sizeof(float) : 0;
-    const size_t total_bytes    = table_bytes + ids_bytes + scores_bytes +
-                                  had_d1_bytes + had_d2_bytes + had_perm_bytes + x_rot_bytes + x_tmp_bytes;
+    // Determine GPU MALL budget for full-K vs two-stage MALL-resident split.
+    //   RDNA4 discrete (R9700, 64 MiB MALL):  full <= 62 MiB, lead <= 48 MiB
+    //   RDNA3.5 APU (Strix Halo, 32 MiB MALL): full <= 30 MiB, lead <= 31 MiB
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    const bool is_apu_mall32 = GGML_CUDA_CC_IS_RDNA3_5(dev.cc) || dev.integrated;
+    const size_t full_mall_limit = is_apu_mall32 ? (30ULL << 20) : (62ULL << 20);
+    const size_t lead_mall_limit = is_apu_mall32 ? (31ULL << 20) : (48ULL << 20);
+
+    int env_two_stage = -1;
+    if (const char * ev = std::getenv("LLAMA_MTP_SHORTLIST_TWO_STAGE"); ev != nullptr && ev[0] != '\0') {
+        char * end = nullptr;
+        const long parsed = std::strtol(ev, &end, 10);
+        if (end != ev && *end == '\0' && (parsed == 0 || parsed == 1)) {
+            env_two_stage = (int) parsed;
+        }
+    }
+
+    const size_t full_table_bytes = (size_t) n_steps * (size_t) v_pad * sizeof(uint4);
+    const bool use_two_stage = use_hadamard && (n_steps >= 8) && (k % 128 == 0) &&
+            (env_two_stage == 1 || (env_two_stage < 0 && full_table_bytes > full_mall_limit));
+
+    int lead_steps = 0;
+    int rest_steps = 0;
+    if (use_two_stage) {
+        const size_t step_bytes = (size_t) v_pad * sizeof(uint4);
+        const int max_lead_mall = std::max(4, (int) (lead_mall_limit / step_bytes));
+        lead_steps = std::min(n_steps / 2, max_lead_mall);
+        lead_steps = std::max(4, std::min(lead_steps, n_steps - 2));
+        rest_steps = n_steps - lead_steps;
+    }
+
+    const size_t table_lead_bytes = use_two_stage ? (size_t) lead_steps * (size_t) v_pad * sizeof(uint4) : 0;
+    const size_t table_rest_bytes = use_two_stage ? (size_t) rest_steps * (size_t) v_pad * sizeof(uint4) : 0;
+    const size_t table_full_bytes = use_two_stage ? 0 : full_table_bytes;
+    const size_t row_scale_bytes  = (size_t) v_pad * sizeof(float);
+    const size_t pop_all_bytes    = (size_t) v_pad * sizeof(int16_t);
+    const size_t pop_lead_bytes   = use_two_stage ? (size_t) v_pad * sizeof(int16_t) : 0;
+    const size_t prep4b_bytes     = sizeof(dh_prep4b_buf);
+    const size_t ids_bytes        = (size_t) kMaxBatch * (size_t) n_waves * 2 * sizeof(int32_t);
+    const size_t scores_bytes     = (size_t) kMaxBatch * (size_t) n_waves * 2 * sizeof(float);
+    const size_t total_bytes      = table_full_bytes + table_lead_bytes + table_rest_bytes +
+                                    row_scale_bytes + pop_all_bytes + pop_lead_bytes +
+                                    prep4b_bytes + ids_bytes + scores_bytes;
 
 #if defined(GGML_USE_HIP)
     if (!strict) {
@@ -2545,20 +2550,25 @@ static bool build_draft_head_cache(
     GGML_UNUSED(strict);
 #endif
 
-    bool alloc_ok = (cudaMalloc(&c.table, table_bytes) == cudaSuccess) &&
+    double * d_gain = nullptr;
+    bool alloc_ok = (cudaMalloc(&c.row_scale, row_scale_bytes) == cudaSuccess) &&
+                    (cudaMalloc(&c.pop_diff_all, pop_all_bytes) == cudaSuccess) &&
+                    (cudaMalloc(&c.prep4b, prep4b_bytes) == cudaSuccess) &&
                     (cudaMalloc(&c.ids, ids_bytes) == cudaSuccess) &&
-                    (cudaMalloc(&c.scores, scores_bytes) == cudaSuccess);
-    if (alloc_ok && use_hadamard) {
-        alloc_ok = (cudaMalloc(&c.had_d1, had_d1_bytes) == cudaSuccess) &&
-                   (cudaMalloc(&c.x_rot, x_rot_bytes) == cudaSuccess);
-        if (alloc_ok && had_two_round) {
-            alloc_ok = (cudaMalloc(&c.had_d2, had_d2_bytes) == cudaSuccess) &&
-                       (cudaMalloc(&c.had_perm, had_perm_bytes) == cudaSuccess) &&
-                       (cudaMalloc(&c.x_rot_tmp, x_tmp_bytes) == cudaSuccess);
+                    (cudaMalloc(&c.scores, scores_bytes) == cudaSuccess) &&
+                    (cudaMalloc(&d_gain, 2 * sizeof(double)) == cudaSuccess);
+    if (alloc_ok) {
+        if (use_two_stage) {
+            alloc_ok = (cudaMalloc(&c.table_lead, table_lead_bytes) == cudaSuccess) &&
+                       (cudaMalloc(&c.table_rest, table_rest_bytes) == cudaSuccess) &&
+                       (cudaMalloc(&c.pop_diff_lead, pop_lead_bytes) == cudaSuccess);
+        } else {
+            alloc_ok = (cudaMalloc(&c.table_full, table_full_bytes) == cudaSuccess);
         }
     }
     if (!alloc_ok) {
-        (void) cudaGetLastError(); // clear sticky allocation error before returning false
+        (void) cudaGetLastError();
+        if (d_gain) { (void) cudaFree(d_gain); }
         c.release(ctx.device);
         c.weight_data = src0->data;
         c.weight_buf  = src0->buffer;
@@ -2569,63 +2579,79 @@ static bool build_draft_head_cache(
         return false;
     }
 
-    std::vector<float>   h_d1;
-    std::vector<float>   h_d2;
-    std::vector<int32_t> h_perm;
-    if (use_hadamard) {
-        uint64_t rng = 0x504f505349455645ULL ^ ((uint64_t) k * 0x9e3779b97f4a7c15ULL);
-        h_d1.resize((size_t) k);
-        for (int j = 0; j < k; ++j) {
-            h_d1[j] = (dh_splitmix64(rng) & 1ULL) ? 1.0f : -1.0f;
-        }
-        CUDA_CHECK(cudaMemcpyAsync(c.had_d1, h_d1.data(), had_d1_bytes, cudaMemcpyHostToDevice, stream));
-        if (had_two_round) {
-            h_d2.resize((size_t) k);
-            h_perm.resize((size_t) k);
-            for (int j = 0; j < k; ++j) {
-                h_d2[j]   = (dh_splitmix64(rng) & 1ULL) ? 1.0f : -1.0f;
-                h_perm[j] = j;
-            }
-            for (int j = k - 1; j > 0; --j) {
-                const int r = (int) (dh_splitmix64(rng) % (uint64_t) (j + 1));
-                std::swap(h_perm[j], h_perm[r]);
-            }
-            CUDA_CHECK(cudaMemcpyAsync(c.had_d2, h_d2.data(), had_d2_bytes, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(c.had_perm, h_perm.data(), had_perm_bytes, cudaMemcpyHostToDevice, stream));
-        }
+    CUDA_CHECK(cudaMemsetAsync(c.prep4b, 0, prep4b_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(d_gain, 0, 2 * sizeof(double), stream));
 
-        if (src0->type == GGML_TYPE_Q6_K) {
-            k_draft_head_build_sign_hadamard<0><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
-                    src0->data, n, k, n_waves, v_pad, had_blk, had_two_round, c.had_d1, c.had_d2, c.had_perm, c.table);
-        } else if (src0->type == GGML_TYPE_Q8_0) {
-            k_draft_head_build_sign_hadamard<1><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
-                    src0->data, n, k, n_waves, v_pad, had_blk, had_two_round, c.had_d1, c.had_d2, c.had_perm, c.table);
+    if (use_hadamard) {
+        if (use_two_stage) {
+            if (src0->type == GGML_TYPE_Q6_K) {
+                k_draft_head_build_sign_hadamard<0, true><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
+                        src0->data, n, k, n_waves, v_pad, n_steps, lead_steps, rest_steps, had_blk, had_two_round,
+                        nullptr, c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.pop_diff_lead, d_gain);
+            } else if (src0->type == GGML_TYPE_Q8_0) {
+                k_draft_head_build_sign_hadamard<1, true><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
+                        src0->data, n, k, n_waves, v_pad, n_steps, lead_steps, rest_steps, had_blk, had_two_round,
+                        nullptr, c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.pop_diff_lead, d_gain);
+            } else {
+                k_draft_head_build_sign_hadamard<2, true><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
+                        src0->data, n, k, n_waves, v_pad, n_steps, lead_steps, rest_steps, had_blk, had_two_round,
+                        nullptr, c.table_lead, c.table_rest, c.row_scale, c.pop_diff_all, c.pop_diff_lead, d_gain);
+            }
         } else {
-            k_draft_head_build_sign_hadamard<2><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
-                    src0->data, n, k, n_waves, v_pad, had_blk, had_two_round, c.had_d1, c.had_d2, c.had_perm, c.table);
+            if (src0->type == GGML_TYPE_Q6_K) {
+                k_draft_head_build_sign_hadamard<0, false><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
+                        src0->data, n, k, n_waves, v_pad, n_steps, 0, 0, had_blk, had_two_round,
+                        c.table_full, nullptr, nullptr, c.row_scale, c.pop_diff_all, nullptr, d_gain);
+            } else if (src0->type == GGML_TYPE_Q8_0) {
+                k_draft_head_build_sign_hadamard<1, false><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
+                        src0->data, n, k, n_waves, v_pad, n_steps, 0, 0, had_blk, had_two_round,
+                        c.table_full, nullptr, nullptr, c.row_scale, c.pop_diff_all, nullptr, d_gain);
+            } else {
+                k_draft_head_build_sign_hadamard<2, false><<<(unsigned) v_pad, 256, build_lds_bytes, stream>>>(
+                        src0->data, n, k, n_waves, v_pad, n_steps, 0, 0, had_blk, had_two_round,
+                        c.table_full, nullptr, nullptr, c.row_scale, c.pop_diff_all, nullptr, d_gain);
+            }
         }
     } else {
         const unsigned blocks = (unsigned) ((v_pad + 255) / 256);
         if (src0->type == GGML_TYPE_Q6_K) {
-            k_draft_head_build_sign<0><<<blocks, 256, 0, stream>>>(src0->data, n, k, n_waves, v_pad, c.table);
+            k_draft_head_build_sign<0><<<blocks, 256, 0, stream>>>(
+                    src0->data, n, k, n_waves, v_pad, n_steps, c.table_full, c.row_scale, c.pop_diff_all, d_gain);
         } else if (src0->type == GGML_TYPE_Q8_0) {
-            k_draft_head_build_sign<1><<<blocks, 256, 0, stream>>>(src0->data, n, k, n_waves, v_pad, c.table);
+            k_draft_head_build_sign<1><<<blocks, 256, 0, stream>>>(
+                    src0->data, n, k, n_waves, v_pad, n_steps, c.table_full, c.row_scale, c.pop_diff_all, d_gain);
         } else {
-            k_draft_head_build_sign<2><<<blocks, 256, 0, stream>>>(src0->data, n, k, n_waves, v_pad, c.table);
+            k_draft_head_build_sign<2><<<blocks, 256, 0, stream>>>(
+                    src0->data, n, k, n_waves, v_pad, n_steps, c.table_full, c.row_scale, c.pop_diff_all, d_gain);
         }
     }
     CUDA_CHECK(cudaGetLastError());
+
+    double h_gain[2] = { 0.0, 0.0 };
+    CUDA_CHECK(cudaMemcpyAsync(h_gain, d_gain, 2 * sizeof(double), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(d_gain));
+
+    const float score_gain = (h_gain[1] > 1e-30 && std::isfinite(h_gain[0] / h_gain[1]))
+            ? (float) (h_gain[0] / h_gain[1]) : 1.0f;
 
     c.n_waves       = n_waves;
     c.v_pad         = v_pad;
     c.n_words       = n_words;
+    c.n_steps       = n_steps;
+    c.lead_steps    = lead_steps;
+    c.rest_steps    = rest_steps;
     c.use_hadamard  = use_hadamard;
+    c.use_two_stage = use_two_stage;
     c.had_blk       = had_blk;
     c.had_two_round = had_two_round;
-    GGML_LOG_INFO("%s: built 3-bit bitwise draft shortlist%s for %dx%d %s on dev %d (%.1f MiB)\n",
+    c.score_gain    = score_gain;
+
+    GGML_LOG_INFO("%s: built PopSieve v2 4-bit udot8 shortlist%s (%s, gain=%.3f) for %dx%d %s on dev %d (%.1f MiB)\n",
             __func__,
-            use_hadamard ? (had_two_round ? " (Hadamard 2-round)" : " (Hadamard 1-round)") : "",
+            use_hadamard ? (had_two_round ? " (stateless Hadamard 2-round)" : " (stateless Hadamard 1-round)") : "",
+            use_two_stage ? "two-stage MALL" : "full-K linear",
+            score_gain,
             n, k, ggml_type_name(src0->type), ctx.device,
             total_bytes / (1024.0 * 1024.0));
     return true;
@@ -2636,8 +2662,7 @@ static bool prepare_draft_head(
         const ggml_tensor         * src0,
         const ggml_tensor         * src1,
         const ggml_tensor         * mm_node,
-        int                       & k_per_wave_out,
-        int                       & max_active_words_out) {
+        int                       & k_per_wave_out) {
     if (ggml_get_op_params_i32(mm_node, 1) != GGML_HINT_DRAFT_HEAD) {
         return false;
     }
@@ -2705,77 +2730,47 @@ static bool prepare_draft_head(
         return 2;
     }();
 
-    static const int env_max_k = []() -> int {
-        if (const char * env_mk = std::getenv("LLAMA_MTP_SHORTLIST_MAX_K")) {
-            return std::max(0, std::atoi(env_mk));
-        }
-        return -1;
-    }();
-
-    const auto & c = *ctx.draft_head;
-    int max_active_words = 0;
-    const int op_max_words = ggml_get_op_params_i32(mm_node, 2);
-    if (env_max_k >= 0) {
-        max_active_words = (env_max_k + 31) / 32;
-    } else if (op_max_words > 0) {
-        max_active_words = op_max_words;
-    } else if (c.n_words > 96) {
-        // Wide-K MTP/DFlash1 (e.g. K=5120/6656): 2560-dim (80-word) dynamic batch X-energy cap.
-        max_active_words = 80;
-    } else if (c.n_words > 48 && (size_t) c.v_pad * 80 * sizeof(uint32_t) > (64ULL << 20)) {
-        // Large-vocab K<=3072 heads (e.g. NemoChonk 262k x 3072): 1536-dim (48w = 49 MiB) fits R9700 64 MiB L3.
-        max_active_words = 48;
-    } else if (c.n_words > 80) {
-        max_active_words = 80;
-    }
-
-    k_per_wave_out       = k_per_wave;
-    max_active_words_out = max_active_words;
+    k_per_wave_out = k_per_wave;
     return true;
+}
+
+static void launch_prep_4b(
+        cudaStream_t                       stream,
+        const ggml_cuda_draft_head_cache & c,
+        const float                      * x_in,
+        int                                k,
+        int                                nb) {
+    const size_t prep_lds   = c.use_hadamard ? (size_t) k * sizeof(float) : 0;
+    const float  clip_sigma = c.use_hadamard ? 2.9f : 3.2f;
+    k_draft_head_prep_4b<<<(unsigned) nb, 256, prep_lds, stream>>>(
+            x_in, c.prep4b, k, c.n_steps, c.lead_steps,
+            c.use_hadamard, c.had_blk, c.had_two_round, clip_sigma);
 }
 
 template <bool kCompact>
 static void launch_stage1_and_stage2(
-        cudaStream_t                  stream,
+        cudaStream_t                       stream,
         const ggml_cuda_draft_head_cache & c,
-        const ggml_tensor           * src0,
-        const ggml_tensor           * src1,
-        float                       * dst_data,
-        int                           k_per_wave,
-        int                           max_active_words) {
+        const ggml_tensor                * src0,
+        const ggml_tensor                * src1,
+        float                            * dst_data,
+        int                                k_per_wave) {
     const int n  = (int) src0->ne[1];
     const int k  = (int) src0->ne[0];
     const int nb = (int) src1->ne[1];
     const int m  = c.n_waves * k_per_wave;
 
-    const float * stage1_x = (const float *) src1->data;
-    if (c.use_hadamard) {
-        const int    n_blks   = k / c.had_blk;
-        const size_t fwht_lds = (size_t) c.had_blk * sizeof(float);
-        if (!c.had_two_round) {
-            k_draft_head_fwht_pass<<<dim3((unsigned) nb, (unsigned) n_blks), 256, fwht_lds, stream>>>(
-                    stage1_x, c.x_rot, c.had_d1, nullptr, k, c.had_blk);
-        } else {
-            k_draft_head_fwht_pass<<<dim3((unsigned) nb, (unsigned) n_blks), 256, fwht_lds, stream>>>(
-                    stage1_x, c.x_rot_tmp, c.had_d1, nullptr, k, c.had_blk);
-            k_draft_head_fwht_pass<<<dim3((unsigned) nb, (unsigned) n_blks), 256, fwht_lds, stream>>>(
-                    c.x_rot_tmp, c.x_rot, c.had_d2, c.had_perm, k, c.had_blk);
-        }
-        stage1_x = c.x_rot;
-    }
+    // 1. Fused stateless FWHT + overflow-safe RMS + 4-bit quantization (once per batch).
+    launch_prep_4b(stream, c, (const float *) src1->data, k, nb);
 
-    // Stage 1: 3-bit bit-sliced X x 1-bit W shortlist with wave-local top-k_per_wave (full-grid dispatch).
-    const int rows_per_blk = (256 / kWave) * kRowsPerWave;
-    const int grid = (c.v_pad + rows_per_blk - 1) / rows_per_blk;
+    // 2. Stage 1: Full-K linear or two-stage MALL-resident 4-bit udot8 x 1-bit W shortlist.
     if (k_per_wave == 1) {
-        dh_dispatch_rows<1>(stream, grid, c.table, n, k, c.n_waves, c.v_pad,
-                            stage1_x, nb, c.ids, m, max_active_words);
+        dh_dispatch_stage1<1>(stream, c, n, nb, c.ids, m);
     } else {
-        dh_dispatch_rows<2>(stream, grid, c.table, n, k, c.n_waves, c.v_pad,
-                            stage1_x, nb, c.ids, m, max_active_words);
+        dh_dispatch_stage1<2>(stream, c, n, nb, c.ids, m);
     }
 
-    // Stage 2: Exact gathered GEMV on the shortlisted rows (compact [m, nb] or scattered [n, nb]).
+    // 3. Stage 2: Exact gathered GEMV on the shortlisted rows (compact [m, nb] or scattered [n, nb]).
     const unsigned gather_bx = (unsigned) ((m + (256 / kWave) - 1) / (256 / kWave));
     const dim3 gather_grid(gather_bx, (unsigned) nb, 1);
     if (src0->type == GGML_TYPE_Q6_K) {
@@ -2791,9 +2786,14 @@ static void launch_stage1_and_stage2(
 }
 
 static bool draft_head_matches(const ggml_cuda_draft_head_cache * c, const ggml_tensor * lm_w) {
-    return c != nullptr &&
-           !c->failed &&
-           c->table != nullptr &&
+    if (c == nullptr || c->failed || c->row_scale == nullptr || c->pop_diff_all == nullptr ||
+            c->prep4b == nullptr || c->ids == nullptr || c->scores == nullptr) {
+        return false;
+    }
+    const bool has_table = c->use_two_stage
+            ? (c->table_lead != nullptr && c->table_rest != nullptr && c->pop_diff_lead != nullptr)
+            : (c->table_full != nullptr);
+    return has_table &&
            c->weight_data == lm_w->data &&
            c->weight_buf  == lm_w->buffer &&
            c->ne00        == lm_w->ne[0] &&
@@ -2823,7 +2823,7 @@ static bool build_dspark_markov_cache(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor         * w2,
         const ggml_tensor         * b2) {
-    GGML_ASSERT(ctx.draft_head != nullptr && ctx.draft_head->table != nullptr);
+    GGML_ASSERT(ctx.draft_head != nullptr);
     cudaStream_t stream = ctx.stream();
 #if defined(GGML_USE_HIP)
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
@@ -2849,38 +2849,50 @@ static bool build_dspark_markov_cache(
     const size_t bytes = (size_t) (2 * n_words + 3) * (size_t) v_pad * sizeof(uint32_t);
 
     ggml_cuda_set_device(ctx.device);
-    if (cudaMalloc(&m.table, bytes) != cudaSuccess) {
+    double * d_gain = nullptr;
+    if (cudaMalloc(&m.table, bytes) != cudaSuccess || cudaMalloc(&d_gain, 2 * sizeof(double)) != cudaSuccess) {
         (void) cudaGetLastError();
+        if (d_gain) { (void) cudaFree(d_gain); }
         GGML_LOG_ERROR("%s: cudaMalloc failed for %.1f MiB DSpark markov table (%dx%d %s, V_pad=%d) on dev %d\n",
                 __func__, bytes / (1024.0 * 1024.0), V, R, ggml_type_name(w2->type), v_pad, ctx.device);
         m.release(ctx.device);
         return false;
     }
 
+    CUDA_CHECK(cudaMemsetAsync(d_gain, 0, 2 * sizeof(double), stream));
+
     const float * b_ptr = b2 != nullptr ? (const float *) b2->data : nullptr;
     const unsigned blocks = (unsigned) ((v_pad + 255) / 256);
     if (w2->type == GGML_TYPE_BF16) {
-        k_dspark_markov_build<0><<<blocks, 256, 0, stream>>>(w2->data, b_ptr, V, R, n_waves, v_pad, m.table);
+        k_dspark_markov_build<0><<<blocks, 256, 0, stream>>>(w2->data, b_ptr, V, R, n_waves, v_pad, m.table, d_gain);
     } else if (w2->type == GGML_TYPE_F16) {
-        k_dspark_markov_build<1><<<blocks, 256, 0, stream>>>(w2->data, b_ptr, V, R, n_waves, v_pad, m.table);
+        k_dspark_markov_build<1><<<blocks, 256, 0, stream>>>(w2->data, b_ptr, V, R, n_waves, v_pad, m.table, d_gain);
     } else {
-        k_dspark_markov_build<2><<<blocks, 256, 0, stream>>>(w2->data, b_ptr, V, R, n_waves, v_pad, m.table);
+        k_dspark_markov_build<2><<<blocks, 256, 0, stream>>>(w2->data, b_ptr, V, R, n_waves, v_pad, m.table, d_gain);
     }
     CUDA_CHECK(cudaGetLastError());
+
+    double h_gain[2] = { 0.0, 0.0 };
+    CUDA_CHECK(cudaMemcpyAsync(h_gain, d_gain, 2 * sizeof(double), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(d_gain));
 
-    m.w2_data = w2->data;
-    m.w2_buf  = w2->buffer;
-    m.w2_ne0  = w2->ne[0];
-    m.w2_ne1  = w2->ne[1];
-    m.w2_type = w2->type;
-    m.b2_data = b2 ? b2->data   : nullptr;
-    m.b2_buf  = b2 ? b2->buffer : nullptr;
-    m.v_pad   = v_pad;
-    m.n_words = n_words;
+    const float markov_gain = (h_gain[1] > 1e-30 && std::isfinite(h_gain[0] / h_gain[1]))
+            ? (float) (h_gain[0] / h_gain[1]) : 1.0f;
 
-    GGML_LOG_INFO("%s: built 2-bit DSpark markov table for %dx%d %s (V_pad=%d, bias=%s) on dev %d (%.1f MiB)\n",
-            __func__, V, R, ggml_type_name(w2->type), v_pad, b2 ? "yes" : "no",
+    m.w2_data    = w2->data;
+    m.w2_buf     = w2->buffer;
+    m.w2_ne0     = w2->ne[0];
+    m.w2_ne1     = w2->ne[1];
+    m.w2_type    = w2->type;
+    m.b2_data    = b2 ? b2->data   : nullptr;
+    m.b2_buf     = b2 ? b2->buffer : nullptr;
+    m.v_pad      = v_pad;
+    m.n_words    = n_words;
+    m.score_gain = markov_gain;
+
+    GGML_LOG_INFO("%s: built 2-bit DSpark markov table (gain=%.3f) for %dx%d %s (V_pad=%d, bias=%s) on dev %d (%.1f MiB)\n",
+            __func__, markov_gain, V, R, ggml_type_name(w2->type), v_pad, b2 ? "yes" : "no",
             ctx.device, bytes / (1024.0 * 1024.0));
     return true;
 }
@@ -2909,25 +2921,6 @@ static bool dspark_lm_w_valid(const ggml_tensor * lm_w) {
     return true;
 }
 
-static void launch_fwht_rotate(
-        cudaStream_t                       stream,
-        const ggml_cuda_draft_head_cache & c,
-        const float                      * x_in,
-        int                                k,
-        int                                nb) {
-    const int    n_blks   = k / c.had_blk;
-    const size_t fwht_lds = (size_t) c.had_blk * sizeof(float);
-    if (!c.had_two_round) {
-        k_draft_head_fwht_pass<<<dim3((unsigned) nb, (unsigned) n_blks), 256, fwht_lds, stream>>>(
-                x_in, c.x_rot, c.had_d1, nullptr, k, c.had_blk);
-    } else {
-        k_draft_head_fwht_pass<<<dim3((unsigned) nb, (unsigned) n_blks), 256, fwht_lds, stream>>>(
-                x_in, c.x_rot_tmp, c.had_d1, nullptr, k, c.had_blk);
-        k_draft_head_fwht_pass<<<dim3((unsigned) nb, (unsigned) n_blks), 256, fwht_lds, stream>>>(
-                c.x_rot_tmp, c.x_rot, c.had_d2, c.had_perm, k, c.had_blk);
-    }
-}
-
 } // namespace
 
 void ggml_cuda_draft_head_cache_free(ggml_backend_cuda_context & ctx) {
@@ -2947,8 +2940,7 @@ bool ggml_cuda_draft_head_mul_mat(
         return false;
     }
     int k_per_wave = 2;
-    int max_active_words = 0;
-    if (!prepare_draft_head(ctx, src0, src1, dst, k_per_wave, max_active_words)) {
+    if (!prepare_draft_head(ctx, src0, src1, dst, k_per_wave)) {
         return false;
     }
 
@@ -2961,7 +2953,7 @@ bool ggml_cuda_draft_head_mul_mat(
     k_draft_head_fill_neginf<<<std::max(1u, fill_blocks), 256, 0, stream>>>((float *) dst->data, n_elem);
 
     // 2 + 3. Stage 1 shortlist + Stage 2 exact scattered gather GEMV.
-    launch_stage1_and_stage2<false>(stream, c, src0, src1, (float *) dst->data, k_per_wave, max_active_words);
+    launch_stage1_and_stage2<false>(stream, c, src0, src1, (float *) dst->data, k_per_wave);
     return true;
 }
 
@@ -2991,8 +2983,7 @@ bool ggml_cuda_draft_head_topk_fused(
     }
 
     int k_per_wave = 2;
-    int max_active_words = 0;
-    if (!prepare_draft_head(ctx, src0, src1, mm_node, k_per_wave, max_active_words)) {
+    if (!prepare_draft_head(ctx, src0, src1, mm_node, k_per_wave)) {
         return false;
     }
 
@@ -3005,7 +2996,7 @@ bool ggml_cuda_draft_head_topk_fused(
     cudaStream_t stream = ctx.stream();
 
     // 1 + 2. Stage 1 shortlist + Stage 2 exact compact gather GEMV into c.scores [m, nb].
-    launch_stage1_and_stage2<true>(stream, c, src0, src1, c.scores, k_per_wave, max_active_words);
+    launch_stage1_and_stage2<true>(stream, c, src0, src1, c.scores, k_per_wave);
 
     // 3. Stage 3 compact in-register top-K directly into dst_ids [k_top, nb] and dst_vals [1, k_top, nb].
     k_draft_head_compact_topk<false><<<(unsigned) nb, 256, 0, stream>>>(
@@ -3176,31 +3167,13 @@ bool ggml_cuda_draft_head_custom_op(ggml_backend_cuda_context & ctx, ggml_tensor
         const auto & c = *ctx.draft_head;
         const int K    = (int) x->ne[0];
         const int N    = (int) x->ne[1];
-        const int rows_per_blk = (256 / kWave) * kRowsPerWave;
-        const int grid         = (c.v_pad + rows_per_blk - 1) / rows_per_blk;
 
         for (int t0 = 0; t0 < N; t0 += kMaxBatch) {
             const int tn = std::min(kMaxBatch, N - t0);
             const float * x_src = (const float *) x->data + (size_t) t0 * K;
-            const float * x_use = x_src;
-            if (c.use_hadamard) {
-                launch_fwht_rotate(stream, c, x_src, K, tn);
-                x_use = c.x_rot;
-            }
-            for (int q0 = 0; q0 < tn; q0 += 8) {
-                const int rows = std::min(8, tn - q0);
-                const float * xq = x_use + (size_t) q0 * K;
-                half        * oq = (half *) dst->data + (size_t) (t0 + q0) * c.v_pad;
-                if (rows == 1) {
-                    dh_dispatch_sign_scores_words<1>(stream, grid, c.table, K, c.n_waves, c.v_pad, xq, rows, oq);
-                } else if (rows == 2) {
-                    dh_dispatch_sign_scores_words<2>(stream, grid, c.table, K, c.n_waves, c.v_pad, xq, rows, oq);
-                } else if (rows <= 4) {
-                    dh_dispatch_sign_scores_words<4>(stream, grid, c.table, K, c.n_waves, c.v_pad, xq, rows, oq);
-                } else {
-                    dh_dispatch_sign_scores_words<8>(stream, grid, c.table, K, c.n_waves, c.v_pad, xq, rows, oq);
-                }
-            }
+            half        * o_dst = (half        *) dst->data + (size_t) t0 * c.v_pad;
+            launch_prep_4b(stream, c, x_src, K, tn);
+            dh_dispatch_dspark_base_scores(stream, c, tn, o_dst);
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
@@ -3260,10 +3233,10 @@ bool ggml_cuda_draft_head_custom_op(ggml_backend_cuda_context & ctx, ggml_tensor
             // Stage 1: Joint 2-bit Markov + FP16 approx_base + bias wave-local shortlist -> c.ids [M, qn]
             if (k_per_wave == 1) {
                 dh_dispatch_dspark_joint_rows<1>(stream, s1_grid, c.markov.table, V_limit, R,
-                                                 c.n_waves, c.v_pad, mq, aq, qn, c.ids, M);
+                                                 c.n_waves, c.v_pad, mq, aq, qn, c.markov.score_gain, c.ids, M);
             } else {
                 dh_dispatch_dspark_joint_rows<2>(stream, s1_grid, c.markov.table, V_limit, R,
-                                                 c.n_waves, c.v_pad, mq, aq, qn, c.ids, M);
+                                                 c.n_waves, c.v_pad, mq, aq, qn, c.markov.score_gain, c.ids, M);
             }
 
             // Stage 2a: Exact lm_w . h_i on shortlisted rows -> c.scores [M, qn]
